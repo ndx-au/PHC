@@ -285,8 +285,10 @@ def check(binary, out, root, online, group):
 
 
 def exercise(binary, out, scratch):
-    delegated = Supervision()
-    for kind, group in [('threaded', None), ('supervised', delegated)]:
+    backends = [b.strip() for b in os.environ.get('PHC_NDX_BACKENDS', 'threaded,supervised').split(',') if b.strip()]
+    assert backends and set(backends) <= {'threaded', 'supervised'}, backends
+    delegated = Supervision() if 'supervised' in backends else None
+    for kind, group in [(b, delegated if b == 'supervised' else None) for b in backends]:
         for mode in [0, 1]:
             print('Mode', mode, kind, flush=True)
             check(binary, out, scratch / f'{kind}-{mode}', mode, group)

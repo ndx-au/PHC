@@ -49,6 +49,9 @@ jobs:
           trap 'rm -rf "$SHORT_TMP" "$BIN"' EXIT
           mkdir -p "$BIN"
           export TMPDIR="$SHORT_TMP" TMP="$SHORT_TMP" TEMP="$SHORT_TMP"
-          export CGO_ENABLED=0 PYTHONDONTWRITEBYTECODE=1
+          # GitHub-hosted ubuntu-24.04 does not delegate a writable cgroup v2 subtree for supervised workers;
+          # run full Mode 0 and Mode 1 PHP-to-PHP qualification in threaded worker mode here.
+          # Delegated Linux and OpenBSD hosts run both threaded and supervised backends by default.
+          export CGO_ENABLED=0 PYTHONDONTWRITEBYTECODE=1 PHC_NDX_BACKENDS=threaded
           python3 -u scripts/test-ndx-ingress.py target/debug/phc
           python3 -u scripts/test-ndx-php.py target/debug/phc "${NDX_SOURCE}" "$BIN"

@@ -5,8 +5,8 @@ useDefault = true
 id = "generic-api-key"
 
 [[rules.allowlists]]
-description = "Public source-inventory SHA-256 entries, not credentials"
+description = "Public source-inventory and release-verify SHA-256 entries, not credentials"
 condition = "AND"
-paths = ['''(^|/)docs/security/source-inventory-[0-9-]+\.json$''']
+paths = ['''(^|/)docs/security/(source-inventory|release-local-verify)-[0-9-]+\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"[^"]+": "[0-9a-f]{64}",?\s*$''']

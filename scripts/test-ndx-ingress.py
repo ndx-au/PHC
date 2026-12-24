@@ -200,7 +200,9 @@ if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve()
     assert subprocess.check_output([binary, 'run', '-r', 'echo json_encode(phc_ndx_peer());']) == b'null'
     print('PASS CLI')
-    for backend in ['threaded', 'supervised']:
+    backends = [b.strip() for b in os.environ.get('PHC_NDX_BACKENDS', 'threaded,supervised').split(',') if b.strip()]
+    assert backends and set(backends) <= {'threaded', 'supervised'}, backends
+    for backend in backends:
         print(backend)
         with tempfile.TemporaryDirectory() as scratch:
             exercise(binary, Path(scratch), Supervision() if backend == 'supervised' else None)
