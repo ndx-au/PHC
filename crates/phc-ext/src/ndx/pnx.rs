@@ -162,7 +162,11 @@ impl Meta for ResponseMeta {
     }
 }
 
-async fn read<M: Meta>(src: &mut (impl AsyncRead + Unpin), cap: usize) -> io::Result<(M, Vec<u8>)> {
+async fn read<M: Meta>(
+    src: &mut (impl AsyncRead + Unpin),
+    cap: usize,
+    admit: impl FnOnce(usize) -> io::Result<()>,
+) -> io::Result<(M, Vec<u8>)> {
     let started = tokio::time::Instant::now();
     if src.read_u32().await? != u32::from_be_bytes(*b"PNX1") {
         return Err(invalid());
@@ -184,8 +188,9 @@ async fn read<M: Meta>(src: &mut (impl AsyncRead + Unpin), cap: usize) -> io::Re
     tokio::time::timeout_at(deadline, async {
         let size = usize::try_from(src.read_u64().await?).map_err(|_| invalid())?;
         if size > limit {
-            return Err(invalid());
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
+        admit(size)?;
         let mut body = vec![0; size];
         src.read_exact(&mut body).await?;
         Ok((meta, body))
@@ -193,8 +198,12 @@ async fn read<M: Meta>(src: &mut (impl AsyncRead + Unpin), cap: usize) -> io::Re
     .await?
 }
 
-pub async fn read_request(src: &mut (impl AsyncRead + Unpin), cap: usize) -> io::Result<Incoming> {
-    let (m, body) = read::<RequestMeta>(src, cap).await?;
+pub async fn read_request(
+    src: &mut (impl AsyncRead + Unpin),
+    cap: usize,
+    admit: impl FnOnce(usize) -> io::Result<()>,
+) -> io::Result<Incoming> {
+    let (m, body) = read::<RequestMeta>(src, cap, admit).await?;
     Ok(Incoming {
         verified: VerifiedNdxPeer {
             peer: m.peer,
@@ -244,7 +253,7 @@ mod tests {
 
     async fn captured<M: Meta>(frame: &[u8]) -> io::Result<(M, Vec<u8>)> {
         let mut src = frame;
-        let pair = read(&mut src, usize::MAX).await?;
+        let pair = read(&mut src, usize::MAX, |_| Ok(())).await?;
         if !src.is_empty() {
             return Err(invalid());
         }
@@ -264,6 +273,42 @@ mod tests {
             serde_json::from_str(include_str!("fixtures/frames.json")).unwrap();
         for v in vectors {
             let frame = STANDARD.decode(v.frame_base64).unwrap();
+            if v.valid && v.direction == "request" {
+                let mut held = Vec::new();
+                for _ in 0..8 {
+                    let mut charged = None;
+                    let request = read_request(&mut frame.as_slice(), 32 << 20, |n| {
+                        charged = Some(n);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(charged, Some(request.body.len()));
+                    held.push(request);
+                }
+                let len = held[0].body.len();
+                let mut header = frame[..frame.len() - len].to_vec();
+                let start = header.len() - 8;
+                header[start..].copy_from_slice(&((REQUEST + 1) as u64).to_be_bytes());
+                assert!(
+                    read_request(&mut header.as_slice(), 32 << 20, |_| panic!())
+                        .await
+                        .is_err()
+                );
+                if len > 0 {
+                    let mut src = frame.as_slice();
+                    assert!(
+                        read_request(
+                            &mut src,
+                            32 << 20,
+                            |_| Err(io::ErrorKind::WouldBlock.into())
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(src.len(), len);
+                }
+            }
             let ok = match v.direction.as_str() {
                 "request" => captured::<RequestMeta>(&frame).await.map(|(m, b)| {
                     assert_eq!(m.peer.generation, u64::MAX.to_string());

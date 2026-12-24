@@ -9,7 +9,7 @@ use crate::router::{Route, resolve};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub struct App {
@@ -21,7 +21,7 @@ pub struct App {
     pub(crate) draining: tokio::sync::watch::Sender<bool>,
     ingress: Arc<tokio::sync::Semaphore>,
     static_buffers: Arc<tokio::sync::Semaphore>,
-    buffers: Arc<tokio::sync::Semaphore>,
+    buffers: Arc<AtomicU64>,
     pub connections: Arc<tokio::sync::Semaphore>,
     rate_limit: crate::rate_limit::RateLimiter,
     static_fs: phc_vm::sapi::SandboxPolicy,
@@ -102,9 +102,15 @@ impl Execution {
 
 pub(crate) struct Admission {
     _request: tokio::sync::OwnedSemaphorePermit,
-    buffers: Arc<tokio::sync::Semaphore>,
-    buffer: std::sync::Mutex<tokio::sync::OwnedSemaphorePermit>,
+    buffers: Arc<AtomicU64>,
+    buffer: std::sync::Mutex<u64>,
     max_body: u64,
+}
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.buffers
+            .fetch_add(*self.buffer.get_mut().unwrap(), Ordering::Relaxed);
+    }
 }
 impl Admission {
     // FastCGI can pass the same bytes through dispatch again. Charge the
@@ -117,16 +123,14 @@ impl Admission {
             return Ok(());
         }
         let mut held = self.buffer.lock().unwrap();
-        let extra = bytes
-            .div_ceil(1 << 20)
-            .saturating_sub(held.num_permits() as u64);
+        let extra = bytes.saturating_sub(*held);
         if extra > 0 {
-            held.merge(
-                self.buffers
-                    .clone()
-                    .try_acquire_many_owned(extra as u32)
-                    .map_err(|_| 503u16)?,
-            );
+            self.buffers
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(extra)
+                })
+                .map_err(|_| 503u16)?;
+            *held = bytes;
         }
         Ok(())
     }
@@ -222,8 +226,8 @@ impl App {
         )
         .map_err(|e| format!("cannot start PHP threads: {e}"))?;
         let ingress = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_in_flight));
-        let buffers = Arc::new(tokio::sync::Semaphore::new(
-            cfg.server.max_buffered_body_mb as usize,
+        let buffers = Arc::new(AtomicU64::new(
+            u64::from(cfg.server.max_buffered_body_mb) << 20,
         ));
         let connections = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_connections));
         let rate_limit = crate::rate_limit::RateLimiter::new(&cfg.server);
@@ -282,10 +286,9 @@ impl App {
 
     pub(crate) fn reserve_ingress(self: &Arc<Self>) -> Option<Arc<Admission>> {
         let request = Arc::clone(&self.ingress).try_acquire_owned().ok()?;
-        let buffer = Arc::clone(&self.buffers).try_acquire_many_owned(0).ok()?;
         Some(Arc::new(Admission {
             _request: request,
-            buffer: std::sync::Mutex::new(buffer),
+            buffer: std::sync::Mutex::new(0),
             buffers: self.buffers.clone(),
             max_body: self.cfg.server.max_body_mb * (1 << 20),
         }))
@@ -699,26 +702,31 @@ impl App {
 mod admission_tests {
     use super::*;
     #[test]
-    fn charges_round_up_once_and_release_on_drop() {
-        let buffers = Arc::new(tokio::sync::Semaphore::new(2));
-        let lease = Admission {
-            _request: Arc::new(tokio::sync::Semaphore::new(1))
-                .try_acquire_owned()
-                .unwrap(),
-            buffer: std::sync::Mutex::new(buffers.clone().try_acquire_many_owned(0).unwrap()),
+    fn held_ingress_leases_charge_exact_bytes_and_release_once() {
+        let buffers = Arc::new(AtomicU64::new(64 << 20));
+        let slots = Arc::new(tokio::sync::Semaphore::new(16));
+        let reserve = || Admission {
+            _request: slots.clone().try_acquire_owned().unwrap(),
+            buffer: std::sync::Mutex::new(0),
             buffers: buffers.clone(),
-            max_body: 3 << 20,
+            max_body: 32 << 20,
         };
-        lease.charge(0).unwrap();
-        assert_eq!(buffers.available_permits(), 2);
-        lease.charge(1).unwrap();
-        lease.charge(1 << 20).unwrap();
-        assert_eq!(buffers.available_permits(), 1);
-        lease.charge((1 << 20) + 1).unwrap();
-        assert_eq!(buffers.available_permits(), 0);
-        assert_eq!(lease.charge(3 << 20), Err(503));
-        assert_eq!(lease.charge((3 << 20) + 1), Err(413));
-        drop(lease);
-        assert_eq!(buffers.available_permits(), 2);
+        let held = (0..8).map(|_| reserve()).collect::<Vec<_>>();
+        for lease in &held {
+            lease.charge(0).unwrap();
+        }
+        assert_eq!(buffers.load(Ordering::Relaxed), 64 << 20);
+        held[0].charge(1).unwrap();
+        held[0].charge(256 << 10).unwrap();
+        held[0].charge(256 << 10).unwrap();
+        assert_eq!(buffers.load(Ordering::Relaxed), (64 << 20) - (256 << 10));
+        // Reproduce the old two-request ceiling.
+        held[0].charge(32 << 20).unwrap();
+        held[1].charge(32 << 20).unwrap();
+        assert_eq!(held[2].charge(32 << 20), Err(503));
+        assert_eq!(held[2].charge(256 << 10), Err(503));
+        assert_eq!(held[2].charge((32 << 20) + 1), Err(413));
+        drop(held);
+        assert_eq!(buffers.load(Ordering::Relaxed), 64 << 20);
     }
 }
