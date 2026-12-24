@@ -50,7 +50,7 @@ fn arguments(ctx: &CallContext, policy: &NdxPolicy, write: bool) -> Result<Call,
             if k.len() > 32 || v.len() > 255 {
                 return Err(deny);
             }
-            params.insert(k.as_ref(), v.as_ref());
+            params.insert(k.as_ref(), v.as_str());
         }
     }
     let mut call = policy.render(operation, &params)?;
@@ -104,7 +104,7 @@ fn execute(iso: &mut RequestIsolate, ctx: &CallContext, write: bool) -> NativeRe
     };
     let policy = &host.policy;
     let operation = match ctx.arg_named(0, "operation") {
-        Some(PhpValue::String(name)) if policy.configured(name) => name.as_ref(),
+        Some(PhpValue::String(name)) if policy.configured(name) => name.as_str(),
         _ => "_unknown",
     };
     let record = |error: Option<&Failure>| {

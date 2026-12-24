@@ -58,9 +58,10 @@ impl From<VmError> for VmSignal {
 
 #[derive(Debug, Clone, Default)]
 pub struct CallFrame {
-    pub caller_file: String,
+    pub caller: Arc<FileCtx>,
     pub caller_line: u32,
-    pub argument_names: Vec<String>,
+    pub parameters: Arc<Vec<phc_syntax::Param>>,
+    pub named_variadic: Option<PhpValue>,
     pub returns_reference: bool,
     pub returned_reference: Option<RefId>,
     pub vars: FxIndexMap<String, VarSlot>,
@@ -137,6 +138,7 @@ pub struct RequestIsolate {
     pub closures: ClosureArena,
     pub refs: RefArena,
     pub(crate) property_refs: FxHashMap<(ObjectId, String), RefId>,
+    pub(crate) static_props: FxHashMap<String, IndexMap<String, PhpValue>>,
     pub(crate) static_refs: FxHashMap<(String, String), RefId>,
     pub(crate) global_refs: FxHashMap<String, RefId>,
     pub(crate) reference_constraints: FxHashMap<RefId, Vec<LBase>>,
@@ -246,13 +248,26 @@ impl ExtState {
 }
 
 impl RequestIsolate {
+    pub fn class_def(&self, key: &str) -> Option<&ClassDef> {
+        self.classes
+            .get(key)
+            .or_else(|| self.extensions.classes.get(key))
+    }
+    pub(crate) fn static_value(&self, owner: &str, prop: &str) -> Option<&PhpValue> {
+        self.static_props
+            .get(owner)
+            .and_then(|values| values.get(prop))
+            .or_else(|| self.class_def(owner)?.static_properties.get(prop))
+    }
+
     pub fn new(extensions: Arc<ExtensionRegistry>, script_cache: ScriptCache) -> Self {
-        let classes = extensions.classes.clone();
+        let classes = IndexMap::new();
         let mut isolate = Self {
-            arena: ObjectArena::with_key(),
+            arena: ObjectArena::default(),
             closures: ClosureArena::with_key(),
             refs: RefArena::with_key(),
             property_refs: Default::default(),
+            static_props: Default::default(),
             static_refs: Default::default(),
             global_refs: Default::default(),
             reference_constraints: Default::default(),
@@ -581,15 +596,21 @@ impl RequestIsolate {
                 }
             }
             LBase::StaticProp(owner, prop) => {
-                let c = self.classes.get_mut(owner).ok_or_else(|| {
-                    format!("Access to undeclared static property {owner}::${prop}")
-                })?;
-                if c.static_properties.contains_key(prop)
-                    || c.properties.get(prop).is_some_and(|p| p.is_static)
+                if let Some(c) = self.class_def(owner)
+                    && (c.static_properties.contains_key(prop)
+                        || c.properties.get(prop).is_some_and(|p| p.is_static))
                 {
-                    Ok(c.static_properties
+                    let initial = c
+                        .static_properties
+                        .get(prop)
+                        .cloned()
+                        .unwrap_or(PhpValue::Null);
+                    Ok(self
+                        .static_props
+                        .entry(owner.clone())
+                        .or_default()
                         .entry(prop.clone())
-                        .or_insert(PhpValue::Null))
+                        .or_insert(initial))
                 } else {
                     Err(format!(
                         "Access to undeclared static property {owner}::${prop}"
@@ -649,12 +670,7 @@ impl RequestIsolate {
                     self.read_var(name)?
                 }
             }
-            LBase::StaticProp(owner, prop) => self
-                .classes
-                .get(owner)?
-                .static_properties
-                .get(prop)?
-                .clone(),
+            LBase::StaticProp(owner, prop) => self.static_value(owner, prop)?.clone(),
             LBase::Prop(id, prop) => self.arena.get(*id)?.properties.get(prop)?.clone(),
         };
         for dim in &path.dims {
@@ -695,6 +711,33 @@ impl RequestIsolate {
         };
         if alloc > 0 {
             self.record_alloc(alloc);
+        }
+        if let (LBase::Var(name), [key]) = (&path.base, path.dims.as_slice())
+            && !is_superglobal_name(name)
+            && !name.starts_with('\0')
+            && let Some(VarSlot::Value(PhpValue::Array(array))) =
+                self.frame_mut().vars.get_mut(name)
+            && key.as_ref().is_none_or(|k| array.reference(k).is_none())
+        {
+            let copied = if Arc::strong_count(array) > 1 {
+                array.len() * 32
+            } else {
+                0
+            };
+            let array = Arc::make_mut(array);
+            let before = array.len();
+            match key {
+                Some(k) => array.insert(k.clone(), value),
+                None => array.push(value),
+            }
+            let growth = (array.len() - before)
+                * (32
+                    + match key {
+                        Some(ArrayKey::Str(k)) => k.len(),
+                        _ => 0,
+                    });
+            self.record_alloc(copied + growth);
+            return Ok(());
         }
         let canonical = self.property_path(path);
         let path = &canonical;
@@ -881,6 +924,33 @@ impl RequestIsolate {
         self.raise(E_DEPRECATED, message)
     }
 
+    /// Backtraces observe live formal parameters and original extra arguments,
+    /// including named extras which func_get_args deliberately excludes.
+    pub fn trace_arguments(&self, frame: &CallFrame) -> PhpArray {
+        let mut args = PhpArray::new();
+        for (index, original) in frame.args.iter().enumerate() {
+            let slot = frame
+                .parameters
+                .get(index)
+                .filter(|p| !p.variadic)
+                .and_then(|p| frame.vars.get(&p.name));
+            let value = match slot {
+                Some(VarSlot::Value(v)) => v,
+                Some(VarSlot::Ref(id)) => self.refs.get(*id).unwrap_or(original),
+                None => original,
+            };
+            args.push(self.reference_snapshot(value));
+        }
+        if let Some(PhpValue::Array(extra)) = &frame.named_variadic {
+            for (key, value) in extra.iter() {
+                if matches!(key, ArrayKey::Str(_)) {
+                    args.insert(key.clone(), self.reference_snapshot(value));
+                }
+            }
+        }
+        args
+    }
+
     /// Snapshot active PHP call sites before frames unwind.
     pub fn capture_trace(&self, include_args: bool) -> PhpValue {
         let mut trace = PhpArray::new();
@@ -889,7 +959,10 @@ impl RequestIsolate {
                 continue;
             };
             let mut entry = PhpArray::new();
-            entry.insert("file", PhpValue::from_string(&frame.caller_file));
+            entry.insert(
+                "file",
+                PhpValue::from_string(frame.caller.display_file().as_ref()),
+            );
             entry.insert("line", PhpValue::Int(frame.caller_line.into()));
             entry.insert("function", PhpValue::from_string(function));
             if let Some(class) = &frame.class {
@@ -903,10 +976,7 @@ impl RequestIsolate {
                 );
             }
             if include_args {
-                entry.insert(
-                    "args",
-                    PhpValue::from_array(PhpArray::from_vec(frame.args.clone())),
-                );
+                entry.insert("args", PhpValue::from_array(self.trace_arguments(frame)));
             }
             trace.push(PhpValue::from_array(entry));
         }
@@ -924,8 +994,7 @@ impl RequestIsolate {
     pub fn create_exception(&mut self, class: &str, message: &str, code: i64) -> ObjectId {
         let lower = class.trim_start_matches('\\').to_ascii_lowercase();
         let class_name = self
-            .classes
-            .get(&lower)
+            .class_def(&lower)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "Error".to_string());
         let mut obj = PhpObject::new(class_name);
@@ -968,14 +1037,16 @@ impl RequestIsolate {
     pub fn current_estimated_bytes(&self) -> usize {
         self.cached_heap_bytes
             .saturating_add(self.incremental_alloc_bytes)
+            .saturating_add(self.arena.growth)
             .saturating_add(self.native_allocation_charge)
             .saturating_add(self.resources.estimated_bytes())
             .saturating_add(self.output.total_len())
     }
 
-    pub(crate) fn reconcile_memory_accounting(&mut self) {
+    pub fn reconcile_memory_accounting(&mut self) {
         let used = self.estimate_memory();
         self.cached_heap_bytes = used;
+        self.arena.growth = 0;
         self.incremental_alloc_bytes = 0;
         self.native_allocation_charge = 0;
         self.gc_alloc_count = 0;
@@ -1101,14 +1172,20 @@ impl RequestIsolate {
                     line: self.current_line,
                 }));
             }
-            if self.limits.max_memory_bytes > 0
-                && (self.current_estimated_bytes() > self.limits.max_memory_bytes
-                    || self.arena.len().saturating_sub(self.reconciled_arena_len) >= 256)
-            {
-                if self.arena.len().saturating_sub(self.reconciled_arena_len) >= 256 {
+            let limit = self.limits.max_memory_bytes;
+            if limit > 0 {
+                let used = self.current_estimated_bytes();
+                if used >= limit {
+                    self.check_budget(0)?;
+                } else if used >= limit - limit / 4
+                    && self
+                        .incremental_alloc_bytes
+                        .saturating_add(self.arena.growth)
+                        >= (limit / 32).max(64 * 1024)
+                {
                     self.reconcile_memory_accounting();
+                    self.check_budget(0)?;
                 }
-                self.check_budget(0)?;
             }
         }
         Ok(())
@@ -1237,16 +1314,13 @@ impl RequestIsolate {
             return Ok(PhpValue::Bool(true));
         }
         self.included_files.insert(canon.clone());
-        let program = match self
-            .script_cache
-            .load_or_parse_sandbox(&canon, &self.sandbox)
-        {
+        let program = match self.script_cache.load_script(&canon, &self.sandbox) {
             Ok(p) => p,
             Err(e) => {
                 return Err(self.throw_error("ParseError", &e.to_string()));
             }
         };
-        self.exec_program(program)
+        self.exec_with_context(program.0, program.1)
     }
 
     pub fn exec_program(&mut self, program: Arc<Program>) -> Result<PhpValue, VmSignal> {
@@ -1256,7 +1330,15 @@ impl RequestIsolate {
             program.strict_types,
             None,
         ));
-        self.ctx_stack.push(Arc::clone(&ctx));
+        self.exec_with_context(program, ctx)
+    }
+
+    fn exec_with_context(
+        &mut self,
+        program: Arc<Program>,
+        ctx: Arc<FileCtx>,
+    ) -> Result<PhpValue, VmSignal> {
+        self.ctx_stack.push(ctx);
         self.hoist_declarations(&program.statements);
         let main_boundary = self.plain_object_gc_at.is_some()
             && self.ctx_stack.len() == 2

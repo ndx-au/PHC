@@ -178,10 +178,12 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "openbsd")]
+#[cfg(any(target_os = "openbsd", target_os = "macos"))]
 mod platform {
     use super::*;
-    use rustix::process::{Pid, Resource, Rlimit, Signal, kill_process_group, setrlimit};
+    use rustix::process::{Pid, Signal, kill_process_group};
+    #[cfg(target_os = "openbsd")]
+    use rustix::process::{Resource, Rlimit, setrlimit};
     use std::os::unix::process::CommandExt;
 
     pub(super) struct Isolation {
@@ -234,6 +236,7 @@ mod platform {
         !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
     }
 
+    #[cfg(target_os = "openbsd")]
     pub(super) fn limit_child(cfg: &AppConfig) -> io::Result<()> {
         let limit = Some(limit_bytes(cfg));
         setrlimit(
@@ -247,7 +250,64 @@ mod platform {
     }
 }
 
+// Darwin has no reliable address-space limit for these workers. Sample the
+// leader even when idle, and fail closed if RSS becomes unreadable.
+#[cfg(target_os = "macos")]
+struct RssMonitor {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[cfg(target_os = "macos")]
+impl RssMonitor {
+    fn start(child: &Child, stream: &UnixStream, limit: u64) -> io::Result<Self> {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let group = Pid::from_child(child);
+        let ipc = stream.try_clone()?;
+        let pid = child.id().to_string();
+        let (stop, rx) = channel();
+        let thread = std::thread::Builder::new()
+            .name("phc-rss".into())
+            .spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(POLL) {
+                    let rss = Command::new("/bin/ps")
+                        .env_clear()
+                        .args(["-p", &pid, "-o", "rss="])
+                        .output()
+                        .ok()
+                        .filter(|out| out.status.success())
+                        .and_then(|out| String::from_utf8(out.stdout).ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    match rss {
+                        Some(kib) if kib <= limit / 1024 => continue,
+                        Some(kib) => {
+                            eprintln!("phc: worker {pid} RSS exceeded threshold ({kib} KiB)")
+                        }
+                        None => eprintln!("phc: worker {pid} RSS unavailable"),
+                    }
+                    // Wake the supervisor, which owns group termination and
+                    // reaping. An idle worker must also stop immediately.
+                    if let Err(e) = kill_process_group(group, Signal::KILL) {
+                        eprintln!("phc: cannot kill monitored worker group: {e}");
+                    }
+                    let _ = ipc.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            })?;
+        Ok(Self { stop, thread })
+    }
+
+    fn stop(self) {
+        // Join before reaping the leader so the group ID cannot be reused.
+        let _ = self.stop.send(());
+        let _ = self.thread.join();
+    }
+}
+
 struct Worker {
+    #[cfg(target_os = "macos")]
+    monitor: Option<RssMonitor>,
     child: Child,
     stream: UnixStream,
     #[cfg(target_os = "linux")]
@@ -312,6 +372,8 @@ impl Supervisor {
             .stdout(Stdio::from(stdout))
             .spawn()?;
         self.worker = Some(Worker {
+            #[cfg(target_os = "macos")]
+            monitor: None,
             child,
             stream,
             #[cfg(target_os = "linux")]
@@ -322,6 +384,14 @@ impl Supervisor {
         let setup = (|| {
             #[cfg(target_os = "linux")]
             self.metrics.isolation.place(&worker.child)?;
+            #[cfg(target_os = "macos")]
+            {
+                worker.monitor = Some(RssMonitor::start(
+                    &worker.child,
+                    &worker.stream,
+                    self.metrics.isolation.limit()?,
+                )?);
+            }
             let mut ipc = Transfer {
                 stream: &mut worker.stream,
                 deadline,
@@ -391,6 +461,8 @@ impl Supervisor {
             let (meta, body) = JobMeta::from_job(job, remaining);
             send_json(&mut ipc, &meta, METADATA_LIMIT)?;
             send_frame(&mut ipc, &body)?;
+            drop(body);
+            drop(meta);
             let meta: ResultMeta = recv_json(&mut ipc, METADATA_LIMIT)?;
             meta.validate()?;
             #[cfg(feature = "ndx")]
@@ -435,6 +507,10 @@ impl Supervisor {
     fn retire(&mut self) {
         if let Some(mut worker) = self.worker.take() {
             let _ = worker.stream.shutdown(std::net::Shutdown::Both);
+            #[cfg(target_os = "macos")]
+            if let Some(monitor) = worker.monitor.take() {
+                monitor.stop();
+            }
             self.metrics.isolation.terminate(&mut worker.child);
         }
     }
@@ -496,7 +572,7 @@ impl Write for Transfer<'_> {
 #[derive(Serialize, Deserialize)]
 enum Input {
     Int(i64),
-    String(Arc<str>),
+    String(Arc<String>),
     Array(Vec<(ArrayKey, Input)>),
 }
 
@@ -660,19 +736,11 @@ fn read_length(io: &mut impl Read, max: usize) -> io::Result<usize> {
     Ok(size)
 }
 
-fn read_payload(io: &mut impl Read, size: usize) -> io::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    // Grow with actual bytes received, so a length prefix alone cannot allocate the whole cap.
-    let bytes = io.take(size as u64).read_to_end(&mut body)?;
-    if bytes != size {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(body)
-}
-
 fn recv_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
     let size = read_length(io, max)?;
-    read_payload(io, size)
+    let mut body = vec![0; size];
+    io.read_exact(&mut body)?;
+    Ok(body)
 }
 
 fn send_frame(io: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -744,5 +812,23 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
         send_json(&mut output, &meta, METADATA_LIMIT)?;
         send_frame(&mut output, &result.body)?;
         output.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    #[test]
+    fn checked_frame_reads() {
+        let mut data = Vec::new();
+        send_frame(&mut data, b"abc").unwrap();
+        let mut input = data.as_slice();
+        assert!(recv_frame(&mut input, 2).is_err());
+        assert_eq!(input, b"abc");
+        assert_eq!(
+            recv_frame(&mut &data[..6], 3).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(recv_frame(&mut data.as_slice(), 3).unwrap(), b"abc");
     }
 }

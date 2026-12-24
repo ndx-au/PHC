@@ -420,8 +420,10 @@ fn current_call_args(iso: &mut RequestIsolate, name: &str) -> Result<Vec<PhpValu
     let mut args = iso.frame().args.clone();
     for (i, name) in iso
         .frame()
-        .argument_names
+        .parameters
         .iter()
+        .take_while(|p| !p.variadic)
+        .map(|p| &p.name)
         .enumerate()
         .take(args.len())
     {
@@ -439,13 +441,15 @@ fn declared_types(iso: &RequestIsolate, kind: u8) -> PhpValue {
         _ => !c.is_interface && !c.is_trait,
     };
     let mut names: Vec<PhpValue> = iso
+        .extensions
         .classes
         .values()
+        .chain(iso.classes.values())
         .filter(|c| matches(c))
         .map(|c| PhpValue::from_string(&c.name))
         .collect();
     for (alias, original) in &iso.class_aliases {
-        if iso.classes.get(original).is_some_and(matches) {
+        if iso.class_def(original).is_some_and(matches) {
             names.push(PhpValue::from_string(alias));
         }
     }
@@ -692,7 +696,7 @@ fn class_exists(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let name = ctx.arg_or_null(0).to_php_string();
     let autoload = ctx.arg(1).map(PhpValue::is_truthy).unwrap_or(true);
     let lower = iso.canonical_class_key(&name.trim_start_matches('\\').to_ascii_lowercase());
-    if iso.classes.contains_key(&lower) {
+    if iso.class_def(&lower).is_some() {
         return Ok(PhpValue::Bool(true));
     }
     if autoload {
@@ -709,7 +713,7 @@ fn enum_exists(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     }
     let lower = iso.canonical_class_key(&name.trim_start_matches('\\').to_ascii_lowercase());
     Ok(PhpValue::Bool(
-        iso.classes.get(&lower).is_some_and(|c| c.is_enum),
+        iso.class_def(&lower).is_some_and(|c| c.is_enum),
     ))
 }
 
@@ -751,7 +755,7 @@ fn property_exists(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let Some(mut class) = class_of_arg(iso, &target)? else {
         return Ok(PhpValue::Bool(false));
     };
-    while let Some(def) = iso.classes.get(&class) {
+    while let Some(def) = iso.class_def(&class) {
         if def.properties.contains_key(&prop) || def.static_properties.contains_key(&prop) {
             return Ok(PhpValue::Bool(true));
         }
@@ -927,7 +931,7 @@ fn get_parent_class(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
         None => iso.frame().class.clone().map(|c| c.to_ascii_lowercase()),
     };
     Ok(class
-        .and_then(|c| iso.classes.get(&c))
+        .and_then(|c| iso.class_def(&c))
         .and_then(|d| d.parent.clone())
         .map(PhpValue::from_string)
         .unwrap_or(PhpValue::Bool(false)))
@@ -957,7 +961,7 @@ fn get_class_vars(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
         ));
     };
     let mut chain = Vec::new();
-    while let Some(definition) = iso.classes.get(&class) {
+    while let Some(definition) = iso.class_def(&class) {
         if chain.len() >= 128 {
             break;
         }
@@ -1008,7 +1012,7 @@ fn get_class_methods(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     };
     let mut names = PhpArray::new();
     let mut seen = std::collections::HashSet::new();
-    while let Some(def) = iso.classes.get(&class) {
+    while let Some(def) = iso.class_def(&class) {
         for m in def.methods.values() {
             if seen.insert(m.decl.name.to_ascii_lowercase()) {
                 names.push(PhpValue::from_string(&m.decl.name));

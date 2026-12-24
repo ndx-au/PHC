@@ -145,6 +145,41 @@ impl ResourceArena {
     }
 }
 
-pub type ObjectArena = SlotMap<ObjectId, PhpObject>;
+/// Account at insertion so native extensions and VM-created objects use
+/// the same meter, including objects populated before insertion.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectArena {
+    slots: SlotMap<ObjectId, PhpObject>,
+    pub(crate) growth: usize,
+}
+
+impl ObjectArena {
+    pub fn insert(&mut self, object: PhpObject) -> ObjectId {
+        let base = std::mem::size_of::<PhpObject>() + object.class_name.len();
+        self.growth = self.growth.saturating_add(base);
+        for value in object.properties.values() {
+            let payload = match value {
+                PhpValue::String(text) => 24 + text.len(),
+                PhpValue::Array(array) => 48 + array.len() * 32,
+                _ => 16,
+            };
+            self.growth = self.growth.saturating_add(48 + payload);
+        }
+        self.slots.insert(object)
+    }
+}
+
+impl std::ops::Deref for ObjectArena {
+    type Target = SlotMap<ObjectId, PhpObject>;
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
+}
+
+impl std::ops::DerefMut for ObjectArena {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots
+    }
+}
 pub type ClosureArena = SlotMap<ClosureId, PhpClosure>;
 pub type RefArena = SlotMap<RefId, PhpValue>;

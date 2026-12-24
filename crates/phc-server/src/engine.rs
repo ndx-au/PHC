@@ -261,7 +261,10 @@ impl Engine {
         iso.limits.deadline = Some(Instant::now() + Duration::from_secs(120));
         let mut files: Vec<PathBuf> = Vec::new();
         for dir in &self.cfg.worker.preload {
-            collect_php(dir, &mut files, 0);
+            match self.filesystem.check_path(dir) {
+                Ok(root) => collect_php(&root, &mut files, 0),
+                Err(error) => eprintln!("phc worker: not preloading {}: {error}", dir.display()),
+            }
         }
         files.sort();
         files.retain(

@@ -7,7 +7,7 @@ use crate::pool::{PhpPool, PoolError};
 use crate::request::{BodyLimits, RequestHead, Response, parse_body};
 use crate::router::{Route, resolve};
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
@@ -20,6 +20,7 @@ pub struct App {
     pub metrics: Arc<Metrics>,
     pub(crate) draining: tokio::sync::watch::Sender<bool>,
     ingress: Arc<tokio::sync::Semaphore>,
+    static_buffers: Arc<tokio::sync::Semaphore>,
     buffers: Arc<tokio::sync::Semaphore>,
     pub connections: Arc<tokio::sync::Semaphore>,
     rate_limit: crate::rate_limit::RateLimiter,
@@ -29,7 +30,7 @@ pub struct App {
 
 enum Execution {
     Threads(Arc<Engine>),
-    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
     Supervised {
         workers: Vec<std::sync::Mutex<crate::supervised::Supervisor>>,
         worker_metrics: Vec<Arc<crate::supervised::WorkerMetrics>>,
@@ -38,18 +39,18 @@ enum Execution {
 }
 
 enum ExecutionError {
-    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
     Deadline,
-    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
     Unavailable,
-    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
     Worker,
     Thread(PoolError),
 }
 
 impl Execution {
     fn new(engine: Arc<Engine>) -> Result<Self, String> {
-        #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+        #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
         if engine.cfg.server.is_supervised() {
             let mut workers = Vec::with_capacity(engine.cfg.server.workers);
             let mut worker_metrics = Vec::with_capacity(engine.cfg.server.workers);
@@ -72,7 +73,7 @@ impl Execution {
     fn run(&self, _index: usize, job: PhpJob) -> Result<PhpResult, ExecutionError> {
         match self {
             Self::Threads(engine) => Ok(engine.execute(job)),
-            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Self::Supervised {
                 workers, stopping, ..
             } => {
@@ -93,7 +94,7 @@ impl Execution {
     fn cached_scripts(&self) -> usize {
         match self {
             Self::Threads(engine) => engine.cache.len(),
-            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Self::Supervised { .. } => 0,
         }
     }
@@ -101,7 +102,47 @@ impl Execution {
 
 pub(crate) struct Admission {
     _request: tokio::sync::OwnedSemaphorePermit,
-    _buffer: tokio::sync::OwnedSemaphorePermit,
+    buffers: Arc<tokio::sync::Semaphore>,
+    buffer: std::sync::Mutex<tokio::sync::OwnedSemaphorePermit>,
+    max_body: u64,
+}
+impl Admission {
+    // FastCGI can pass the same bytes through dispatch again. Charge the
+    // high-water mark once, including streams that understate their length.
+    pub(crate) fn charge(&self, bytes: u64) -> Result<(), u16> {
+        if bytes > self.max_body {
+            return Err(413);
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut held = self.buffer.lock().unwrap();
+        let extra = bytes
+            .div_ceil(1 << 20)
+            .saturating_sub(held.num_permits() as u64);
+        if extra > 0 {
+            held.merge(
+                self.buffers
+                    .clone()
+                    .try_acquire_many_owned(extra as u32)
+                    .map_err(|_| 503u16)?,
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn declared(&self, head: &RequestHead) -> Result<(), u16> {
+        match head.header("content-length") {
+            Some(n) if !n.is_empty() => self.charge(n.trim().parse().map_err(|_| 413u16)?),
+            _ => Ok(()),
+        }
+    }
+    fn rejection(status: u16) -> Response {
+        if status == 413 {
+            Response::text(413, "Payload Too Large\n")
+        } else {
+            Response::text(503, "Service Unavailable: buffer capacity\n").header("Retry-After", "1")
+        }
+    }
 }
 struct LeasedBody {
     body: Bytes,
@@ -187,6 +228,9 @@ impl App {
         let connections = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_connections));
         let rate_limit = crate::rate_limit::RateLimiter::new(&cfg.server);
         Ok(Arc::new(Self {
+            static_buffers: Arc::new(tokio::sync::Semaphore::new(
+                cfg.server.max_buffered_body_mb as usize,
+            )),
             rate_limit,
             cfg,
             draining: tokio::sync::watch::channel(false).0,
@@ -211,7 +255,7 @@ impl App {
     pub(crate) fn stop(&self) {
         match &*self.execution {
             Execution::Threads(engine) => engine.stop(),
-            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Execution::Supervised { stopping, .. } => stopping.store(true, Ordering::Relaxed),
         }
     }
@@ -238,13 +282,12 @@ impl App {
 
     pub(crate) fn reserve_ingress(self: &Arc<Self>) -> Option<Arc<Admission>> {
         let request = Arc::clone(&self.ingress).try_acquire_owned().ok()?;
-        let cost = (self.cfg.server.max_body_mb as u32).max(self.cfg.server.max_static_mb as u32);
-        let buffer = Arc::clone(&self.buffers)
-            .try_acquire_many_owned(cost)
-            .ok()?;
+        let buffer = Arc::clone(&self.buffers).try_acquire_many_owned(0).ok()?;
         Some(Arc::new(Admission {
             _request: request,
-            _buffer: buffer,
+            buffer: std::sync::Mutex::new(buffer),
+            buffers: self.buffers.clone(),
+            max_body: self.cfg.server.max_body_mb * (1 << 20),
         }))
     }
 
@@ -332,6 +375,12 @@ impl App {
                 }
             }
         };
+        if let Some(lease) = &admission
+            && let Err(status) = lease.declared(&head)
+        {
+            self.metrics.observe(status, started);
+            return Admission::rejection(status);
+        }
         let mut resp = self
             .route(head, body, &request_id, admission.clone(), deadline)
             .await;
@@ -430,7 +479,7 @@ impl App {
                     }
                     text
                 };
-                #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+                #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
                 let text = if matches!(&*self.execution, Execution::Supervised { .. }) {
                     let execution = Arc::clone(&self.execution);
                     match tokio::task::spawn_blocking(move || {
@@ -469,7 +518,8 @@ impl App {
                 Response::text(301, "Moved Permanently\n").header("Location", &to)
             }
             Route::Static(path) => {
-                crate::static_files::serve(
+                crate::static_files::serve_bounded(
+                    Some(self.static_buffers.clone()),
                     &head,
                     &path,
                     &self.static_fs,
@@ -524,6 +574,21 @@ impl App {
         };
         let upload_dir = self.cfg.upload_dir();
         let body_timer = self.metrics.timer(0);
+        let lease = admission.clone();
+        let mut received = 0u64;
+        let failure = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let signal = failure.clone();
+        let body = body.map(move |item| {
+            let bytes = item.map_err(|e| std::io::Error::other(e.to_string()))?;
+            received = received.saturating_add(bytes.len() as u64);
+            if let Some(lease) = &lease
+                && let Err(status) = lease.charge(received)
+            {
+                signal.store(status, Ordering::Relaxed);
+                return Err(std::io::Error::other("request body limit"));
+            }
+            Ok(bytes)
+        });
         let parsed = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             parse_body(&head, body, self.limits(), &upload_dir),
@@ -533,6 +598,10 @@ impl App {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => {
                 cancel.completed = true;
+                let status = failure.load(Ordering::Relaxed);
+                if status != 0 {
+                    return Admission::rejection(status);
+                }
                 return e.response();
             }
             Err(_) => {
@@ -607,14 +676,14 @@ impl App {
                 );
                 Response::text(500, "Internal Server Error\n")
             }
-            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Err(ExecutionError::Deadline) => Response::text(504, "Gateway Timeout\n"),
-            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Err(ExecutionError::Unavailable) => {
                 Response::text(503, "Service Unavailable: worker starting\n")
                     .header("Retry-After", "1")
             }
-            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Err(ExecutionError::Worker) => {
                 self.metrics.php_failures.fetch_add(1, Ordering::Relaxed);
                 Response::text(500, "Internal Server Error\n")
@@ -623,5 +692,33 @@ impl App {
                 Response::text(503, "Service Unavailable: shutting down\n")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn charges_round_up_once_and_release_on_drop() {
+        let buffers = Arc::new(tokio::sync::Semaphore::new(2));
+        let lease = Admission {
+            _request: Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+            buffer: std::sync::Mutex::new(buffers.clone().try_acquire_many_owned(0).unwrap()),
+            buffers: buffers.clone(),
+            max_body: 3 << 20,
+        };
+        lease.charge(0).unwrap();
+        assert_eq!(buffers.available_permits(), 2);
+        lease.charge(1).unwrap();
+        lease.charge(1 << 20).unwrap();
+        assert_eq!(buffers.available_permits(), 1);
+        lease.charge((1 << 20) + 1).unwrap();
+        assert_eq!(buffers.available_permits(), 0);
+        assert_eq!(lease.charge(3 << 20), Err(503));
+        assert_eq!(lease.charge((3 << 20) + 1), Err(413));
+        drop(lease);
+        assert_eq!(buffers.available_permits(), 2);
     }
 }

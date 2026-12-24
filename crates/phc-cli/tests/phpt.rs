@@ -202,8 +202,8 @@ fn checked_in_phpt_corpus_passes_ratchet() {
     );
 
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
-    assert_eq!(json["total"], 14);
-    assert_eq!(json["pass"], 14);
+    assert_eq!(json["total"], 15);
+    assert_eq!(json["pass"], 15);
     assert_eq!(json["fail"], 0);
     assert_eq!(json["ratchet_ok"], true);
 }

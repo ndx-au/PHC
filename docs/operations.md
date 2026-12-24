@@ -55,9 +55,11 @@ removed while any PHC process uses the directory; prune them only during offline
 maintenance. Large session stores may need an external storage backend.
 
 Admission limits cover request parsing, queued/running PHP and buffered response
-ownership. Buffer reservations are conservative: each request reserves the larger
-of max body/static size. Saturation returns 503 before body parsing; oversize bodies
-or static files return 413; deadlines return 504 (body receive timeouts use 408).
+ownership. HTTP and FastCGI reserve whole MiB for declared request bytes and
+grow the reservation as additional bytes arrive. Empty bodies cost zero. Static
+responses use a separate pool of the same size, charged by file length.
+Saturation returns 503. Oversize bodies or static files return 413. Deadlines
+return 504 (body receive timeouts use 408).
 The optional rate limiter uses monotonic per-IP token buckets shared by HTTP and
 FastCGI. Zero `requests_per_second` disables it. Exhaustion returns 429 with integer
 `Retry-After`; health and metrics are exempt. Tracking is bounded by

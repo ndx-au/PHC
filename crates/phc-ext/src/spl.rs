@@ -2262,7 +2262,7 @@ fn introspection_class(
     }
     let name = ctx.arg_or_null(0).to_php_string();
     let key = iso.canonical_class_key(&name.trim_start_matches('\\').to_ascii_lowercase());
-    if iso.classes.contains_key(&key) {
+    if iso.class_def(&key).is_some() {
         return Ok(Some(key));
     }
     if ctx.arg(1).is_none_or(PhpValue::is_truthy)
@@ -2293,8 +2293,7 @@ fn class_parents(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
     };
     let mut arr = PhpArray::new();
     let mut current = iso
-        .classes
-        .get(&name)
+        .class_def(&name)
         .filter(|c| !c.is_interface)
         .and_then(|c| c.parent.clone());
     let mut seen = std::collections::HashSet::new();
@@ -2305,7 +2304,7 @@ fn class_parents(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
         }
         let display = iso.class_display_name(&key);
         arr.insert(display.clone(), PhpValue::from_string(display));
-        current = iso.classes.get(&key).and_then(|c| c.parent.clone());
+        current = iso.class_def(&key).and_then(|c| c.parent.clone());
     }
     Ok(arr_val(arr))
 }

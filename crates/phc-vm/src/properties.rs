@@ -10,7 +10,7 @@ impl RequestIsolate {
     pub(crate) fn declared_property_contract(&self, class: &str, name: &str) -> Option<Contract> {
         let mut class = self.canonical_class_key(&class.to_ascii_lowercase());
         for _ in 0..64 {
-            let def = self.classes.get(&class)?;
+            let def = self.class_def(&class)?;
             if let Some(property) = def.properties.get(name) {
                 return Some((
                     class,
@@ -119,6 +119,21 @@ impl RequestIsolate {
             })
             .unwrap_or_default()
     }
+    /// Borrow a public property name only until its value is ready to encode.
+    pub fn public_property_at(&self, id: ObjectId, index: usize) -> Option<(&str, PhpValue)> {
+        let (key, _) = self.arena.get(id)?.properties.get_index(index)?;
+        let visible = match self.instance_property_contract(id, key, false) {
+            Some((_, p, _)) => p.visibility == Visibility::Public,
+            None => !key.starts_with('\0'),
+        };
+        visible.then(|| {
+            (
+                Self::property_display_name(key),
+                self.stored_property_value(id, key),
+            )
+        })
+    }
+
     /// PHP property names/values visible in caller scope, or public-only for encoders.
     pub fn object_properties(&self, id: ObjectId, public_only: bool) -> IndexMap<String, PhpValue> {
         let mut out = IndexMap::new();

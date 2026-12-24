@@ -9,6 +9,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[derive(Debug)]
+pub(crate) struct PinnedRoot {
+    canonical: PathBuf,
+    dir: Arc<Dir>,
+}
+
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -37,14 +43,18 @@ impl SandboxPolicy {
         for root in roots {
             let root = normalize_lexically(&root);
             if let std::collections::hash_map::Entry::Vacant(entry) = pinned.entry(root.clone()) {
-                let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
-                entry.insert(Arc::new(dir));
+                let canonical = root.canonicalize()?;
+                let dir = Dir::open_ambient_dir(&canonical, cap_std::ambient_authority())?;
+                entry.insert(PinnedRoot {
+                    canonical,
+                    dir: Arc::new(dir),
+                });
             }
         }
         Ok(())
     }
 
-    fn cap_path(&self, path: &Path) -> io::Result<(Arc<Dir>, PathBuf)> {
+    pub(crate) fn cap_path(&self, path: &Path) -> io::Result<(Arc<Dir>, PathBuf)> {
         let path = normalize_lexically(path);
         let roots = if self.allowed_roots.is_empty() {
             vec![PathBuf::from("/")]
@@ -54,19 +64,22 @@ impl SandboxPolicy {
         self.pin_roots()?;
         let pinned = self.fs_roots.lock().map_err(|_| denied())?;
         // Prefer the most specific configured capability, never the ambient process root.
-        let mut candidates: Vec<_> = roots.into_iter().map(|p| normalize_lexically(&p)).collect();
-        candidates.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-        for root in candidates {
-            if let Ok(relative) = path.strip_prefix(&root) {
-                let relative = if relative.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    relative.to_path_buf()
-                };
-                return Ok((Arc::clone(pinned.get(&root).ok_or_else(denied)?), relative));
-            }
-        }
-        Err(denied())
+        let (root, relative) = roots
+            .iter()
+            .filter_map(|key| pinned.get(&normalize_lexically(key)))
+            .filter_map(|root| {
+                path.strip_prefix(&root.canonical)
+                    .ok()
+                    .map(|relative| (root, relative))
+            })
+            .max_by_key(|(root, _)| root.canonical.components().count())
+            .ok_or_else(denied)?;
+        let relative = if relative.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            relative.to_path_buf()
+        };
+        Ok((Arc::clone(&root.dir), relative))
     }
 
     pub fn grant_upload_read(&mut self, path: &Path) -> io::Result<()> {

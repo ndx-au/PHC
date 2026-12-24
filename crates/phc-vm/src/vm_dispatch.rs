@@ -61,6 +61,65 @@ impl RequestIsolate {
         }
         let mut stack: Vec<PhpValue> = Vec::with_capacity(16);
         self.dispatch_chunk(chunk, &mut locals, &mut stack)
+            .map(Option::unwrap_or_default)
+    }
+
+    // Reference arguments require lvalues and writeback. Decide before running
+    // any instructions so falling back never replays side effects.
+    pub(crate) fn can_bind_chunk(&self, verified: &VerifiedChunk) -> bool {
+        let chunk = verified.chunk();
+        if self.frame().this_obj.is_none() && chunk.local_names.iter().any(|n| n == "this") {
+            return false;
+        }
+        for op in &chunk.code {
+            let params = match *op {
+                Op::CallNamed { name_const, .. } => chunk
+                    .constants
+                    .get(name_const as usize)
+                    .and_then(|name| self.callable_parameters(name)),
+                Op::CallMethod {
+                    receiver,
+                    name_const,
+                    ..
+                } => {
+                    let Some(var) = chunk.local_names.get(usize::from(receiver)) else {
+                        return false;
+                    };
+                    let Some(PhpValue::Object(id)) = self.read_var(var) else {
+                        return false;
+                    };
+                    let Some(PhpValue::String(name)) = chunk.constants.get(name_const as usize)
+                    else {
+                        return false;
+                    };
+                    let reassigned = chunk.code.iter().any(|op| {
+                        matches!(op, Op::StoreLocal(i) | Op::StoreLocalPop(i) if *i == receiver)
+                    });
+                    if reassigned {
+                        return false;
+                    }
+                    self.method_parameters(&self.object_class_lower(id), name)
+                }
+                _ => continue,
+            };
+            if params.is_some_and(|params| params.iter().any(|p| p.by_ref)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn execute_bound_chunk(
+        &mut self,
+        verified: &VerifiedChunk,
+    ) -> Result<Option<PhpValue>, VmSignal> {
+        let chunk = verified.chunk();
+        let mut locals = chunk
+            .local_names
+            .iter()
+            .map(|name| self.read_var(name).unwrap_or_default())
+            .collect();
+        self.dispatch_chunk(chunk, &mut locals, &mut Vec::with_capacity(16))
     }
 
     /// Execute a [`VerifiedChunk`] representing a loop or statement block inside the current
@@ -99,17 +158,37 @@ impl RequestIsolate {
         result.map(|_| ())
     }
 
+    // Magic property access and calls may both re-enter PHP and run GC.
+    fn with_rooted_frame<T>(
+        &mut self,
+        locals: &mut Vec<PhpValue>,
+        stack: &mut Vec<PhpValue>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.bytecode_frames.push(BytecodeFrame {
+            locals: std::mem::take(locals),
+            stack: std::mem::take(stack),
+        });
+        let result = run(self);
+        if let Some(frame) = self.bytecode_frames.pop() {
+            *locals = frame.locals;
+            *stack = frame.stack;
+        }
+        result
+    }
+
     fn dispatch_chunk(
         &mut self,
         chunk: &Chunk,
         locals: &mut Vec<PhpValue>,
         stack: &mut Vec<PhpValue>,
-    ) -> Result<PhpValue, VmSignal> {
+    ) -> Result<Option<PhpValue>, VmSignal> {
         let code = &chunk.code;
         let lines = &chunk.lines;
         let constants = &chunk.constants;
         let mut pc: usize = 0;
         let mut tick: u32 = 0;
+        let mut leaf_cache = crate::integer_leaf::LeafCache::default();
 
         while pc < code.len() {
             let op = code[pc];
@@ -196,16 +275,9 @@ impl RequestIsolate {
                             self.increment_value(old, inc)?
                         } else {
                             let value = old.clone();
-                            self.bytecode_frames.push(BytecodeFrame {
-                                locals: std::mem::take(locals),
-                                stack: std::mem::take(stack),
-                            });
-                            let result = self.increment_value(&value, inc);
-                            if let Some(frame) = self.bytecode_frames.pop() {
-                                *locals = frame.locals;
-                                *stack = frame.stack;
-                            }
-                            result?
+                            self.with_rooted_frame(locals, stack, |iso| {
+                                iso.increment_value(&value, inc)
+                            })?
                         }
                     };
                     let old = std::mem::replace(&mut locals[index], next);
@@ -281,18 +353,36 @@ impl RequestIsolate {
                 Op::Concat => {
                     let rhs = stack.pop().unwrap_or(PhpValue::Null);
                     let lhs = stack.pop().unwrap_or(PhpValue::Null);
-                    let s = format!("{}{}", lhs.to_php_string(), rhs.to_php_string());
-                    self.record_alloc(24 + s.len());
-                    if self.limits.max_memory_bytes > 0
-                        && self
-                            .cached_heap_bytes
-                            .saturating_add(self.incremental_alloc_bytes)
-                            > self.limits.max_memory_bytes
+                    let mut buf = match lhs {
+                        PhpValue::String(s) => s,
+                        other => Arc::new(other.to_php_string()),
+                    };
+                    let suffix = match rhs {
+                        PhpValue::String(s) => s,
+                        other => Arc::new(other.to_php_string()),
+                    };
+                    // Release only the slot about to be overwritten. Other
+                    // aliases, including the RHS, still protect their copy.
+                    if let Some(Op::StoreLocal(slot) | Op::StoreLocalPop(slot)) = code.get(pc)
+                        && let Some(dest) = locals.get_mut(usize::from(*slot))
+                        && let PhpValue::String(s) = dest
+                        && Arc::ptr_eq(&buf, s)
                     {
-                        self.current_line = line;
-                        self.tick()?;
+                        *dest = PhpValue::Null;
                     }
-                    stack.push(PhpValue::String(Arc::from(s)));
+                    let copied = if Arc::strong_count(&buf) > 1 {
+                        buf.len()
+                    } else {
+                        0
+                    };
+                    let limit = self.limits.max_memory_bytes;
+                    if limit > 0 && buf.len().saturating_add(suffix.len()) > limit {
+                        self.current_line = line;
+                        self.check_budget(buf.len().saturating_add(suffix.len()))?;
+                    }
+                    Arc::make_mut(&mut buf).push_str(&suffix);
+                    self.record_alloc(copied + suffix.len());
+                    stack.push(PhpValue::String(buf));
                 }
                 Op::BitAnd => {
                     let rhs = stack.pop().unwrap_or(PhpValue::Null);
@@ -466,7 +556,42 @@ impl RequestIsolate {
                         self.tick()?;
                     }
                 }
-                Op::CallNamed {
+                Op::GetProperty(index) | Op::SetProperty(index) => {
+                    let Some(PhpValue::String(name)) = constants.get(index as usize) else {
+                        return Err(self.fatal("Invalid property name"));
+                    };
+                    if matches!(op, Op::SetProperty(_)) {
+                        let value = stack.pop().unwrap_or_default();
+                        let Some(PhpValue::Object(id)) = stack.pop() else {
+                            return Err(
+                                self.throw_error("Error", "Using $this when not in object context")
+                            );
+                        };
+                        self.with_rooted_frame(locals, stack, |iso| {
+                            iso.write_path(
+                                &crate::eval::LPath {
+                                    base: crate::eval::LBase::Prop(id, name.to_string()),
+                                    dims: vec![],
+                                },
+                                value.clone(),
+                            )
+                        })?;
+                        stack.push(value);
+                    } else {
+                        let target = stack.pop().unwrap_or_default();
+                        let value = self.with_rooted_frame(locals, stack, |iso| {
+                            iso.read_property(&target, name)
+                        })?;
+                        stack.push(value);
+                    }
+                }
+                Op::CallMethod {
+                    receiver: _,
+                    name_const,
+                    argc,
+                    line: call_line,
+                }
+                | Op::CallNamed {
                     name_const,
                     argc,
                     line: call_line,
@@ -482,45 +607,54 @@ impl RequestIsolate {
                     };
                     let argc_usize = usize::from(argc);
                     let start = stack.len().saturating_sub(argc_usize);
+                    if matches!(op, Op::CallMethod { .. })
+                        && start > 0
+                        && let PhpValue::Object(id) = stack[start - 1]
+                        && let Some(value) =
+                            leaf_cache.call(self, pc, id, &fn_name, &stack[start..])
+                    {
+                        stack.truncate(start - 1);
+                        stack.push(PhpValue::Int(value));
+                        self.current_line = call_line;
+                        self.returned_reference = None;
+                        continue;
+                    }
+                    // A nested backtrace can inspect the caller's current parameters.
+                    for (name, value) in chunk
+                        .local_names
+                        .iter()
+                        .zip(locals.iter())
+                        .take(usize::from(chunk.param_count))
+                    {
+                        if let Some(crate::arena::VarSlot::Value(slot)) =
+                            self.frame_mut().vars.get_mut(name)
+                        {
+                            *slot = value.clone();
+                        }
+                    }
                     let call_args: Vec<PhpValue> = stack.drain(start..).collect();
 
-                    // Root current bytecode frame across the call so P05 GC traces it.
-                    let saved_locals = std::mem::take(locals);
-                    let saved_stack = std::mem::take(stack);
-                    self.bytecode_frames.push(BytecodeFrame {
-                        locals: saved_locals,
-                        stack: saved_stack,
-                    });
-
-                    // Fast-path: direct verified bytecode-to-bytecode call for simple user functions.
-                    let fast_callee = {
-                        let lower = fn_name.to_ascii_lowercase();
-                        self.functions.get(&lower).and_then(|f| {
-                            if f.return_type.is_none()
-                                && let Some(bc) = &f.bytecode
-                                && usize::from(bc.chunk().param_count) == call_args.len()
-                            {
-                                Some(Arc::clone(bc))
-                            } else {
-                                None
-                            }
-                        })
-                    };
-
-                    let call_res = if let Some(callee_bc) = fast_callee {
-                        self.execute_verified_chunk(&callee_bc, &call_args)
+                    let receiver = if matches!(op, Op::CallMethod { .. }) {
+                        stack.pop()
                     } else {
-                        self.current_line = call_line;
-                        self.call_function_named(&fn_name, call_args, indexmap::IndexMap::new())
-                            .map(|(v, _)| v)
+                        None
                     };
-
-                    if let Some(frame) = self.bytecode_frames.pop() {
-                        *locals = frame.locals;
-                        *stack = frame.stack;
-                    }
-
-                    stack.push(call_res?);
+                    self.current_line = call_line;
+                    let (value, _) =
+                        self.with_rooted_frame(locals, stack, |iso| match receiver {
+                            Some(target) => iso.call_method_on_value(
+                                &target,
+                                &fn_name,
+                                call_args,
+                                indexmap::IndexMap::new(),
+                            ),
+                            None => iso.call_function_named(
+                                &fn_name,
+                                call_args,
+                                indexmap::IndexMap::new(),
+                            ),
+                        })?;
+                    stack.push(value);
                 }
                 Op::ArrayDimFetch => {
                     let idx = stack.pop().unwrap_or(PhpValue::Null);
@@ -545,7 +679,7 @@ impl RequestIsolate {
                             bytes
                                 .get(pos)
                                 .map(|b| PhpValue::String(Arc::from(String::from(*b as char))))
-                                .unwrap_or_else(|| PhpValue::String(Arc::from("")))
+                                .unwrap_or_else(|| PhpValue::from_string(""))
                         }
                         _ => PhpValue::Null,
                     };
@@ -557,10 +691,10 @@ impl RequestIsolate {
                     self.echo(&s);
                 }
                 Op::Return => {
-                    return Ok(stack.pop().unwrap_or(PhpValue::Null));
+                    return Ok(stack.pop());
                 }
                 Op::Halt => {
-                    return Ok(PhpValue::Null);
+                    return Ok(None);
                 }
                 Op::InvalidOpcode(raw) => {
                     return Err(VmSignal::Error(VmError::RuntimeError {
@@ -571,7 +705,7 @@ impl RequestIsolate {
             }
         }
 
-        Ok(PhpValue::Null)
+        Ok(None)
     }
 }
 
@@ -579,6 +713,128 @@ impl RequestIsolate {
 mod tests {
     use super::*;
     use crate::{ScriptCache, core_registry, run_source_for_test};
+
+    #[test]
+    fn integer_leaf_falls_back_without_replaying_a_write() {
+        let mut iso = RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
+        let outcome = iso.execute_source(
+            r#"<?php
+            class Counter {
+                private int $n=1;
+                function step(int $shift):int {
+                    $this->n = $this->n + 1;
+                    $this->n = $this->n << $shift;
+                    return $this->n;
+                }
+                function run(int $shift):int {return $this->step($shift);}
+                function get():int {return $this->n;}
+            }
+            $c=new Counter();
+            echo $c->run(1);
+            try { $c->run(-1); } catch (ArithmeticError $error) { echo $c->get(); }
+        "#,
+            None,
+        );
+        assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+        assert!(
+            iso.classes["counter"].methods["step"]
+                .integer_leaf
+                .is_some()
+        );
+        assert_eq!(iso.take_output(), b"45");
+    }
+
+    #[test]
+    fn arguments_and_references_survive_frame_moves() {
+        let (output, outcome) = run_source_for_test(
+            r#"<?php
+            function inspect($a,$b=4,...$rest) {
+                $a++;
+                $args=func_get_args();
+                echo func_num_args(),$args[0],$args[1],$rest["key"];
+            }
+            class Probe {
+                function bump(&$i) { $i++; }
+                function run(int $i):int { $this->bump($i); return $i; }
+            }
+            inspect(b:9,a:3,key:7);
+            $p=new Probe();
+            echo $p->run(5);
+            function bump(&$x){ $x++; }
+            try { bump(1); } catch(Error $e){ echo $e->getMessage(); }
+            try { $p->run(other:3); } catch(Error $e){ echo $e->getMessage(); }
+        "#,
+        );
+        assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+        assert_eq!(
+            output,
+            "24976bump(): Argument #1 ($x) could not be passed by referenceUnknown named parameter $other"
+        );
+    }
+
+    #[test]
+    fn typed_method_dispatch_matches_forced_ast() {
+        let source = r#"<?php
+            interface Item {}
+            class Counter implements Item {
+                private int $acc = 2;
+                function step(int $x, int $y = 1 + 2): int {
+                    $this->acc = $this->acc * $x + $y;
+                    return $this->acc;
+                }
+                function run(?int $x): int|string { return $this->step($x); }
+            }
+            function pass(Item $v): Item { return $v; }
+            function show(float $x, bool $b, string $s): void { echo $x, $b, $s; }
+            $obj = pass(new Counter());
+            echo $obj->run("4");
+            show(2, 1, 3);
+        "#;
+        for fallback in [false, true] {
+            let mut iso = RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
+            let src = if fallback {
+                source
+                    .replace("{ return", "{ if(false){ compact('unused'); } return")
+                    .replace("{ echo", "{ if(false){ compact('unused'); } echo")
+                    .replace(
+                        "$this->acc =",
+                        "if(false){ compact('unused'); } $this->acc =",
+                    )
+            } else {
+                source.to_string()
+            };
+            let outcome = iso.execute_source(&src, None);
+            assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+            for name in ["step", "run"] {
+                assert_eq!(
+                    iso.classes["counter"].methods[name].bytecode.is_some(),
+                    !fallback
+                );
+            }
+            for name in ["pass", "show"] {
+                assert_eq!(iso.functions[name].bytecode.is_some(), !fallback);
+            }
+            assert_eq!(iso.take_output(), b"11213");
+        }
+    }
+
+    #[test]
+    fn strict_contract_failures_cross_bytecode_calls() {
+        let (out, outcome) = run_source_for_test(
+            r#"<?php declare(strict_types=1);
+            function typed(int $x) { return $x; }
+            function nested(): int { return typed("4"); }
+            function wrong(): int { return "4"; }
+            try { nested(); } catch (TypeError $e) { echo "argument"; }
+            try { wrong(); } catch (TypeError $e) { echo $e->getMessage(); }
+        "#,
+        );
+        assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+        assert_eq!(
+            out,
+            "argumentwrong(): Return value must be of type int, string returned"
+        );
+    }
 
     #[test]
     fn known_bad_unverified_corrupt_chunk_fails_closed() {

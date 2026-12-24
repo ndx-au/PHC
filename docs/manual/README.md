@@ -11,7 +11,7 @@ Read the manual in order, or jump to the topic that you need:
 
 1. [Quickstart](01-quickstart.md): Build `phc` with default or optional Cargo features, run PHP scripts from the CLI, and serve a local application.
 2. [Running Existing PHP Apps](02-running-apps.md): Inspect a codebase with `phc check`, load `php.ini` and `-d` overrides, run common PHP frameworks, and review differences from Zend PHP.
-3. [Production Deployment and Sandbox](03-production-and-sandbox.md): Write `phc.toml`, understand the deny-by-default sandbox, connect FastCGI to nginx or Caddy, and run supervised workers on Linux and OpenBSD.
+3. [Production Deployment and Sandbox](03-production-and-sandbox.md): Write `phc.toml`, understand the deny-by-default sandbox, connect FastCGI to nginx or Caddy, and run supervised workers on Linux, OpenBSD and macOS arm64.
 4. [Built-in and Optional Extensions](04-extensions.md): Use native PDO, mysqli, OpenSSL, GD, cURL, `pack`/`unpack`, `finfo`, XML/XPath 3.1, XSLT 3.0 (`xsl3`, enabled by default), and CommonMark XML 1.0 (`markdown-xml`, enabled by default).
 5. [Tuning and Troubleshooting](05-tuning-and-troubleshooting.md): Tune request-local cycle GC, memory metering, bytecode execution, `.phpt` conformance runs, and worker recycling.
 

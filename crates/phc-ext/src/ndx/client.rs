@@ -98,25 +98,23 @@ impl BrokerClient {
 
     async fn connect(&self) -> Result<UnixStream, Failure> {
         let deny = || Failure::new("peer");
-        let path = &self.socket;
-        if !path.is_absolute()
-            || path.canonicalize().map_err(transport)?.as_os_str() != path.as_os_str()
-        {
-            return Err(deny());
-        }
+        let path = super::socket_path(&self.socket, self.expected_broker_uid).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                deny()
+            } else {
+                transport(e)
+            }
+        })?;
         let dir = path
             .parent()
             .ok_or_else(deny)?
             .symlink_metadata()
             .map_err(transport)?;
-        // The socket belongs to the client. Authenticate the daemon on the connected fd.
-        if !dir.is_dir()
-            || dir.mode() & 0o022 != 0
-            || !path
-                .symlink_metadata()
-                .map_err(transport)?
-                .file_type()
-                .is_socket()
+        if !path
+            .symlink_metadata()
+            .map_err(transport)?
+            .file_type()
+            .is_socket()
         {
             return Err(deny());
         }
@@ -254,7 +252,10 @@ mod tests {
     use super::*;
     use std::{
         io::{Read, Write},
-        os::unix::net::{UnixListener, UnixStream},
+        os::unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
         sync::Arc,
         thread,
         time::Duration,
@@ -280,7 +281,10 @@ mod tests {
         h
     }
     fn fixture() -> (tempfile::TempDir, UnixListener, BrokerClient) {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let socket = d.path().join("b");
         let l = UnixListener::bind(&socket).unwrap();
         let c = BrokerClient {
@@ -339,8 +343,46 @@ mod tests {
         let (_dir, l, mut c) = fixture();
         c.expected_broker_uid += 1;
         assert_eq!(call(&c, &Notify::new(), 1000).unwrap_err().category, "peer");
-        assert_eq!(l.accept().unwrap().0.read(&mut [0]).unwrap(), 0);
+        l.set_nonblocking(true).unwrap();
+        match l.accept() {
+            Ok((mut stream, _)) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            }
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        }
     }
+
+    #[test]
+    fn rejects_socket_alias_relative_and_writable_parent() {
+        use std::os::unix::fs::symlink;
+        let (dir, _listener, mut c) = fixture();
+        let alias = dir.path().join("alias");
+        symlink(&c.socket, &alias).unwrap();
+        let original = c.socket.clone();
+        for path in [alias, PathBuf::from("relative")] {
+            c.socket = path;
+            assert_eq!(call(&c, &Notify::new(), 1000).unwrap_err().category, "peer");
+        }
+        c.socket = original;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(call(&c, &Notify::new(), 1000).unwrap_err().category, "peer");
+    }
+
+    #[test]
+    fn socket_path_rejects_group_writable_parent() {
+        let (dir, _listener, client) = fixture();
+        let check = || crate::ndx::socket_path(&client.socket, client.expected_broker_uid);
+        assert!(check().is_ok());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(
+            check().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
     #[test]
     fn declared_and_chunked_overflow() {
         for response in [

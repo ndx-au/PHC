@@ -66,13 +66,14 @@ PHC is **pre-release**. Source is available for evaluation, compatibility testin
 | Drupal 11 on SQLite and PostgreSQL | Documented acceptance workloads passed |
 | WordPress on MariaDB 11.4 and MySQL 8.4 | Documented acceptance workloads passed |
 | Composer, PHPUnit, Symfony, Laravel | Scoped offline smoke-test coverage |
-| Linux and OpenBSD 8.0 supervision | Implemented with recorded qualification |
+| Linux, OpenBSD 8.0, macOS arm64, and WSL2 | Linux cgroup v2, OpenBSD `RLIMIT_DATA`, macOS sampled RSS supervision, and WSL2 parity qualified |
 | NDX outbound calls and verified ingress | Implemented and opt-in (`--features ndx,ndx-ingress`) |
+| **M11** runtime and performance hardening | Completed (`53.5×` typed OOP, `58.1×` CoW array, `2,922×` DOM `loadXML`; see [P21](docs/decisions/p21-linux-qualification.md), [P22](docs/performance/p22-linux.md), [P23](docs/performance/p23-linux.md)) |
+| **M12–M15** pre-1.0 architecture redesign | Planned — ownership boundaries, 16-byte value/object foundation, unified iterative bytecode VM, 4 MiB default worker stacks (see [ROADMAP.md](ROADMAP.md)) |
 | **R06** protocol coverage and sustained fuzzing | Open |
 | **R08** hosted provenance and independent rebuild | Open |
-| **R09** repository administration qualification | Open |
+| **R09** repository administration qualification | In progress (branch protection active on staging) |
 | **R13** native resource assurance | Open |
-| **M11** runtime and performance hardening | In progress |
 | Production release | Pending qualification |
 
 Tracked acceptance runners create independent fixtures and public-safe JSON under [`docs/compatibility/`](docs/compatibility/):
@@ -94,7 +95,7 @@ See the [release checklist](docs/release-checklist.md) and [remediation record](
 | `phc-syntax` | PHP 8 lexer (HTML / `<?php` / `<?=`) and parser |
 | `phc-vm` | Per-request isolate, safe-Rust bytecode VM + AST fallback, cycle-collecting GC, incremental memory metering, OOP |
 | `phc-ext` | Native stdlib: strings, arrays, PCRE, JSON, `pack`/`unpack`, OpenSSL, date, fs, `finfo`, cURL (`curl_multi_*`), GD (incl. WebP/alpha/rotate), DOM/SimpleXML/XPath 3.1 (`xee-xpath`/`xot`), PDO, `mysqli`, sessions, plus default-on `xsl3` (XSLT 3.0) and `markdown-xml` (CommonMark XML 1.0) |
-| `phc-server` | HTTP (Hyper) and optional FastCGI, upload guards, worker pool, Linux/OpenBSD supervision |
+| `phc-server` | HTTP (Hyper) and optional FastCGI, upload guards, worker pool, Linux/OpenBSD/macOS/WSL2 supervision |
 | `phc-cli` | `phc` binary |
 
 ## Build

@@ -2,7 +2,7 @@
 # 3. Production Deployment and Sandbox
 
 PHC runs with a deny-by-default security posture for production HTTP and FastCGI workloads.
-This chapter covers `phc.toml` configuration, sandbox boundaries, reverse-proxy FastCGI routing, and supervised workers on Linux and OpenBSD.
+This chapter covers `phc.toml` configuration, sandbox boundaries, reverse-proxy FastCGI routing, and supervised workers on Linux, OpenBSD and macOS arm64.
 
 ## `phc.toml` Reference
 
@@ -136,6 +136,29 @@ Start PHC from a stable, trusted executable path. Replacements reopen that
 path. Keep the executable in place until the service has drained and restart
 the service when upgrading. OpenBSD rejects `supervised_cgroup`.
 
+### macOS arm64
+
+Build with the pinned Rust 1.89.0 toolchain and the Apple command line
+developer tools. Run `cargo build --locked --release -p phc-cli` and use
+`target/release/phc`. The default backend runs dedicated PHP threads.
+For process isolation, set `supervised = true` under `[server]` and leave
+`supervised_cgroup` unset. Keep the executable at a stable, trusted path.
+
+Each slot has a private Unix stream and its own process group. On a deadline
+or crash the parent kills the group and reaps the leader. Keep subprocesses
+disabled for untrusted workloads. A descendant can leave the group.
+
+**Memory monitoring is best effort.** On macOS 27.3 arm64, setting both soft
+and hard limits to 64, 128 or 256 MiB returned `EINVAL` for both `RLIMIT_DATA`
+and `RLIMIT_AS`. The parent instead waits 20 ms between invocations of
+`/bin/ps` per slot, including idle slots. It kills the group if the leader's
+RSS exceeds `supervised_memory_mb` or a sample fails. The memory limit metric
+reports that configured threshold. Sampling adds process overhead, excludes
+descendant memory and can miss brief spikes. A worker can overshoot or exhaust
+host memory before detection. Keep the cooperative PHP budget
+`limits.memory_mb` enabled and allow headroom for native allocations.
+Use a host with enforced memory isolation when a hard cap is required.
+
 ### Linux
 
 Set `server.supervised_cgroup` to the absolute path of a delegated cgroup v2
@@ -144,10 +167,25 @@ PHC creates a leaf per slot, sets `memory.max`, disables swap for the leaf,
 enables group OOM handling and uses `cgroup.kill` on retirement. Worker
 replacement uses `/proc/self/exe`.
 
+#### WSL2
+
+With `systemd=true` under `[boot]` in `/etc/wsl.conf`, WSL2 supports supervised
+workers using the delegated cgroup v2 setup above. Keep Unix sockets and
+runtime state on the distribution's native ext4 filesystem. NDX authenticates
+peers there with `SO_PEERCRED`. Binding an `AF_UNIX` socket on Windows DrvFs
+(`/mnt/c`) can fail with `EOPNOTSUPP`.
+
+Create socket parent directories with mode `0700` or `0755`. Ubuntu's default
+umask of `0002` can produce `0775`, which PHC rejects because the group can
+write to the directory.
+
 ### Memory settings and metrics
 
-On both systems `server.supervised_memory_mb` accepts 32 to 4096 MiB per slot
-and defaults to 256. This is separate from the PHP request budget in
+On all three systems `server.supervised_memory_mb` accepts 32 to 4096 MiB per slot
+and defaults to 256. On OpenBSD, leave at least 48 MiB above
+`server.php_stack_mb` for allocations charged against `RLIMIT_DATA`.
+For example, a 64 MiB worker can use an 8 MiB PHP stack. Test stack depth
+and peak memory with the application workload. This is separate from the PHP request budget in
 `limits.memory_mb`. Health reports `backend` as `supervised`. Metrics include
 `phc_supervised_worker_memory_limit_bytes` and
 `phc_supervised_worker_replacements_total` per slot. Only Linux exposes

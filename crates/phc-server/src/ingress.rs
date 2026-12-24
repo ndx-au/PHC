@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -117,25 +117,17 @@ pub(crate) fn bind(cfg: &AppConfig) -> Result<Option<Listener>, String> {
         return Err("missing ndx.ingress.services".into());
     }
     ingress.validate(cfg)?;
-    let dir = path
-        .parent()
-        .filter(|_| path.is_absolute() && path.file_name().is_some())
-        .ok_or("ndx.ingress.socket must be an absolute path")?;
-    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-    if !meta.is_dir()
-        || meta.mode() & 0o022 != 0
-        || !(meta.uid() == 0 || meta.uid() == rustix::process::geteuid().as_raw())
-        || dir.canonicalize().map_err(|e| e.to_string())?.as_os_str() != dir.as_os_str()
-        || dir.join(path.file_name().unwrap()).as_os_str() != path.as_os_str()
-    {
-        return Err("untrusted ndx.ingress.socket directory".into());
-    }
+    let path = phc_ext::ndx::socket_path(path, rustix::process::geteuid().as_raw())
+        .map_err(|e| format!("untrusted ndx.ingress.socket directory: {e}"))?;
     // Never unlink an existing socket or silently take over another listener.
-    let socket = UnixListener::bind(path).map_err(|e| format!("cannot bind ingress: {e}"))?;
-    let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let socket = UnixListener::bind(&path).map_err(|e| format!("cannot bind ingress: {e}"))?;
+    let m = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !m.file_type().is_socket() {
+        return Err("invalid ingress socket".into());
+    }
     Ok(Some(Listener {
         socket,
-        path: path.clone(),
+        path,
         identity: (m.dev(), m.ino()),
         uid,
     }))
@@ -169,7 +161,10 @@ pub(crate) async fn serve(
                     reject(&app);
                     continue;
                 };
-                let Some(admission) = app.reserve_ingress() else {
+                // The framed decoder allocates before exposing its length.
+                let Some(admission) = app.reserve_ingress().filter(|lease| {
+                    lease.charge(app.cfg.server.max_body_mb * (1 << 20)).is_ok()
+                }) else {
                     reject(&app);
                     continue;
                 };
@@ -274,11 +269,15 @@ async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn rejects_uid_and_capacity_before_read_and_drains() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let path = dir.path().join("test.sock");
         fs::write(dir.path().join("index.php"), "<?php echo 'ok';").unwrap();
         let file = dir.path().join("phc.toml");

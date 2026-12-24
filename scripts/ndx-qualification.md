@@ -8,6 +8,40 @@ absolute path with room for Unix socket names. The scripts create loopback
 listeners and fresh identities and remove their temporary data on exit.
 Keep assertions enabled. Run from the PHC repository root.
 
+## macOS arm64
+
+On macOS 27.3 arm64 with Rust 1.89.0, formatting passed, and workspace
+Clippy and tests passed with default features, `ndx`, `ndx-ingress` and
+`--no-default-features`. The default CLI passed all 15 PHPT cases. The four
+local checks below passed, including ingress on both backends and supervised
+recovery with one and two workers. This run excluded the external Go broker.
+
+For the local checks below, use Rust 1.89.0, Apple command line developer
+tools and Python 3.9 or newer. They run without a broker checkout. Use a
+short private temporary directory to leave room for the canonical Unix
+socket name. The client and ingress resolve parent directories, including
+the system aliases for `/var` and `/tmp`. Use a socket directory owned by the
+service account with mode 0700. A root-owned sticky ancestor is permitted
+above that directory. Socket leaves must be real Unix sockets. Tokio's
+`peer_cred()` uses `LOCAL_PEEREPID` and `getpeereid` on Darwin. PHC checks
+the kernel UID before sending broker data or dispatching an adapter request.
+
+```sh
+cargo build --locked -p phc-cli --features ndx-ingress
+phc="${CARGO_TARGET_DIR:-target}/debug/phc"
+python3 scripts/test-lifecycle.py --phc "$phc"
+python3 scripts/test-server-survival.py --binary "$phc"
+python3 scripts/test-supervised-worker.py --binary "$phc" --workers 2
+python3 scripts/test-ndx-ingress.py "$phc"
+```
+
+The memory control holds 160 MiB for up to half a second against a 64 MiB
+RSS threshold and requires a watchdog log, HTTP 500 and successful replacement.
+A shorter burst can finish between samples. See the
+[supervision limits](../docs/manual/03-production-and-sandbox.md#macos-arm64).
+For the separate broker exercise, use the pinned checkout and Go prerequisites
+above and run `python3 scripts/test-ndx-mode0.py "$phc" "$SOURCE" "$BIN"`.
+
 ## OpenBSD 8.0 amd64
 
 Use the native Rust 1.98.1 compiler and matching Clippy package. The
@@ -37,6 +71,17 @@ observe limits and verify descendant teardown. NDX uses Unix peer credentials
 with network access disabled in PHP. The [PHP-to-PHP workload](../examples/ndx-php-to-php/README.md)
 checks both modes on both backends and uses `fstat` to rule out TCP sockets
 in the ingress-only PHP server and its workers.
+
+## WSL2
+
+Enable `systemd=true` in the `[boot]` section of `/etc/wsl.conf` and delegate
+cgroup v2 memory controls for supervised tests. Use native WSL2 ext4 for
+`TMPDIR`, runtime state and Unix sockets so NDX can check `SO_PEERCRED`.
+Windows DrvFs under `/mnt/c` can return `EOPNOTSUPP` on `AF_UNIX` bind.
+
+Set socket parent directories to `0700` or `0755` explicitly. To exercise
+Ubuntu's default `0002` umask and verify rejection of group-writable `0775`
+parents, run `(umask 0002 && cargo test --workspace --locked --features ndx-ingress)`.
 
 ## Linux and the C2 workload
 

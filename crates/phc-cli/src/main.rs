@@ -68,7 +68,7 @@ enum Cmd {
         #[arg(long)]
         front: Option<String>,
     },
-    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
     #[command(hide = true)]
     SupervisedWorker,
     /// Parse every PHP file under a directory and report syntax errors and unsupported
@@ -175,7 +175,7 @@ fn main() -> ExitCode {
             mode,
             front,
         } => serve(path, listen, fastcgi, workers, mode, front),
-        #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+        #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
         Cmd::SupervisedWorker => match phc_server::run_supervised_worker() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

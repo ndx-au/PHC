@@ -447,8 +447,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
     rm.add_native_method("getFileName", |iso, this, _| {
         let class = prop_str(iso, this, "class").to_ascii_lowercase();
         Ok(iso
-            .classes
-            .get(&class)
+            .class_def(&class)
             .and_then(|c| c.ctx.file_path.as_ref())
             .map(|p| PhpValue::from_string(p.display().to_string()))
             .unwrap_or(PhpValue::Bool(false)))
@@ -537,14 +536,14 @@ pub fn register(reg: &mut ExtensionRegistry) {
     rp.add_native_method("isStatic", |iso, this, _| {
         let class = prop_str(iso, this, "class").to_ascii_lowercase();
         let name = prop_str(iso, this, "name");
-        Ok(PhpValue::Bool(iso.classes.get(&class).is_some_and(|c| {
+        Ok(PhpValue::Bool(iso.class_def(&class).is_some_and(|c| {
             c.properties.get(&name).is_some_and(|p| p.is_static)
         })))
     });
     rp.add_native_method("isReadOnly", |iso, this, _| {
         let class = prop_str(iso, this, "class").to_ascii_lowercase();
         let name = prop_str(iso, this, "name");
-        Ok(PhpValue::Bool(iso.classes.get(&class).is_some_and(|c| {
+        Ok(PhpValue::Bool(iso.class_def(&class).is_some_and(|c| {
             c.properties.get(&name).is_some_and(|p| p.is_readonly)
         })))
     });
@@ -568,9 +567,8 @@ pub fn register(reg: &mut ExtensionRegistry) {
             _ => {
                 let class = prop_str(iso, this, "class").to_ascii_lowercase();
                 Ok(iso
-                    .classes
-                    .get(&class)
-                    .and_then(|c| c.static_properties.get(&name).cloned())
+                    .static_value(&class, &name)
+                    .cloned()
                     .unwrap_or(PhpValue::Null))
             }
         }
@@ -876,7 +874,7 @@ pub fn collect_class_interfaces(iso: &RequestIsolate, class: &str) -> Vec<String
         if !seen_classes.insert(key.clone()) {
             break;
         }
-        let Some(def) = iso.classes.get(&key) else {
+        let Some(def) = iso.class_def(&key) else {
             break;
         };
         chain.push(key);
@@ -891,7 +889,7 @@ pub fn collect_class_interfaces(iso: &RequestIsolate, class: &str) -> Vec<String
     let mut names = indexmap::IndexMap::new();
     let mut expanded = std::collections::HashSet::new();
     for key in chain.iter().rev() {
-        let Some(def) = iso.classes.get(key) else {
+        let Some(def) = iso.class_def(key) else {
             continue;
         };
         let mut direct = Vec::new();
@@ -909,7 +907,7 @@ pub fn collect_class_interfaces(iso: &RequestIsolate, class: &str) -> Vec<String
             if !expanded.insert(key.clone()) {
                 continue;
             }
-            let Some(def) = iso.classes.get(&key) else {
+            let Some(def) = iso.class_def(&key) else {
                 continue;
             };
             let mut parents = Vec::new();
@@ -927,8 +925,7 @@ pub fn collect_class_interfaces(iso: &RequestIsolate, class: &str) -> Vec<String
 
 fn class_of(iso: &RequestIsolate, this: Option<ObjectId>) -> Option<&ClassDef> {
     let n = prop_str(iso, this, "name");
-    iso.classes
-        .get(&iso.canonical_class_key(&n.to_ascii_lowercase()))
+    iso.class_def(&iso.canonical_class_key(&n.to_ascii_lowercase()))
 }
 
 fn flag(iso: &RequestIsolate, this: Option<ObjectId>, f: impl Fn(&ClassDef) -> bool) -> R {
@@ -939,7 +936,7 @@ fn class_has_property(iso: &RequestIsolate, class: &str, name: &str) -> bool {
     let mut class = iso.canonical_class_key(&class.to_ascii_lowercase());
     let mut own = true;
     for _ in 0..64 {
-        let Some(def) = iso.classes.get(&class) else {
+        let Some(def) = iso.class_def(&class) else {
             return false;
         };
         if let Some(property) = def.properties.get(name)
@@ -964,7 +961,7 @@ fn find_user_method<'a>(
     let method = method.to_ascii_lowercase();
     let mut cur = class.trim_start_matches('\\').to_ascii_lowercase();
     for _ in 0..64 {
-        let def = iso.classes.get(&cur)?;
+        let def = iso.class_def(&cur)?;
         if let Some(m) = def.methods.get(&method) {
             return Some(m);
         }
@@ -976,17 +973,13 @@ fn find_user_method<'a>(
 fn prototype_owner(iso: &RequestIsolate, class: &str, method: &str) -> Option<String> {
     let class = class.trim_start_matches('\\').to_ascii_lowercase();
     let method = method.to_ascii_lowercase();
-    let def = iso.classes.get(&class)?;
+    let def = iso.class_def(&class)?;
     let parent = def.parent.clone();
     let interfaces = def.interfaces.clone();
     if let Some(parent) = parent {
         let pl = parent.to_ascii_lowercase();
         if pl != class && find_user_method(iso, &pl, &method).is_some() {
-            return iso
-                .classes
-                .get(&pl)
-                .map(|c| c.name.clone())
-                .or(Some(parent));
+            return iso.class_def(&pl).map(|c| c.name.clone()).or(Some(parent));
         }
     }
     for iface in interfaces {
@@ -995,7 +988,7 @@ fn prototype_owner(iso: &RequestIsolate, class: &str, method: &str) -> Option<St
             continue;
         }
         if find_user_method(iso, &il, &method).is_some() {
-            return iso.classes.get(&il).map(|c| c.name.clone()).or(Some(iface));
+            return iso.class_def(&il).map(|c| c.name.clone()).or(Some(iface));
         }
     }
     None
@@ -1379,11 +1372,7 @@ fn reflection_class_construct(
             &format!("Class \"{name}\" does not exist"),
         ));
     };
-    let display = iso
-        .classes
-        .get(&key)
-        .map(|c| c.name.clone())
-        .unwrap_or(name);
+    let display = iso.class_def(&key).map(|c| c.name.clone()).unwrap_or(name);
     iso.set_prop(id, "name", PhpValue::from_string(display));
     Ok(PhpValue::Null)
 }
@@ -1504,7 +1493,7 @@ fn reflection_get_methods(
         if !seen.insert(c.clone()) {
             break;
         }
-        if let Some(def) = iso.classes.get(&c) {
+        if let Some(def) = iso.class_def(&c) {
             for (k, m) in &def.methods {
                 if !method_names
                     .iter()
@@ -1653,8 +1642,7 @@ fn make_property(iso: &mut RequestIsolate, class: &str, name: &str) -> R {
 }
 
 fn ctx_of_class(iso: &RequestIsolate, class: &str) -> Arc<FileCtx> {
-    iso.classes
-        .get(&class.to_ascii_lowercase())
+    iso.class_def(&class.to_ascii_lowercase())
         .map(|c| Arc::clone(&c.ctx))
         .unwrap_or_else(|| Arc::new(FileCtx::default()))
 }

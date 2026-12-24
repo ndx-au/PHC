@@ -23,7 +23,7 @@ impl RequestIsolate {
             Expr::Bool(b) => Ok(PhpValue::Bool(*b)),
             Expr::Int(i) => Ok(PhpValue::Int(*i)),
             Expr::Float(f) => Ok(PhpValue::Float(f.parse::<f64>().unwrap_or(0.0))),
-            Expr::String(s) => Ok(PhpValue::String(Arc::clone(s))),
+            Expr::String(s) => Ok(PhpValue::from_string(s)),
             Expr::InterpolatedString(parts) => {
                 let mut out = String::new();
                 for p in parts {
@@ -567,7 +567,19 @@ impl RequestIsolate {
                 // peek_path: ArrayAccess type check must not deep-snapshot sibling trees
                 // (WordPress theme.json schema builds are O(n²) otherwise once any
                 // request-local array element reference exists).
-                let parent = self.peek_path(&path);
+                // Retaining an array snapshot across the write forces a full CoW clone.
+                let parent = match &path.base {
+                    LBase::Var(name)
+                        if path.dims.is_empty()
+                            && matches!(
+                                self.frame().vars.get(name),
+                                Some(VarSlot::Value(PhpValue::Array(_)))
+                            ) =>
+                    {
+                        None
+                    }
+                    _ => self.peek_path(&path),
+                };
                 let key = match index {
                     Some(i) => self.eval(i)?,
                     None => PhpValue::Null,
@@ -1168,6 +1180,27 @@ impl RequestIsolate {
                     }
                 };
                 let rhs = self.eval(value)?;
+                // RHS evaluation may have rebound the target. Only reuse the
+                // buffer if the frame still holds the original string.
+                if matches!(compound, AssignOp::ConcatAssign)
+                    && path.dims.is_empty()
+                    && let LBase::Var(name) = &path.base
+                    && let (PhpValue::String(old), PhpValue::String(suffix)) = (&current, &rhs)
+                    && let Some(VarSlot::Value(PhpValue::String(buf))) =
+                        self.frame_mut().vars.get_mut(name)
+                    && Arc::ptr_eq(old, buf)
+                {
+                    drop(current);
+                    let copied = if Arc::strong_count(buf) > 1 {
+                        buf.len()
+                    } else {
+                        0
+                    };
+                    Arc::make_mut(buf).push_str(suffix);
+                    let result = PhpValue::String(Arc::clone(buf));
+                    self.record_alloc(copied + suffix.len());
+                    return Ok(result);
+                }
                 let bin = match compound {
                     AssignOp::AddAssign => BinaryOp::Add,
                     AssignOp::SubAssign => BinaryOp::Sub,
@@ -1287,7 +1320,12 @@ impl RequestIsolate {
             other => self.eval(other)?,
         };
         let params = self.callable_parameters(&callable);
-        let (pos, named, paths) = self.eval_args(args, params.as_deref().map(Vec::as_slice))?;
+        let name = match &callable {
+            PhpValue::String(s) => Some(s.as_str()),
+            _ => None,
+        };
+        let (pos, named, paths) =
+            self.eval_call_args(args, params.as_deref().map(Vec::as_slice), name)?;
         let (v, wb) = self.with_argument_paths(paths.clone(), |iso| match callee {
             Expr::Constant(name) => iso.call_function_named(name, pos, named),
             _ => iso.call_value(&callable, pos, named),
@@ -1344,29 +1382,25 @@ impl RequestIsolate {
         &mut self,
         returns_reference: bool,
         is_static: bool,
-        params: &[Param],
+        params: &Arc<Vec<Param>>,
         uses: &[UseCapture],
         return_type: Option<&str>,
-        body: &[Stmt],
+        body: &Arc<Vec<Stmt>>,
         is_arrow: bool,
     ) -> Result<PhpValue, VmSignal> {
-        let mut captured: IndexMap<String, VarSlot> = IndexMap::new();
+        let mut captured: IndexMap<String, VarSlot> = IndexMap::with_capacity(if is_arrow {
+            self.frame().vars.len()
+        } else {
+            uses.len()
+        });
         if is_arrow {
-            let snapshot: Vec<(String, PhpValue)> = self
-                .frame()
-                .vars
-                .iter()
-                .map(|(k, slot)| {
-                    let v = match slot {
-                        VarSlot::Value(v) => v.clone(),
-                        VarSlot::Ref(id) => self.refs.get(*id).cloned().unwrap_or_default(),
-                    };
-                    (k.clone(), v)
-                })
-                .collect();
-            for (k, v) in snapshot {
-                captured.insert(k, VarSlot::Value(v));
-            }
+            captured.extend(self.frame().vars.iter().map(|(k, slot)| {
+                let v = match slot {
+                    VarSlot::Value(v) => v.clone(),
+                    VarSlot::Ref(id) => self.refs.get(*id).cloned().unwrap_or_default(),
+                };
+                (k.clone(), VarSlot::Value(v))
+            }));
         }
         for u in uses {
             if u.by_ref {
@@ -1387,10 +1421,10 @@ impl RequestIsolate {
         let closure = PhpClosure {
             yields: crate::language::contains_yield_stmts(body),
             returns_reference,
-            params: Arc::new(params.to_vec()),
+            params: Arc::clone(params),
             captured,
             return_type: return_type.map(str::to_string),
-            body: Arc::new(body.to_vec()),
+            body: Arc::clone(body),
             bound_this: if is_static { None } else { frame.this_obj },
             bound_class: frame.class.clone(),
             static_class: frame.static_class.clone(),
@@ -1566,7 +1600,7 @@ impl RequestIsolate {
             "parent" => frame
                 .class
                 .as_ref()
-                .and_then(|c| self.classes.get(&c.to_ascii_lowercase()))
+                .and_then(|c| self.class_def(&c.to_ascii_lowercase()))
                 .and_then(|d| d.parent.clone())
                 .unwrap_or_default()
                 .to_ascii_lowercase(),

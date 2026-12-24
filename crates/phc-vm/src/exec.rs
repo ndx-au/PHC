@@ -399,7 +399,7 @@ impl RequestIsolate {
             Stmt::ClassDecl { name, line, .. } => {
                 let ctx = self.current_ctx();
                 let fq = qualify(&ctx, name);
-                if self.classes.contains_key(&fq.to_ascii_lowercase()) {
+                if self.class_def(&fq.to_ascii_lowercase()).is_some() {
                     return Ok(());
                 }
                 self.current_line = *line;
@@ -663,7 +663,7 @@ impl RequestIsolate {
             } = stmt
             {
                 let fq = qualify(&ctx, name).to_ascii_lowercase();
-                if self.classes.contains_key(&fq) {
+                if self.class_def(&fq).is_some() {
                     continue;
                 }
                 let deps_ready = extends
@@ -672,7 +672,7 @@ impl RequestIsolate {
                     .chain(used_traits.iter().flat_map(|u| u.traits.iter()))
                     .all(|d| {
                         let dep = ctx.resolve_class(d).to_ascii_lowercase();
-                        self.classes.contains_key(&self.canonical_class_key(&dep))
+                        self.class_def(&self.canonical_class_key(&dep)).is_some()
                     });
                 if deps_ready {
                     let _ = self.declare_class(stmt, &ctx, false);
@@ -755,14 +755,13 @@ impl RequestIsolate {
             let found = if allow_autoload {
                 iso.ensure_class(&resolved)?
             } else {
-                iso.classes
-                    .contains_key(&resolved.to_ascii_lowercase())
+                iso.class_def(&resolved.to_ascii_lowercase())
+                    .is_some()
                     .then(|| resolved.to_ascii_lowercase())
             };
             if let Some(l) = found {
                 return Ok(iso
-                    .classes
-                    .get(&l)
+                    .class_def(&l)
                     .map(|c| c.name.clone())
                     .unwrap_or(resolved));
             }
@@ -851,9 +850,22 @@ impl RequestIsolate {
                 }
             }
             let decl = Arc::new(m.clone());
+            let bytecode = m
+                .body
+                .as_ref()
+                .and_then(|body| {
+                    crate::bytecode::compile_function(&m.params, body, m.returns_reference).ok()
+                })
+                .map(Arc::new);
+            let integer_leaf = bytecode
+                .as_deref()
+                .and_then(|bc| crate::integer_leaf::IntegerLeaf::lower(&def, m, bc))
+                .map(Arc::new);
             def.methods.insert(
                 m.name.to_ascii_lowercase(),
                 UserMethod {
+                    bytecode,
+                    integer_leaf,
                     yields: m
                         .body
                         .as_ref()
@@ -877,7 +889,7 @@ impl RequestIsolate {
         if *is_enum {
             self.finish_enum_class(&lower, enum_cases, enum_backing.as_deref(), ctx, &fq)?;
         }
-        if let Some(snapshot) = self.classes.get(&lower).cloned() {
+        if let Some(snapshot) = self.class_def(&lower).cloned() {
             self.declared_classes.push(snapshot);
         }
         Ok(())
@@ -932,7 +944,7 @@ fn apply_trait_use(
     }
     for t in &trait_use.traits {
         let trait_name = resolve(iso, t)?;
-        let Some(trait_def) = iso.classes.get(&trait_name.to_ascii_lowercase()).cloned() else {
+        let Some(trait_def) = iso.class_def(&trait_name.to_ascii_lowercase()).cloned() else {
             continue;
         };
         let trait_lower = trait_name.to_ascii_lowercase();
@@ -1055,7 +1067,7 @@ fn simple_literal(expr: &Expr) -> Option<PhpValue> {
         Expr::Null => Some(PhpValue::Null),
         Expr::Bool(b) => Some(PhpValue::Bool(*b)),
         Expr::Int(i) => Some(PhpValue::Int(*i)),
-        Expr::String(s) => Some(PhpValue::String(Arc::clone(s))),
+        Expr::String(s) => Some(PhpValue::from_string(s)),
         Expr::Float(f) => f.parse::<f64>().ok().map(PhpValue::Float),
         Expr::ArrayLiteral(items) if items.is_empty() => Some(PhpValue::empty_array()),
         _ => None,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify supervised workers on Linux and OpenBSD."""
+"""Qualify supervised workers on Linux, OpenBSD and macOS."""
 
 import argparse
 import hashlib
@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
-from validation_evidence import OPENBSD, Evidence, Supervision
+from validation_evidence import DARWIN, PROCESS_GROUPS, Evidence, Supervision
 
 
 def request(url, data=None, headers=None):
@@ -97,13 +97,17 @@ if (is_uploaded_file($_FILES['f']['tmp_name'])) {
 }
 while (true) { usleep(10000); }
 """)
+    # A sampled threshold can miss a spike between polls. Keep all 160 MiB
+    # resident across several samples, still well below the request deadline.
+    hold = "usleep(500000);" if DARWIN else ""
     (public / "oom.php").write_text("""<?php
 for ($i = 0; $i < 20; $i++) { $chunks[] = str_repeat('x', 8 * 1024 * 1024); }
+%s
 echo 'unexpected';
-""")
+""" % hold)
     (public / "raw.php").write_text("<?php echo file_get_contents('php://input');")
 
-    if OPENBSD:
+    if PROCESS_GROUPS:
         # This disposable fixture alone permits a subprocess. The shell
         # observes the limits inherited from PHP, then remains in its group.
         (public / "crash.php").write_text("""<?php
@@ -127,7 +131,7 @@ document_root = "public"
 workers = {workers}
 request_timeout_secs = 3
 {group.config}
-{"php_stack_mb = 8" if OPENBSD else ""}
+{"php_stack_mb = 8" if PROCESS_GROUPS else ""}
 supervised_memory_mb = 64
 upload_tmp_dir = "uploads"
 [session]
@@ -135,7 +139,7 @@ save_path = "sessions"
 [limits]
 memory_mb = 256
 [sandbox]
-allow_proc_open = {str(OPENBSD).lower()}
+allow_proc_open = {str(PROCESS_GROUPS).lower()}
 """)
 
     installed_binary = root / "phc-installed"
@@ -156,8 +160,8 @@ allow_proc_open = {str(OPENBSD).lower()}
 
             evidence.mark("http_startup")
             eventually(worker_pid)
-            leaves = [] if OPENBSD else sorted(group.cgroup.glob("phc-worker-*"))
-            if OPENBSD:
+            leaves = [] if PROCESS_GROUPS else sorted(group.cgroup.glob("phc-worker-*"))
+            if PROCESS_GROUPS:
                 for name in ("memory_bytes", "memory_peak_bytes", "oom_kills_total", "populated"):
                     assert not metrics(name)
             else:
@@ -211,7 +215,7 @@ allow_proc_open = {str(OPENBSD).lower()}
                 assert worker in starting_pids
                 os.kill(worker, signal.SIGSTOP)
                 assert request(base + "/_phc/health")[0] == 200
-                if not OPENBSD:
+                if not PROCESS_GROUPS:
                     assert metrics("populated") == [1] * workers
                 if workers > 1:
                     assert worker_pid() in starting_pids - {worker}
@@ -221,7 +225,7 @@ allow_proc_open = {str(OPENBSD).lower()}
                 assert pending.result()[0] == 504
                 evidence.mark("deadline_response", status=504, seconds=round(time.monotonic() - start, 3))
 
-            if not OPENBSD:
+            if not PROCESS_GROUPS:
                 installed_binary.unlink()
             replacement = replace(starting_pids)
             assert absent(worker), "deadline worker still present"
@@ -236,37 +240,41 @@ allow_proc_open = {str(OPENBSD).lower()}
 
             evidence.mark("deadline_recovered", worker_pid=replacement, seconds=round(time.monotonic() - start, 3))
             before_pids = live_pids()
-            before = None if OPENBSD else oom_count()
+            before = None if PROCESS_GROUPS else oom_count()
             evidence.mark("oom_start", oom_kills=before)
             assert request(base + "/oom.php")[0] == 500
-            after = None if OPENBSD else oom_count()
-            if OPENBSD:
+            after = None if PROCESS_GROUPS else oom_count()
+            if DARWIN:
+                assert b"RSS exceeded threshold" in (root / "server.log").read_bytes()
+            elif PROCESS_GROUPS:
                 assert b"memory allocation" in (root / "server.log").read_bytes()
             else:
                 assert after > before
             evidence.mark("oom_response", status=500, oom_kills=after)
             after_oom = replace(before_pids)
             assert sum(metrics("replacements_total")) == 2
-            if not OPENBSD:
+            if not PROCESS_GROUPS:
                 assert sum(metrics("oom_kills_total")) == after
                 assert max(metrics("memory_peak_bytes")) >= 60 * 1024 * 1024
             assert request(base + "/session.php", headers=session_headers) == (200, b"stored")
             evidence.mark("oom_recovered", worker_pid=after_oom)
             print("Worker memory ceiling returned 500 and the replacement served the next request.")
-            if OPENBSD:
+            if PROCESS_GROUPS:
                 before_crash = live_pids()
                 with ThreadPoolExecutor(1) as executor:
                     pending = executor.submit(request, base + "/crash.php")
                     data = eventually(lambda: (public / "child").read_text())
-                    leader, soft, hard, child = map(int, data.split())
+                    leader, soft, hard, child = data.split()
+                    leader, child = int(leader), int(child)
                     assert leader in before_crash and os.getpgid(child) == leader
-                    assert soft == hard == 64 * 1024
+                    if not DARWIN:
+                        assert int(soft) == int(hard) == 64 * 1024
                     os.kill(leader, signal.SIGKILL)
                     assert pending.result()[0] == 500
                     eventually(lambda: absent(child))
                 replace(before_crash)
                 assert sum(metrics("replacements_total")) == 3
-                print("Verified 64 MiB soft/hard RLIMIT_DATA, crash group teardown and recovery.")
+                print("Verified", "RSS watchdog" if DARWIN else "64 MiB soft/hard RLIMIT_DATA", "and crash group teardown and recovery.")
             final_pids = live_pids()
             (public / "drain.php").write_text("""<?php
 file_put_contents(__DIR__ . '/draining', getmypid());
@@ -292,7 +300,7 @@ usleep(400000); echo 'drained';
                 server.kill()
                 server.wait(timeout=5)
         assert server.returncode == 0
-        if not OPENBSD:
+        if not PROCESS_GROUPS:
             assert not list(group.cgroup.glob("phc-worker-*"))
 
 
@@ -306,7 +314,10 @@ def main():
     with Evidence(args.evidence, "supervised-http") as evidence:
         if args.evidence:
             with binary.open("rb") as artifact:
-                evidence.mark("artifact", sha256=hashlib.file_digest(artifact, "sha256").hexdigest(), workers=args.workers)
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                evidence.mark("artifact", sha256=digest.hexdigest(), workers=args.workers)
         group = Supervision()
         evidence.group = group.cgroup
         with tempfile.TemporaryDirectory(prefix="phc-supervised-") as temp:

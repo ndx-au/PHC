@@ -416,6 +416,16 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                         params_done = true;
                         let head = head_from_params(&parsed_params, peer, local);
                         rate_response = app.check_rate(&head);
+                        if rate_response.is_none()
+                            && let Some(lease) = &admission
+                            && let Err(status) = lease.declared(&head)
+                        {
+                            if status == 413 {
+                                too_large = true;
+                            } else {
+                                admission = None;
+                            }
+                        }
                     } else if params.len() + rec.content.len() <= MAX_PARAMS {
                         params.extend_from_slice(&rec.content);
                     } else {
@@ -437,8 +447,19 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     if stdin.len() as u64 + rec.content.len() as u64 > max_body {
                         too_large = true;
-                    } else if !too_large && admission.is_some() && rate_response.is_none() {
-                        stdin.extend_from_slice(&rec.content);
+                    } else if !too_large
+                        && let Some(lease) = &admission
+                        && rate_response.is_none()
+                    {
+                        if lease
+                            .charge((stdin.len() + rec.content.len()) as u64)
+                            .is_err()
+                        {
+                            admission = None;
+                            stdin = Vec::new();
+                        } else {
+                            stdin.extend_from_slice(&rec.content);
+                        }
                     }
                 }
                 k if k > UNKNOWN_TYPE || k == 0 => {
