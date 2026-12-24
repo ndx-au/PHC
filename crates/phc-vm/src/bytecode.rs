@@ -18,9 +18,63 @@ use thiserror::Error;
 /// Maximum operand stack depth allowed for a single verified bytecode chunk.
 pub const MAX_BYTECODE_STACK_DEPTH: usize = 4096;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvokeKind {
+    Constructor,
+    Method,
+    Static(bool),
+}
+
 /// Compact bytecode instruction set for hot PHP functions and loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
+    Invoke {
+        kind: InvokeKind,
+        argc: u16,
+    },
+    DeclareClass(u32),
+    ClassConstant,
+    DynamicProperty,
+    Allocate,
+    ResolveClass(bool),
+    Eval,
+    Include(phc_syntax::IncludeKind),
+    Global(u16),
+    Unset(u16),
+    UnsetDim(u16),
+    StoreDim(u16, bool),
+    Alias(u16, u16),
+    Quiet(u16),
+    StaticLookup(u16),
+    StaticInit(u16),
+    Closure(u32),
+    IterNext {
+        source: u16,
+        cursor: u16,
+        key: Option<u16>,
+        value: u16,
+        by_ref: bool,
+    },
+    Yield {
+        keyed: bool,
+        from: bool,
+    },
+    ArrayNew,
+    ArrayAppend,
+    ArraySpread,
+    ArrayInsert,
+    Cast(phc_syntax::CastKind),
+    Magic(phc_syntax::MagicConst),
+    Clone,
+    Constant(u32),
+    UnhandledMatch,
+    Throw,
+    CatchType(u32),
+    Caught,
+    Rethrow,
+    EndFinally,
+    Xor,
+    IsNull,
     PushNull,
     PushBool(bool),
     PushInt(i64),
@@ -124,13 +178,26 @@ pub struct Chunk {
     pub max_stack_depth: u16,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClosureSite {
+    pub returns_reference: bool,
+    pub is_static: bool,
+    pub params: std::sync::Arc<Vec<Param>>,
+    pub uses: Vec<phc_syntax::UseCapture>,
+    pub return_type: Option<String>,
+    pub body: std::sync::Arc<Vec<Stmt>>,
+    pub is_arrow: bool,
+}
+
 /// Statically verified bytecode chunk. Can only be constructed via [`verify_chunk`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedChunk {
+    pub(crate) closures: Box<[ClosureSite]>,
+    pub(crate) live: bool,
     inner: Chunk,
     pub(crate) instructions: Box<[Instruction]>,
     pub(crate) frame_slots: usize,
-    handlers: Box<[Handler]>,
+    pub(crate) handlers: Box<[Handler]>,
     frame_free: bool,
 }
 
@@ -162,6 +229,18 @@ impl VerifiedChunk {
                     target,
                     code_len: self.instructions.len(),
                 });
+            }
+            if let Op::Invoke { argc, .. } = ins.op
+                && (ins.dst != ins.a
+                    || ins.b != ins.a + 1
+                    || ins.a as usize + 2 + usize::from(argc) > self.frame_slots)
+            {
+                return Err(VerifyError::BadRegister { pc, slot: ins.a });
+            }
+            if ins.op == Op::ArrayInsert
+                && (ins.b != ins.a + 1 || ins.b as usize + 1 >= self.frame_slots)
+            {
+                return Err(VerifyError::BadRegister { pc, slot: ins.b });
             }
             for slot in [ins.a, ins.b, ins.dst] {
                 if slot as usize >= self.frame_slots {
@@ -280,6 +359,15 @@ pub fn verify_with_handlers(
     chunk: Chunk,
     handlers: Box<[Handler]>,
 ) -> Result<VerifiedChunk, VerifyError> {
+    verify_body(chunk, handlers, Box::default(), 0)
+}
+
+fn verify_body(
+    chunk: Chunk,
+    handlers: Box<[Handler]>,
+    closures: Box<[ClosureSite]>,
+    statements: usize,
+) -> Result<VerifiedChunk, VerifyError> {
     let code_len = chunk.code.len();
     if code_len == 0 {
         return Err(VerifyError::EmptyChunk);
@@ -323,6 +411,7 @@ pub fn verify_with_handlers(
         }
     }
     // Check operands even in unreachable compiler IR.
+    let mut live = false;
     let mut effects = Vec::with_capacity(code_len);
     for pc in 0..code_len {
         let op = chunk.code[pc];
@@ -336,6 +425,103 @@ pub fn verify_with_handlers(
             });
         }
         let (pops, pushes, fallthrough, jump_target): (usize, usize, bool, Option<u32>) = match op {
+            Op::Invoke { argc, kind } => {
+                live |= matches!(kind, InvokeKind::Static(_));
+                (2 + usize::from(argc), 1, true, None)
+            }
+            Op::DeclareClass(index) => {
+                if index as usize >= statements {
+                    return Err(VerifyError::BadReference {
+                        table: "class statement",
+                        index: index as usize,
+                    });
+                }
+                (0, 0, true, None)
+            }
+            Op::ClassConstant | Op::DynamicProperty => (2, 1, true, None),
+            Op::Allocate | Op::ResolveClass(_) => (1, 1, true, None),
+            Op::Eval | Op::Include(_) => {
+                live = true;
+                (1, 1, true, None)
+            }
+            Op::Closure(idx) => {
+                if idx as usize >= closures.len() {
+                    return Err(VerifyError::BadReference {
+                        table: "closure",
+                        index: idx as usize,
+                    });
+                }
+                live = true;
+                (0, 1, true, None)
+            }
+            Op::IterNext {
+                source,
+                cursor,
+                key,
+                value,
+                ..
+            } => {
+                for slot in [source, cursor, value].into_iter().chain(key) {
+                    if usize::from(slot) >= local_count {
+                        return Err(VerifyError::LocalOutOfBounds {
+                            pc,
+                            slot,
+                            local_count,
+                        });
+                    }
+                }
+                live = true;
+                (0, 1, true, None)
+            }
+            Op::Global(slot)
+            | Op::Unset(slot)
+            | Op::UnsetDim(slot)
+            | Op::StoreDim(slot, _)
+            | Op::Alias(slot, _)
+            | Op::StaticLookup(slot)
+            | Op::StaticInit(slot)
+            | Op::Quiet(slot) => {
+                if usize::from(slot) >= local_count {
+                    return Err(VerifyError::LocalOutOfBounds {
+                        pc,
+                        slot,
+                        local_count,
+                    });
+                }
+                if let Op::Alias(_, slot) = op
+                    && usize::from(slot) >= local_count
+                {
+                    return Err(VerifyError::LocalOutOfBounds {
+                        pc,
+                        slot,
+                        local_count,
+                    });
+                }
+                live = true;
+                match op {
+                    Op::StoreDim(_, key) => (1 + usize::from(key), 1, true, None),
+                    Op::UnsetDim(_) | Op::StaticInit(_) => (1, 0, true, None),
+                    Op::Alias(..) | Op::StaticLookup(_) | Op::Quiet(_) => (0, 1, true, None),
+                    _ => (0, 0, true, None),
+                }
+            }
+            Op::Yield { keyed, .. } => (1 + usize::from(keyed), 1, true, None),
+            Op::ArrayNew | Op::Magic(_) | Op::Caught => (0, 1, true, None),
+            Op::ArrayAppend | Op::ArraySpread | Op::Xor => (2, 1, true, None),
+            Op::ArrayInsert => (3, 1, true, None),
+            Op::Cast(_) | Op::Clone | Op::IsNull => (1, 1, true, None),
+            Op::UnhandledMatch | Op::Throw => (1, 0, false, None),
+            Op::Rethrow => (0, 0, false, None),
+            Op::EndFinally => (0, 0, true, None),
+            Op::Constant(idx) | Op::CatchType(idx) => {
+                if !matches!(chunk.constants.get(idx as usize), Some(PhpValue::String(_))) {
+                    return Err(VerifyError::BadReference {
+                        table: "name",
+                        index: idx as usize,
+                    });
+                }
+                (0, 1, true, None)
+            }
             Op::PushNull | Op::PushBool(_) | Op::PushInt(_) => (0, 1, true, None),
             Op::PushConst(idx) => {
                 if (idx as usize) >= const_count {
@@ -594,21 +780,28 @@ pub fn verify_with_handlers(
         }
     }
 
-    let frame_free = !chunk.local_names.iter().any(|n| n == "this")
+    let frame_free = !live
+        && !chunk.local_names.iter().any(|n| n == "this")
         && !chunk.code.iter().any(|op| {
             matches!(
                 op,
                 Op::CallMethod { .. }
+                    | Op::Invoke { .. }
+                    | Op::Allocate
+                    | Op::ResolveClass(_)
+                    | Op::DynamicProperty
                     | Op::GetProperty(_)
                     | Op::SetProperty(_)
                     | Op::CallNamed { .. }
                     | Op::CallArgs { .. }
             )
         });
-    if handlers.is_empty() {
+    if handlers.is_empty() && !live {
         fuse_arithmetic(&mut instructions);
     }
     let verified = VerifiedChunk {
+        live,
+        closures,
         inner: chunk,
         frame_free,
         frame_slots,
@@ -675,6 +868,9 @@ struct Compiler {
     constants: Vec<PhpValue>,
     local_names: Vec<String>,
     local_map: FxHashMap<String, u16>,
+    statements: usize,
+    closures: Vec<ClosureSite>,
+    handlers: Vec<Handler>,
     loops: Vec<LoopContext>,
     current_line: u32,
 }
@@ -688,6 +884,9 @@ impl Compiler {
             constants: Vec::new(),
             local_names: Vec::new(),
             local_map: FxHashMap::default(),
+            statements: 0,
+            closures: Vec::new(),
+            handlers: Vec::new(),
             loops: Vec::new(),
             current_line: 1,
         }
@@ -747,6 +946,178 @@ impl Compiler {
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), CompileError> {
         match stmt {
+            Stmt::Global { vars } => {
+                for name in vars {
+                    let slot = self.intern_local(name)?;
+                    self.emit(Op::Global(slot))?;
+                }
+                Ok(())
+            }
+            Stmt::StaticVar { vars } => {
+                for (name, init) in vars {
+                    let slot = self.intern_local(name)?;
+                    self.emit(Op::StaticLookup(slot))?;
+                    let skip = self.emit(Op::JumpIfTrue(0))?;
+                    if let Some(expr) = init {
+                        self.compile_expr(expr)?;
+                    } else {
+                        self.emit(Op::PushNull)?;
+                    }
+                    self.emit(Op::StaticInit(slot))?;
+                    self.patch_jump(skip, self.code.len())?;
+                }
+                Ok(())
+            }
+            Stmt::Unset { targets } => {
+                for target in targets {
+                    match target {
+                        Expr::Variable(name) => {
+                            let slot = self.intern_local(name)?;
+                            self.emit(Op::Unset(slot))?;
+                        }
+                        Expr::ArrayDimFetch {
+                            target,
+                            index: Some(key),
+                        } if matches!(target.as_ref(), Expr::Variable(_)) => {
+                            let Expr::Variable(name) = target.as_ref() else {
+                                unreachable!()
+                            };
+                            let slot = self.intern_local(name)?;
+                            self.compile_expr(key)?;
+                            self.emit(Op::UnsetDim(slot))?;
+                        }
+                        _ => return Err(CompileError::Unsupported("unset target")),
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Foreach {
+                iterable,
+                key_var,
+                value_var,
+                by_ref,
+                body,
+            } => {
+                let Expr::Variable(name) = value_var else {
+                    return Err(CompileError::Unsupported("foreach destructuring"));
+                };
+                let value = self.intern_local(name)?;
+                let key = match key_var {
+                    Some(Expr::Variable(name)) => Some(self.intern_local(name)?),
+                    None => None,
+                    _ => return Err(CompileError::Unsupported("foreach key")),
+                };
+                let source = if *by_ref {
+                    let Expr::Variable(name) = iterable else {
+                        return Err(CompileError::Unsupported("foreach reference source"));
+                    };
+                    self.intern_local(name)?
+                } else {
+                    let temp = self.allocate_slot(&format!("\0iter{}", self.code.len()))?;
+                    self.compile_expr(iterable)?;
+                    self.emit(Op::StoreLocalPop(temp))?;
+                    temp
+                };
+                let cursor = self.allocate_slot(&format!("\0pos{}", self.code.len()))?;
+                self.emit(Op::PushInt(0))?;
+                self.emit(Op::StoreLocalPop(cursor))?;
+                let top = self.emit(Op::CheckLimits)?;
+                self.emit(Op::IterNext {
+                    source,
+                    cursor,
+                    key,
+                    value,
+                    by_ref: *by_ref,
+                })?;
+                let exit = self.emit(Op::JumpIfFalse(0))?;
+                self.loops.push(LoopContext {
+                    break_patches: vec![exit],
+                    continue_patches: vec![],
+                });
+                self.compile_stmts(body)?;
+                self.emit(Op::Jump(top as u32))?;
+                let ctx = self.loops.pop().expect("loop context");
+                for jump in ctx.continue_patches {
+                    self.patch_jump(jump, top)?;
+                }
+                for jump in ctx.break_patches {
+                    self.patch_jump(jump, self.code.len())?;
+                }
+                if !by_ref {
+                    self.emit(Op::PushNull)?;
+                    self.emit(Op::StoreLocalPop(source))?;
+                }
+                Ok(())
+            }
+            Stmt::InlineHtml(html) => {
+                let idx = self.add_const(PhpValue::String(html.clone()))?;
+                self.emit(Op::PushConst(idx))?;
+                self.emit(Op::Echo)?;
+                Ok(())
+            }
+            Stmt::Declare { body, .. } => self.compile_stmts(body.as_deref().unwrap_or_default()),
+            Stmt::Use { .. } | Stmt::Namespace { body: None, .. } => Ok(()),
+            Stmt::Throw(expr) => {
+                self.compile_expr(expr)?;
+                self.emit(Op::Throw)?;
+                Ok(())
+            }
+            Stmt::Try {
+                body,
+                catches,
+                finally_body,
+            } => {
+                let start = self.code.len() as u32;
+                self.compile_stmts(body)?;
+                let mut exits = vec![self.emit(Op::Jump(0))?];
+                if !catches.is_empty() {
+                    let end = self.code.len() as u32;
+                    self.handlers.push(Handler {
+                        start,
+                        end,
+                        catch: Some(end),
+                        finally: None,
+                    });
+                    for clause in catches {
+                        let mut matches = Vec::new();
+                        for ty in &clause.types {
+                            let index = self.add_const(PhpValue::from_string(ty))?;
+                            self.emit(Op::CatchType(index))?;
+                            matches.push(self.emit(Op::JumpIfTrue(0))?);
+                        }
+                        let next = self.emit(Op::Jump(0))?;
+                        for jump in matches {
+                            self.patch_jump(jump, self.code.len())?;
+                        }
+                        self.emit(Op::Caught)?;
+                        if let Some(name) = &clause.var {
+                            let slot = self.intern_local(name)?;
+                            self.emit(Op::StoreLocalPop(slot))?;
+                        } else {
+                            self.emit(Op::Pop)?;
+                        }
+                        self.compile_stmts(&clause.body)?;
+                        exits.push(self.emit(Op::Jump(0))?);
+                        self.patch_jump(next, self.code.len())?;
+                    }
+                    self.emit(Op::Rethrow)?;
+                }
+                if let Some(finally) = finally_body {
+                    let end = self.code.len() as u32;
+                    self.handlers.push(Handler {
+                        start,
+                        end,
+                        catch: None,
+                        finally: Some(end),
+                    });
+                    self.compile_stmts(finally)?;
+                    self.emit(Op::EndFinally)?;
+                }
+                for exit in exits {
+                    self.patch_jump(exit, self.code.len())?;
+                }
+                Ok(())
+            }
             Stmt::Noop => Ok(()),
             Stmt::Block(stmts) => self.compile_stmts(stmts),
             Stmt::Echo(exprs) => {
@@ -901,25 +1272,33 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Break(level) => {
-                if level.is_some() {
-                    return Err(CompileError::Unsupported("multi-level break"));
-                }
+                let n = match level {
+                    None => 1,
+                    Some(Expr::Int(n)) if *n > 0 => *n as usize,
+                    _ => return Err(CompileError::Unsupported("loop depth")),
+                };
                 let j = self.emit(Op::Jump(0))?;
                 let ctx = self
                     .loops
-                    .last_mut()
+                    .iter_mut()
+                    .rev()
+                    .nth(n - 1)
                     .ok_or(CompileError::Unsupported("break outside loop"))?;
                 ctx.break_patches.push(j);
                 Ok(())
             }
             Stmt::Continue(level) => {
-                if level.is_some() {
-                    return Err(CompileError::Unsupported("multi-level continue"));
-                }
+                let n = match level {
+                    None => 1,
+                    Some(Expr::Int(n)) if *n > 0 => *n as usize,
+                    _ => return Err(CompileError::Unsupported("loop depth")),
+                };
                 let j = self.emit(Op::Jump(0))?;
                 let ctx = self
                     .loops
-                    .last_mut()
+                    .iter_mut()
+                    .rev()
+                    .nth(n - 1)
                     .ok_or(CompileError::Unsupported("continue outside loop"))?;
                 ctx.continue_patches.push(j);
                 Ok(())
@@ -941,6 +1320,14 @@ impl Compiler {
                     self.emit(Op::StoreLocalPop(slot))?;
                     return Ok(());
                 }
+                self.compile_expr(expr)?;
+                self.emit(Op::Pop)?;
+                Ok(())
+            }
+            Expr::Assign {
+                op: AssignOp::AssignRef | AssignOp::NullCoalesceAssign,
+                ..
+            } => {
                 self.compile_expr(expr)?;
                 self.emit(Op::Pop)?;
                 Ok(())
@@ -994,8 +1381,401 @@ impl Compiler {
         }
     }
 
+    fn null_guard(&mut self, nullsafe: bool) -> Result<Option<usize>, CompileError> {
+        if !nullsafe {
+            return Ok(None);
+        }
+        self.emit(Op::Dup)?;
+        self.emit(Op::IsNull)?;
+        Ok(Some(self.emit(Op::JumpIfTrue(0))?))
+    }
+
+    fn class_value(&mut self, class: &Expr) -> Result<(), CompileError> {
+        if let Expr::Constant(name) = class {
+            let idx = self.add_const(PhpValue::from_string(name))?;
+            self.emit(Op::PushConst(idx))?;
+            self.emit(Op::ResolveClass(false))?;
+        } else {
+            self.compile_expr(class)?;
+            self.emit(Op::ResolveClass(true))?;
+        }
+        Ok(())
+    }
+
+    fn invoke(
+        &mut self,
+        args: &[phc_syntax::CallArg],
+        kind: InvokeKind,
+        line: u32,
+    ) -> Result<(), CompileError> {
+        for arg in args {
+            if arg.unpack || arg.name.is_some() {
+                return Err(CompileError::Unsupported("complex member argument"));
+            }
+            self.compile_expr(&arg.value)?;
+        }
+        let argc = u16::try_from(args.len()).map_err(|_| CompileError::ChunkTooLarge)?;
+        self.current_line = line;
+        self.emit(Op::Invoke { kind, argc })?;
+        Ok(())
+    }
+
+    fn destructure(
+        &mut self,
+        index: usize,
+        key: Option<&Expr>,
+        target: &Expr,
+    ) -> Result<(), CompileError> {
+        self.emit(Op::Dup)?;
+        if let Some(key) = key {
+            self.compile_expr(key)?;
+        } else {
+            self.emit(Op::PushInt(index as i64))?;
+        }
+        self.emit(Op::ArrayDimFetch)?;
+        let Expr::Variable(name) = target else {
+            return Err(CompileError::Unsupported("destructure target"));
+        };
+        let slot = self.intern_local(name)?;
+        self.emit(Op::StoreLocalPop(slot))?;
+        Ok(())
+    }
+
+    fn quiet(&mut self, expr: &Expr) -> Result<(), CompileError> {
+        if let Expr::Variable(name) = expr {
+            let slot = self.intern_local(name)?;
+            self.emit(Op::Quiet(slot))?;
+            Ok(())
+        } else {
+            self.compile_expr(expr)
+        }
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
         match expr {
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } if matches!(
+                target.as_ref(),
+                Expr::ArrayLiteral(_) | Expr::ListDestructure(_)
+            ) =>
+            {
+                self.compile_expr(value)?;
+                match target.as_ref() {
+                    Expr::ArrayLiteral(items) => {
+                        for (i, item) in items.iter().enumerate() {
+                            if item.by_ref || item.unpack {
+                                return Err(CompileError::Unsupported("destructure reference"));
+                            }
+                            self.destructure(i, item.key.as_ref(), &item.value)?;
+                        }
+                    }
+                    Expr::ListDestructure(items) => {
+                        for (i, item) in items.iter().enumerate() {
+                            if let Some((key, target)) = item {
+                                self.destructure(i, key.as_ref(), target)?;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }
+            Expr::ClassConstant { class, name } if !name.eq_ignore_ascii_case("class") => {
+                self.class_value(class)?;
+                let idx = self.add_const(PhpValue::from_string(name))?;
+                self.emit(Op::PushConst(idx))?;
+                self.emit(Op::ClassConstant)?;
+                Ok(())
+            }
+            Expr::DynamicClassConstant { class, name } => {
+                self.class_value(class)?;
+                self.compile_expr(name)?;
+                self.emit(Op::ClassConstant)?;
+                Ok(())
+            }
+            Expr::Eval(expr) => {
+                self.compile_expr(expr)?;
+                self.emit(Op::Eval)?;
+                Ok(())
+            }
+            Expr::Include { kind, path, line } => {
+                self.current_line = *line;
+                self.compile_expr(path)?;
+                self.emit(Op::Include(*kind))?;
+                Ok(())
+            }
+            Expr::New { class, args, line } => {
+                self.current_line = *line;
+                self.class_value(class)?;
+                self.emit(Op::Allocate)?;
+                self.emit(Op::Dup)?;
+                let name = self.add_const(PhpValue::from_string("__construct"))?;
+                self.emit(Op::PushConst(name))?;
+                self.invoke(args, InvokeKind::Constructor, *line)?;
+                self.emit(Op::Pop)?;
+                Ok(())
+            }
+            Expr::StaticCall {
+                class,
+                method,
+                args,
+                line,
+            } => {
+                let forward = matches!(class.as_ref(),Expr::Constant(name) if matches!(name.to_ascii_lowercase().as_str(),"self"|"parent"|"static"));
+                self.class_value(class)?;
+                self.compile_expr(method)?;
+                self.invoke(args, InvokeKind::Static(forward), *line)
+            }
+            Expr::PropertyFetch {
+                target,
+                property,
+                nullsafe,
+            } if *nullsafe || !self.bound || !matches!(property.as_ref(), Expr::String(_)) => {
+                self.compile_expr(target)?;
+                let skip = self.null_guard(*nullsafe)?;
+                if let Expr::String(name) = property.as_ref() {
+                    let index = self.add_const(PhpValue::String(name.clone()))?;
+                    self.emit(Op::GetProperty(index))?;
+                } else {
+                    self.compile_expr(property)?;
+                    self.emit(Op::DynamicProperty)?;
+                }
+                if let Some(skip) = skip {
+                    self.patch_jump(skip, self.code.len())?;
+                }
+                Ok(())
+            }
+            Expr::MethodCall {
+                target,
+                method,
+                args,
+                line,
+                nullsafe,
+            } if *nullsafe
+                || !self.bound
+                || !matches!(method.as_ref(), Expr::String(_))
+                || !matches!(target.as_ref(), Expr::Variable(_)) =>
+            {
+                self.compile_expr(target)?;
+                let skip = self.null_guard(*nullsafe)?;
+                self.compile_expr(method)?;
+                self.invoke(args, InvokeKind::Method, *line)?;
+                if let Some(skip) = skip {
+                    self.patch_jump(skip, self.code.len())?;
+                }
+                Ok(())
+            }
+            Expr::Closure {
+                returns_reference,
+                is_static,
+                params,
+                uses,
+                return_type,
+                body,
+                is_arrow,
+            } => {
+                let idx =
+                    u32::try_from(self.closures.len()).map_err(|_| CompileError::ChunkTooLarge)?;
+                self.closures.push(ClosureSite {
+                    returns_reference: *returns_reference,
+                    is_static: *is_static,
+                    params: params.clone(),
+                    uses: uses.clone(),
+                    return_type: return_type.clone(),
+                    body: body.clone(),
+                    is_arrow: *is_arrow,
+                });
+                self.emit(Op::Closure(idx))?;
+                Ok(())
+            }
+            Expr::Assign {
+                op: AssignOp::AssignRef,
+                target,
+                value,
+            } => {
+                let (Expr::Variable(name), Expr::Variable(other)) =
+                    (target.as_ref(), value.as_ref())
+                else {
+                    return Err(CompileError::Unsupported("complex reference"));
+                };
+                let dst = self.intern_local(name)?;
+                let src = self.intern_local(other)?;
+                self.emit(Op::Alias(dst, src))?;
+                Ok(())
+            }
+            Expr::Assign {
+                op: AssignOp::NullCoalesceAssign,
+                target,
+                value,
+            } => {
+                let Expr::Variable(name) = target.as_ref() else {
+                    return Err(CompileError::Unsupported("coalesce path"));
+                };
+                let slot = self.intern_local(name)?;
+                self.emit(Op::Quiet(slot))?;
+                self.emit(Op::Dup)?;
+                self.emit(Op::IsNull)?;
+                let skip = self.emit(Op::JumpIfFalse(0))?;
+                self.emit(Op::Pop)?;
+                self.compile_expr(value)?;
+                self.emit(Op::StoreLocal(slot))?;
+                self.patch_jump(skip, self.code.len())?;
+                Ok(())
+            }
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } if matches!(target.as_ref(), Expr::ArrayDimFetch { .. }) => {
+                let Expr::ArrayDimFetch { target, index } = target.as_ref() else {
+                    unreachable!()
+                };
+                let Expr::Variable(name) = target.as_ref() else {
+                    return Err(CompileError::Unsupported("nested dimension"));
+                };
+                let slot = self.intern_local(name)?;
+                if let Some(key) = index {
+                    self.compile_expr(key)?;
+                }
+                self.compile_expr(value)?;
+                self.emit(Op::StoreDim(slot, index.is_some()))?;
+                Ok(())
+            }
+            Expr::Empty(expr) if matches!(expr.as_ref(), Expr::Variable(_)) => {
+                self.quiet(expr)?;
+                self.emit(Op::Not)?;
+                Ok(())
+            }
+            Expr::Isset(args) if args.iter().all(|e| matches!(e, Expr::Variable(_))) => {
+                let mut misses = vec![];
+                for expr in args {
+                    self.quiet(expr)?;
+                    self.emit(Op::IsNull)?;
+                    misses.push(self.emit(Op::JumpIfTrue(0))?);
+                }
+                self.emit(Op::PushBool(true))?;
+                let exit = self.emit(Op::Jump(0))?;
+                for miss in misses {
+                    self.patch_jump(miss, self.code.len())?;
+                }
+                self.emit(Op::PushBool(false))?;
+                self.patch_jump(exit, self.code.len())?;
+                Ok(())
+            }
+            Expr::Yield { key, value, from } if self.bound => {
+                if let Some(k) = key {
+                    self.compile_expr(k)?;
+                }
+                if let Some(v) = value {
+                    self.compile_expr(v)?;
+                } else {
+                    self.emit(Op::PushNull)?;
+                }
+                self.emit(Op::Yield {
+                    keyed: key.is_some(),
+                    from: *from,
+                })?;
+                Ok(())
+            }
+            Expr::MagicConst(kind) => {
+                self.emit(Op::Magic(*kind))?;
+                Ok(())
+            }
+            Expr::Constant(name) => {
+                let index = self.add_const(PhpValue::from_string(name))?;
+                self.emit(Op::Constant(index))?;
+                Ok(())
+            }
+            Expr::Cast { kind, expr } => {
+                self.compile_expr(expr)?;
+                self.emit(Op::Cast(*kind))?;
+                Ok(())
+            }
+            Expr::Clone(expr) => {
+                self.compile_expr(expr)?;
+                self.emit(Op::Clone)?;
+                Ok(())
+            }
+            Expr::Print(expr) => {
+                self.compile_expr(expr)?;
+                self.emit(Op::Echo)?;
+                self.emit(Op::PushInt(1))?;
+                Ok(())
+            }
+            Expr::Throw(expr) => {
+                self.compile_expr(expr)?;
+                self.emit(Op::Throw)?;
+                Ok(())
+            }
+            Expr::InterpolatedString(parts) => {
+                let idx = self.add_const(PhpValue::from_string(""))?;
+                self.emit(Op::PushConst(idx))?;
+                for part in parts {
+                    self.compile_expr(part)?;
+                    self.emit(Op::Cast(phc_syntax::CastKind::String))?;
+                    self.emit(Op::Concat)?;
+                }
+                Ok(())
+            }
+            Expr::ArrayLiteral(items) => {
+                self.emit(Op::ArrayNew)?;
+                for item in items {
+                    if item.by_ref {
+                        return Err(CompileError::Unsupported("array reference"));
+                    }
+                    if let Some(key) = &item.key {
+                        self.compile_expr(key)?;
+                    }
+                    self.compile_expr(&item.value)?;
+                    self.emit(if item.unpack {
+                        Op::ArraySpread
+                    } else if item.key.is_some() {
+                        Op::ArrayInsert
+                    } else {
+                        Op::ArrayAppend
+                    })?;
+                }
+                Ok(())
+            }
+            Expr::Match { subject, arms } => {
+                self.compile_expr(subject)?;
+                let mut exits = Vec::new();
+                let mut default = None;
+                for arm in arms {
+                    let Some(conditions) = &arm.conditions else {
+                        default = Some(&arm.body);
+                        continue;
+                    };
+                    let mut hits = Vec::new();
+                    for condition in conditions {
+                        self.emit(Op::Dup)?;
+                        self.compile_expr(condition)?;
+                        self.emit(Op::Identical)?;
+                        hits.push(self.emit(Op::JumpIfTrue(0))?);
+                    }
+                    let miss = self.emit(Op::Jump(0))?;
+                    for hit in hits {
+                        self.patch_jump(hit, self.code.len())?;
+                    }
+                    self.emit(Op::Pop)?;
+                    self.compile_expr(&arm.body)?;
+                    exits.push(self.emit(Op::Jump(0))?);
+                    self.patch_jump(miss, self.code.len())?;
+                }
+                if let Some(body) = default {
+                    self.emit(Op::Pop)?;
+                    self.compile_expr(body)?;
+                } else {
+                    self.emit(Op::UnhandledMatch)?;
+                }
+                for exit in exits {
+                    self.patch_jump(exit, self.code.len())?;
+                }
+                Ok(())
+            }
             Expr::Null => {
                 self.emit(Op::PushNull)?;
                 Ok(())
@@ -1142,6 +1922,16 @@ impl Compiler {
             },
             Expr::Binary { op, left, right } => {
                 match op {
+                    BinaryOp::NullCoalesce => {
+                        self.quiet(left)?;
+                        self.emit(Op::Dup)?;
+                        self.emit(Op::IsNull)?;
+                        let skip = self.emit(Op::JumpIfFalse(0))?;
+                        self.emit(Op::Pop)?;
+                        self.compile_expr(right)?;
+                        self.patch_jump(skip, self.code.len())?;
+                        return Ok(());
+                    }
                     BinaryOp::BooleanAnd | BinaryOp::LogicalAnd => {
                         self.compile_expr(left)?;
                         let skip = self.emit(Op::JumpIfFalse(0))?;
@@ -1175,6 +1965,7 @@ impl Compiler {
                     _ => {}
                 }
                 let bc_op = match op {
+                    BinaryOp::LogicalXor => Op::Xor,
                     BinaryOp::Add => Op::Add,
                     BinaryOp::Sub => Op::Sub,
                     BinaryOp::Mul => Op::Mul,
@@ -1249,7 +2040,13 @@ impl Compiler {
                 else_expr,
             } => {
                 let Some(then_e) = then_expr.as_deref() else {
-                    return Err(CompileError::Unsupported("elvis ternary"));
+                    self.compile_expr(condition)?;
+                    self.emit(Op::Dup)?;
+                    let skip = self.emit(Op::JumpIfTrue(0))?;
+                    self.emit(Op::Pop)?;
+                    self.compile_expr(else_expr)?;
+                    self.patch_jump(skip, self.code.len())?;
+                    return Ok(());
                 };
                 self.compile_expr(condition)?;
                 let false_jump = self.emit(Op::JumpIfFalse(0))?;
@@ -1265,7 +2062,7 @@ impl Compiler {
             Expr::FunctionCall { callee, args, line } => {
                 let fn_name = match callee.as_ref() {
                     Expr::Constant(name) => Some(name),
-                    Expr::Variable(_) if self.bound => None,
+                    Expr::Variable(_) => None,
                     _ => return Err(CompileError::Unsupported("dynamic callee")),
                 };
                 if let Some(fn_name) = fn_name
@@ -1339,7 +2136,12 @@ impl Compiler {
             param_count,
             max_stack_depth: 512,
         };
-        verify_chunk(chunk)
+        verify_body(
+            chunk,
+            self.handlers.into(),
+            self.closures.into(),
+            self.statements,
+        )
     }
 }
 
@@ -1391,9 +2193,16 @@ pub fn compile_function(
 
 pub(crate) fn compile_entry(stmts: &[Stmt]) -> Result<VerifiedChunk, CompileError> {
     let mut compiler = Compiler::new();
-    for stmt in stmts {
+    compiler.statements = stmts.len();
+    for (index, stmt) in stmts.iter().enumerate() {
         compiler.emit(Op::Statement)?;
-        compiler.compile_stmt(stmt)?;
+        if matches!(stmt, Stmt::ClassDecl { .. }) {
+            compiler.emit(Op::DeclareClass(
+                u32::try_from(index).map_err(|_| CompileError::ChunkTooLarge)?,
+            ))?;
+        } else if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            compiler.compile_stmt(stmt)?;
+        }
     }
     compiler.emit(Op::Halt)?;
     Ok(compiler.finish(0)?)

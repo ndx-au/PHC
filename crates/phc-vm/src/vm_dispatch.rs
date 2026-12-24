@@ -27,9 +27,24 @@ struct VmFrame {
     return_slot: usize,
     resume: usize,
     direct: bool,
+    caller: Control,
+}
+
+#[derive(Clone)]
+pub(crate) enum Transfer {
+    Throw(phc_value::ObjectId),
+    Return(Option<PhpValue>),
+    Jump(usize),
+}
+
+struct Control {
+    boundary: usize,
+    fault_pc: usize,
 }
 
 enum Step {
+    Yield(Option<PhpValue>, PhpValue, bool, usize, usize),
+    Jump(usize),
     Call(
         Box<Invocation>,
         Vec<PhpValue>,
@@ -203,6 +218,9 @@ impl RequestIsolate {
 
     fn reload_bindings(&self, chunk: &Chunk, locals: &mut [PhpValue], bindings: &mut [Binding]) {
         for (i, binding) in bindings.iter_mut().enumerate() {
+            if chunk.local_names[i].starts_with('\0') {
+                continue;
+            }
             let value = self.read_var(&chunk.local_names[i]);
             *binding = if value.is_some() {
                 Binding::Clean
@@ -235,17 +253,66 @@ impl RequestIsolate {
         locals: &mut Vec<PhpValue>,
         bindings: &mut [Binding],
     ) -> Result<Option<PhpValue>, VmSignal> {
+        self.dispatch_resumable(verified, locals, bindings, None, None)
+    }
+
+    pub(crate) fn resume_registers(
+        &mut self,
+        saved: &mut crate::language::Suspended,
+        input: Option<Result<PhpValue, VmSignal>>,
+    ) -> Result<Option<(PhpValue, PhpValue)>, VmSignal> {
+        let code = saved
+            .inv
+            .bytecode
+            .clone()
+            .ok_or_else(|| self.fatal("Missing generator code"))?;
+        let mut locals = std::mem::take(&mut saved.registers);
+        let result = self.dispatch_resumable(&code, &mut locals, &mut [], Some(saved), input);
+        saved.registers = locals;
+        saved.result = result?.unwrap_or_default();
+        Ok(None)
+    }
+
+    fn dispatch_resumable(
+        &mut self,
+        verified: &VerifiedChunk,
+        locals: &mut Vec<PhpValue>,
+        bindings: &mut [Binding],
+        mut generator: Option<&mut crate::language::Suspended>,
+        input: Option<Result<PhpValue, VmSignal>>,
+    ) -> Result<Option<PhpValue>, VmSignal> {
         locals.resize(verified.frame_slots, PhpValue::Null);
         let mut stack = Vec::<VmFrame>::new();
         let mut pc = 0;
-        loop {
+        let mut state = Control {
+            boundary: self.unwinds.len(),
+            fault_pc: 0,
+        };
+        let mut injected = None;
+        if let Some(saved) = generator.as_mut() {
+            pc = saved.pc;
+            self.unwinds.append(&mut saved.pending);
+            match input {
+                Some(Ok(value)) => locals[saved.dst] = value,
+                Some(Err(signal)) => {
+                    state.fault_pc = pc.saturating_sub(1);
+                    injected = Some(signal);
+                }
+                None => {}
+            }
+        }
+        'dispatch: loop {
             let code = stack.last().map_or(verified, |frame| frame.code.as_ref());
             let active = if stack.is_empty() {
                 &mut *bindings
             } else {
                 &mut []
             };
-            let step = self.run_registers(code, locals, active, pc);
+            let step = match injected.take() {
+                Some(e) => Err(e),
+                None => self.run_registers(code, locals, active, pc, &mut state),
+            };
+            let mut branch = None;
             let mut result = match step {
                 Ok(Step::Call(inv, args, mut named, resume, dst)) => {
                     let mut inv = *inv;
@@ -274,7 +341,12 @@ impl RequestIsolate {
                                     return_slot: dst,
                                     resume,
                                     direct,
+                                    caller: state,
                                 });
+                                state = Control {
+                                    boundary: self.unwinds.len(),
+                                    fault_pc: 0,
+                                };
                                 pc = 0;
                                 continue;
                             }
@@ -294,18 +366,68 @@ impl RequestIsolate {
                         Err(e) => Err(e),
                     }
                 }
+                Ok(Step::Yield(key, value, from, resume, dst)) => {
+                    if let Some(saved) = generator.as_mut()
+                        && stack.is_empty()
+                    {
+                        saved.pc = resume;
+                        saved.dst = dst;
+                        saved.pending = self.unwinds.split_off(state.boundary);
+                        saved.item = Some((key, value, from));
+                        return Ok(None);
+                    }
+                    Err(self.fatal("Cannot yield outside a generator"))
+                }
+                Ok(Step::Jump(target)) => {
+                    branch = Some(target);
+                    Ok(None)
+                }
                 Ok(Step::Return(value)) => Ok(value),
                 Err(error) => Err(error),
             };
             // Unwind every pending PHP call on failure, including failures
             // during binding or return coercion. Leave the entry window intact.
             loop {
+                let code = stack.last().map_or(verified, |frame| frame.code.as_ref());
+                let throwing = matches!(result, Err(VmSignal::Throw(_)));
+                if (result.is_ok() || throwing) && !code.handlers.is_empty() {
+                    // Innermost ranges are emitted first. A catch range is
+                    // nested inside the range guarding its finally clause.
+                    for region in &code.handlers {
+                        let protected = region.start as usize..region.end as usize;
+                        if !protected.contains(&state.fault_pc)
+                            || branch.is_some_and(|to| protected.contains(&to))
+                        {
+                            continue;
+                        }
+                        let target = region.catch.filter(|_| throwing).or(region.finally);
+                        if let Some(target) = target {
+                            self.unwinds.push(match result {
+                                Err(VmSignal::Throw(id)) => Transfer::Throw(id),
+                                Ok(_) if branch.is_some() => {
+                                    Transfer::Jump(branch.unwrap_or_default())
+                                }
+                                Ok(value) => Transfer::Return(value),
+                                Err(error) => return Err(error),
+                            });
+                            locals[code.chunk().local_names.len()..].fill(PhpValue::Null);
+                            pc = target as usize;
+                            continue 'dispatch;
+                        }
+                    }
+                }
+                if let Some(to) = branch {
+                    pc = to;
+                    continue 'dispatch;
+                }
+                self.unwinds.truncate(state.boundary);
                 let Some(frame) = stack.pop() else {
                     return result;
                 };
                 let value = result.and_then(|v| self.validate_return(&frame.inv, v));
                 let outcome = self.finish_user(&frame.inv, frame.direct, value);
                 self.restore_window(locals, frame.base);
+                state = frame.caller;
                 match outcome {
                     Ok((value, _)) => {
                         if stack.is_empty() {
@@ -368,6 +490,7 @@ impl RequestIsolate {
         locals: &mut Vec<PhpValue>,
         bindings: &mut [Binding],
         mut pc: usize,
+        state: &mut Control,
     ) -> Result<Step, VmSignal> {
         let chunk = verified.chunk();
         locals.resize(verified.frame_slots, PhpValue::Null);
@@ -395,6 +518,7 @@ impl RequestIsolate {
         let mut leaf_cache = crate::integer_leaf::LeafCache::default();
 
         while pc < code.len() {
+            state.fault_pc = pc;
             let ins_pc = pc;
             let ins = code[pc];
             let op = ins.op;
@@ -402,6 +526,22 @@ impl RequestIsolate {
             let line = ins.line;
             pc += 1;
 
+            if verified.live
+                && let Op::LoadLocal(slot)
+                | Op::IncLocal(slot)
+                | Op::DecLocal(slot)
+                | Op::PreIncLocal(slot)
+                | Op::PostIncLocal(slot)
+                | Op::PreDecLocal(slot)
+                | Op::PostDecLocal(slot)
+                | Op::ConcatLocal { slot, .. } = op
+            {
+                let i = usize::from(slot);
+                let name = &chunk.local_names[i];
+                if !name.starts_with('\0') {
+                    locals[i] = self.read_var(name).unwrap_or_default();
+                }
+            }
             if !bindings.is_empty() {
                 let mut check = |index: usize| -> Result<(), VmSignal> {
                     if bindings[index] == Binding::Absent {
@@ -427,6 +567,370 @@ impl RequestIsolate {
                 }
             }
             match op {
+                Op::DeclareClass(index) => {
+                    let ctx = self.current_ctx();
+                    let unit = ctx
+                        .unit
+                        .compiled()
+                        .ok_or_else(|| self.fatal("Missing declaration unit"))?;
+                    let stmt = &unit.program.statements[index as usize];
+                    if let phc_syntax::Stmt::ClassDecl { name, line, .. } = stmt
+                        && self
+                            .class_def(&crate::exec::qualify(&ctx, name).to_ascii_lowercase())
+                            .is_none()
+                    {
+                        self.current_line = *line;
+                        self.declare_class(stmt, &ctx, true)?;
+                    }
+                }
+                Op::ClassConstant => {
+                    let class = std::mem::take(&mut locals[a]).to_php_string();
+                    let name = std::mem::take(&mut locals[b]).to_php_string();
+                    locals[dst] = self.class_constant(&class, &name)?;
+                }
+                Op::Eval | Op::Include(_) => {
+                    let path = self.to_str(&std::mem::take(&mut locals[a]))?;
+                    self.current_line = line;
+                    self.flush_bindings(chunk, locals, bindings);
+                    let result = self.with_rooted_frame(locals, |iso| match op {
+                        Op::Include(kind) => iso.include_file(&path, kind),
+                        _ => iso.eval_code(&path),
+                    });
+                    self.current_line = line;
+                    self.reload_bindings(chunk, locals, bindings);
+                    locals[dst] = result?;
+                }
+                Op::ResolveClass(dynamic) => {
+                    let value = std::mem::take(&mut locals[a]);
+                    let lower = self.with_rooted_frame(locals, |iso| match value {
+                        PhpValue::String(name) if dynamic => iso.resolve_class_name_to_lower(
+                            &format!("\\{}", name.to_utf8_lossy().trim_start_matches('\\')),
+                        ),
+                        PhpValue::String(name) => {
+                            iso.resolve_class_name_to_lower(name.as_str().unwrap_or_default())
+                        }
+                        PhpValue::Object(id) => Ok(iso.object_class_lower(id)),
+                        PhpValue::Closure(_) => Ok("closure".into()),
+                        _ => Err(iso.throw_error("Error", "Cannot use value as class name")),
+                    })?;
+                    locals[dst] = PhpValue::from_string(lower);
+                }
+                Op::Allocate => {
+                    let class = locals[a].to_php_string();
+                    let (id, _) =
+                        self.with_rooted_frame(locals, |iso| iso.allocate_instance(&class))?;
+                    locals[dst] = PhpValue::Object(id);
+                }
+                Op::DynamicProperty => {
+                    let target = std::mem::take(&mut locals[a]);
+                    let name = self.to_str(&std::mem::take(&mut locals[b]))?;
+                    locals[dst] =
+                        self.with_rooted_frame(locals, |iso| iso.read_property(&target, &name))?;
+                }
+                Op::Invoke { kind, argc } => {
+                    use crate::bytecode::InvokeKind;
+                    self.current_line = line;
+                    self.check_control_budget()?;
+                    self.tick()?;
+                    let target = std::mem::take(&mut locals[a]);
+                    let name = self.to_str(&std::mem::take(&mut locals[b]))?;
+                    let args = locals[b + 1..b + 1 + usize::from(argc)]
+                        .iter_mut()
+                        .map(std::mem::take)
+                        .collect();
+                    self.flush_bindings(chunk, locals, bindings);
+                    let inv = if let InvokeKind::Static(forward) = kind {
+                        let class = target.to_php_string();
+                        match self.find_method(&class, &name.to_ascii_lowercase()) {
+                            Some((MethodRef::User(m), _))
+                                if m.decl.is_static && m.bytecode.is_some() && !m.yields =>
+                            {
+                                let called = if forward {
+                                    self.frame().static_class.clone()
+                                } else {
+                                    None
+                                }
+                                .unwrap_or_else(|| self.class_display_name(&class));
+                                let display = format!("{}::{}", m.owner, m.decl.name);
+                                m.body
+                                    .clone()
+                                    .map(|body| Invocation::method(m, body, None, &called, display))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        self.register_target(Some(&target), &name)
+                    };
+                    if let Some(inv) = inv {
+                        return Ok(Step::Call(Box::new(inv), args, IndexMap::new(), pc, dst));
+                    }
+                    let (value,_)=self.with_rooted_frame(locals,|iso|match kind {
+                        InvokeKind::Static(forward)=>iso.call_static_method(&target.to_php_string(),&name,args,IndexMap::new(),forward),
+                        InvokeKind::Constructor if matches!(target,PhpValue::Object(id) if iso.find_method(&iso.object_class_lower(id),"__construct").is_none())=>Ok((PhpValue::Null,IndexMap::new())),
+                        _=>iso.call_method_on_value(&target,&name,args,IndexMap::new()),
+                    })?;
+                    self.reload_bindings(chunk, locals, bindings);
+                    locals[dst] = value;
+                }
+                Op::Closure(idx) => {
+                    let site = &verified.closures[idx as usize];
+                    locals[dst] = self.create_closure(
+                        site.returns_reference,
+                        site.is_static,
+                        &site.params,
+                        &site.uses,
+                        site.return_type.as_deref(),
+                        &site.body,
+                        site.is_arrow,
+                    )?;
+                }
+                Op::Global(slot)
+                | Op::Unset(slot)
+                | Op::Alias(slot, _)
+                | Op::StaticLookup(slot)
+                | Op::StaticInit(slot)
+                | Op::UnsetDim(slot)
+                | Op::StoreDim(slot, _) => {
+                    let i = usize::from(slot);
+                    let name = &chunk.local_names[i];
+                    match op {
+                        Op::Global(_) => {
+                            let id = self.make_var_ref_in(0, name);
+                            self.bind_ref(name, id);
+                        }
+                        Op::Unset(_) => self.unset_var(name),
+                        Op::Alias(_, other) => {
+                            let id = self.make_var_ref(&chunk.local_names[usize::from(other)]);
+                            self.bind_ref(name, id);
+                            locals[dst] = self.refs.get(id).cloned().unwrap_or_default();
+                        }
+                        Op::StaticLookup(_) | Op::StaticInit(_) => {
+                            let frame = self.frame();
+                            let key = format!(
+                                "{}::{}::{name}",
+                                frame.class.as_deref().unwrap_or_default(),
+                                frame.function_name.as_deref().unwrap_or_default()
+                            );
+                            if let Op::StaticInit(_) = op {
+                                let id = self.refs.insert(std::mem::take(&mut locals[a]));
+                                self.static_vars.insert(key, id);
+                                self.bind_ref(name, id);
+                            } else if let Some(id) = self.static_vars.get(&key).copied() {
+                                self.bind_ref(name, id);
+                                locals[dst] = PhpValue::Bool(true);
+                            } else {
+                                locals[dst] = PhpValue::Bool(false);
+                            }
+                        }
+                        _ if matches!(locals[i], PhpValue::Object(_)) => {
+                            let PhpValue::Object(id) = locals[i] else {
+                                unreachable!()
+                            };
+                            let class = self.object_class_lower(id);
+                            if !self.instance_of(&class, "arrayaccess") {
+                                let name = self.class_display_name(&class);
+                                return Err(self.throw_error(
+                                    "Error",
+                                    &format!("Cannot use object of type {name} as array"),
+                                ));
+                            }
+                            if let Op::StoreDim(_, keyed) = op {
+                                let key = if keyed {
+                                    std::mem::take(&mut locals[a])
+                                } else {
+                                    PhpValue::Null
+                                };
+                                let value = std::mem::take(&mut locals[if keyed { b } else { a }]);
+                                self.with_rooted_frame(locals, |iso| {
+                                    iso.call_method(id, "offsetSet", vec![key, value.clone()])
+                                })?;
+                                locals[dst] = value;
+                            } else {
+                                let key = std::mem::take(&mut locals[a]);
+                                self.with_rooted_frame(locals, |iso| {
+                                    iso.call_method(id, "offsetUnset", vec![key])
+                                })?;
+                            }
+                        }
+                        _ => {
+                            locals[i] = PhpValue::Null;
+                            let key = if matches!(op, Op::StoreDim(_, false)) {
+                                None
+                            } else {
+                                Some(self.array_key(&locals[a])?)
+                            };
+                            let path = crate::eval::LPath {
+                                base: crate::eval::LBase::Var(name.clone()),
+                                dims: vec![key],
+                            };
+                            if let Op::StoreDim(_, has_key) = op {
+                                let value =
+                                    std::mem::take(&mut locals[if has_key { b } else { a }]);
+                                self.write_path(&path, value.clone())?;
+                                locals[dst] = value;
+                            } else {
+                                self.unset_path(&path)?;
+                            }
+                        }
+                    }
+                    locals[i] = self.read_var(name).unwrap_or_default();
+                    if !bindings.is_empty() {
+                        bindings[i] = if op == Op::Unset(slot) {
+                            Binding::Absent
+                        } else {
+                            Binding::Clean
+                        };
+                    }
+                }
+                Op::Quiet(slot) => {
+                    locals[dst] = self
+                        .read_var(&chunk.local_names[usize::from(slot)])
+                        .unwrap_or_default()
+                }
+                Op::IterNext {
+                    source,
+                    cursor,
+                    key,
+                    value,
+                    by_ref,
+                } => {
+                    let index = locals[usize::from(cursor)].to_int() as usize;
+                    let subject = if by_ref {
+                        self.read_var(&chunk.local_names[usize::from(source)])
+                            .unwrap_or_default()
+                    } else {
+                        locals[usize::from(source)].clone()
+                    };
+                    let pair = match subject {
+                        PhpValue::Array(arr) => arr
+                            .get_index(index)
+                            .map(|(k, v)| (k.to_php_value(), v.clone())),
+                        PhpValue::Object(id)
+                            if self.instance_of(&self.object_class_lower(id), "iterator") =>
+                        {
+                            self.with_rooted_frame(locals, |iso| -> Result<_, VmSignal> {
+                                iso.call_method(
+                                    id,
+                                    if index == 0 { "rewind" } else { "next" },
+                                    vec![],
+                                )?;
+                                if iso.call_method(id, "valid", vec![])?.is_truthy() {
+                                    let v = iso.call_method(id, "current", vec![])?;
+                                    Ok(Some((iso.call_method(id, "key", vec![])?, v)))
+                                } else {
+                                    Ok(None)
+                                }
+                            })?
+                        }
+                        PhpValue::Object(id) => self
+                            .object_properties(id, true)
+                            .get_index(index)
+                            .map(|(k, v)| (PhpValue::from_string(k), v.clone())),
+                        other => {
+                            self.warn(&format!(
+                                "foreach() argument must be of type array|object, {} given",
+                                other.type_name()
+                            ))?;
+                            None
+                        }
+                    };
+                    locals[dst] = PhpValue::Bool(pair.is_some());
+                    if let Some((k, v)) = pair {
+                        locals[usize::from(cursor)] = PhpValue::Int(index.saturating_add(1) as i64);
+                        if let Some(slot) = key {
+                            self.set_var(&chunk.local_names[usize::from(slot)], k.clone());
+                            locals[usize::from(slot)] = k.clone();
+                            if !bindings.is_empty() {
+                                bindings[usize::from(slot)] = Binding::Clean;
+                            }
+                        }
+                        let name = &chunk.local_names[usize::from(value)];
+                        if by_ref {
+                            let path = crate::eval::LPath {
+                                base: crate::eval::LBase::Var(
+                                    chunk.local_names[usize::from(source)].clone(),
+                                ),
+                                dims: vec![Some(phc_value::ArrayKey::from_value(&k))],
+                            };
+                            let id = self.make_path_ref(&path)?;
+                            self.bind_ref(name, id);
+                        } else {
+                            self.set_var(name, v.clone());
+                        }
+                        locals[usize::from(value)] = v;
+                        if !bindings.is_empty() {
+                            bindings[usize::from(value)] = Binding::Clean;
+                        }
+                    }
+                }
+                Op::Yield { keyed, from } => {
+                    let key = keyed.then(|| std::mem::take(&mut locals[a]));
+                    let value = std::mem::take(&mut locals[if keyed { b } else { a }]);
+                    return Ok(Step::Yield(key, value, from, pc, dst));
+                }
+                Op::ArrayNew => locals[dst] = PhpValue::empty_array(),
+                Op::ArrayAppend | Op::ArraySpread | Op::ArrayInsert => {
+                    let mut value = std::mem::take(&mut locals[a]);
+                    let arr = value
+                        .as_array_mut()
+                        .ok_or_else(|| self.fatal("Invalid array register"))?;
+                    if op == Op::ArraySpread {
+                        let source = std::mem::take(&mut locals[b]);
+                        self.spread_array(arr, source)?;
+                    } else {
+                        let (key, source) = if op == Op::ArrayInsert {
+                            (self.array_key(&std::mem::take(&mut locals[b]))?, b + 1)
+                        } else {
+                            (
+                                arr.append_key()
+                                    .map_err(|msg| self.throw_error("Error", msg))?,
+                                b,
+                            )
+                        };
+                        arr.unbind_reference(&key);
+                        arr.insert(key, std::mem::take(&mut locals[source]));
+                    }
+                    locals[dst] = value;
+                }
+                Op::Cast(kind) => locals[dst] = self.cast(kind, std::mem::take(&mut locals[a]))?,
+                Op::Magic(kind) => locals[dst] = self.magic_const(kind),
+                Op::Clone => {
+                    let v = std::mem::take(&mut locals[a]);
+                    locals[dst] = self.with_rooted_frame(locals, |iso| iso.clone_value(v))?;
+                }
+                Op::Constant(idx) => {
+                    locals[dst] =
+                        self.lookup_constant(&chunk.constants[idx as usize].to_php_string())?
+                }
+                Op::Xor => {
+                    locals[dst] = PhpValue::Bool(locals[a].is_truthy() ^ locals[b].is_truthy())
+                }
+                Op::IsNull => locals[dst] = PhpValue::Bool(locals[a].is_null()),
+                Op::UnhandledMatch => return Err(self.unhandled_match(&locals[a])),
+                Op::Throw => return Err(self.throw_value(std::mem::take(&mut locals[a]))),
+                Op::CatchType(idx) => {
+                    let Some(Transfer::Throw(id)) = self.unwinds.last() else {
+                        return Err(self.fatal("Missing exception"));
+                    };
+                    let ty =
+                        self.resolve_catch_type(&chunk.constants[idx as usize].to_php_string());
+                    locals[dst] =
+                        PhpValue::Bool(self.instance_of(&self.object_class_lower(*id), &ty));
+                }
+                Op::Caught | Op::Rethrow | Op::EndFinally => {
+                    if self.unwinds.len() <= state.boundary {
+                        return Err(self.fatal("Missing pending control flow"));
+                    }
+                    match self.unwinds.pop() {
+                        Some(Transfer::Throw(id)) if op == Op::Caught => {
+                            locals[dst] = PhpValue::Object(id)
+                        }
+                        Some(Transfer::Throw(id)) => return Err(VmSignal::Throw(id)),
+                        Some(Transfer::Return(v)) => return Ok(Step::Return(v)),
+                        Some(Transfer::Jump(target)) => return Ok(Step::Jump(target)),
+                        None => return Err(self.fatal("Missing pending control flow")),
+                    }
+                }
                 Op::PushNull => locals[dst] = PhpValue::Null,
                 Op::PushBool(b) => locals[dst] = PhpValue::Bool(b),
                 Op::PushInt(i) => locals[dst] = PhpValue::Int(i),
@@ -563,11 +1067,15 @@ impl RequestIsolate {
                     };
                     let mut buf = match lhs {
                         PhpValue::String(s) => s,
-                        other => other.to_php_string().into(),
+                        other => {
+                            self.with_rooted_frame(locals, |iso| iso.to_bytes_string(&other))?
+                        }
                     };
                     let suffix = match rhs {
                         PhpValue::String(s) => s,
-                        other => other.to_php_string().into(),
+                        other => {
+                            self.with_rooted_frame(locals, |iso| iso.to_bytes_string(&other))?
+                        }
                     };
                     // Release only the slot about to be overwritten. Other
                     // aliases, including the RHS, still protect their copy.
@@ -749,6 +1257,12 @@ impl RequestIsolate {
                     locals[dst] = PhpValue::Int(ord);
                 }
                 Op::Jump(target) => {
+                    if !verified.handlers.is_empty() {
+                        if target as usize <= ins_pc {
+                            self.check_control_budget()?;
+                        }
+                        return Ok(Step::Jump(target as usize));
+                    }
                     pc = target as usize;
                 }
                 Op::JumpIfFalse(target) => {
@@ -973,23 +1487,37 @@ impl RequestIsolate {
             if matches!(op, Op::Jump(_) | Op::JumpIfTrue(_) | Op::JumpIfFalse(_)) && pc <= ins_pc {
                 self.check_control_budget()?;
             }
-            if !bindings.is_empty() {
-                match op {
-                    Op::StoreLocal(slot)
-                    | Op::StoreLocalPop(slot)
-                    | Op::IncLocal(slot)
-                    | Op::DecLocal(slot)
-                    | Op::PreIncLocal(slot)
-                    | Op::PostIncLocal(slot)
-                    | Op::PreDecLocal(slot)
-                    | Op::PostDecLocal(slot)
-                    | Op::ConcatLocal { slot, .. } => {
-                        bindings[usize::from(slot)] = Binding::Written
-                    }
-                    Op::Add | Op::Sub | Op::Mul if dst < bindings.len() => {
-                        bindings[dst] = Binding::Written
-                    }
-                    _ => {}
+            let written = match op {
+                Op::StoreLocal(slot)
+                | Op::StoreLocalPop(slot)
+                | Op::IncLocal(slot)
+                | Op::DecLocal(slot)
+                | Op::PreIncLocal(slot)
+                | Op::PostIncLocal(slot)
+                | Op::PreDecLocal(slot)
+                | Op::PostDecLocal(slot)
+                | Op::ConcatLocal { slot, .. } => Some(usize::from(slot)),
+                Op::Add | Op::Sub | Op::Mul if dst < chunk.local_names.len() => Some(dst),
+                _ => None,
+            };
+            if let Some(i) = written
+                && !chunk.local_names[i].starts_with('\0')
+            {
+                if verified.live {
+                    self.write_path(
+                        &crate::eval::LPath {
+                            base: crate::eval::LBase::Var(chunk.local_names[i].clone()),
+                            dims: vec![],
+                        },
+                        locals[i].clone(),
+                    )?;
+                }
+                if !bindings.is_empty() {
+                    bindings[i] = if verified.live {
+                        Binding::Clean
+                    } else {
+                        Binding::Written
+                    };
                 }
             }
         }

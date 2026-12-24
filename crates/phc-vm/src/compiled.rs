@@ -93,9 +93,6 @@ fn checked(result: std::result::Result<VerifiedChunk, CompileError>) -> Result<O
 }
 
 fn lower(params: &[Param], body: &[Stmt], by_ref: bool) -> Result<Option<Code>> {
-    if crate::language::contains_yield_stmts(body) {
-        return Ok(None);
-    }
     checked(bytecode::compile_function(params, body, by_ref))
 }
 
@@ -217,6 +214,8 @@ impl CompiledUnit {
             }
             bytes += size_of::<VerifiedChunk>()
                 + size_of_val(&*code.instructions)
+                + size_of_val(&*code.handlers)
+                + size_of_val(&*code.closures)
                 + chunk.code.capacity() * size_of::<bytecode::Op>()
                 + chunk.lines.capacity() * size_of::<u32>()
                 + chunk.constants.capacity() * size_of::<phc_value::PhpValue>()
@@ -305,6 +304,19 @@ pub fn verify_unit(unit: &CompiledUnit) -> Result<()> {
     }
     for code in unit.chunks() {
         code.check_window()?;
+        for ins in &code.instructions {
+            if let bytecode::Op::DeclareClass(index) = ins.op
+                && !matches!(
+                    unit.program.statements.get(index as usize),
+                    Some(Stmt::ClassDecl { .. })
+                )
+            {
+                return Err(VerifyError::BadReference {
+                    table: "class statement",
+                    index: index as usize,
+                });
+            }
+        }
         let pool = unit.pool(code).ok_or(VerifyError::BadReference {
             table: "constant range",
             index: code.chunk().constants.len(),
@@ -350,11 +362,7 @@ impl Builder {
         {
             self.defaults(ctx, params)?;
             let capture = ctx.unit.capture(params, body, *is_arrow, uses);
-            let code = if capture.yields {
-                None
-            } else {
-                checked(bytecode::compile_function(params, body, *returns_reference))?
-            };
+            let code = checked(bytecode::compile_function(params, body, *returns_reference))?;
             let fallback = code.is_none();
             self.sites
                 .closures
@@ -625,6 +633,34 @@ mod tests {
     use super::*;
     use crate::{RequestIsolate, ScriptCache, core_registry, telemetry::attempts};
     use phc_value::PhpValue;
+
+    #[test]
+    fn phpt_files_lower_without_fallback() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/phpt");
+        let mut count = 0;
+        for dir in std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|p| p.path().is_dir())
+        {
+            for file in std::fs::read_dir(dir.path()).unwrap().flatten() {
+                let path = file.path();
+                if path.extension().is_none_or(|ext| ext != "phpt") {
+                    continue;
+                }
+                let data = std::fs::read_to_string(&path).unwrap();
+                let (_, body) = data.split_once("--FILE--\n").unwrap();
+                let source = body.split("\n--").next().unwrap();
+                let program = phc_syntax::parse_php_source(source, None).unwrap();
+                let unit =
+                    CompiledUnit::build(Arc::new(program), &Arc::default(), source.len() as u64)
+                        .unwrap();
+                assert_eq!(unit.fallback_count(), 0, "{path:?}");
+                count += 1;
+            }
+        }
+        assert!(count >= 15);
+    }
 
     #[test]
     fn invalid_table_indices_fail_before_admission() {

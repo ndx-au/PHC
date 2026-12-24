@@ -76,7 +76,32 @@ struct Saved {
     contexts: Vec<Arc<FileCtx>>,
     scalars: Scalars,
 }
+#[derive(Default)]
+struct Registers {
+    frames: Vec<crate::vm_dispatch::BytecodeFrame>,
+    windows: Vec<VarSlot>,
+    unwinds: Vec<crate::vm_dispatch::Transfer>,
+}
+
+// The saved register bases are relative to one fiber. Exchanging the entire
+// stack keeps them valid when a different caller resumes the fiber.
+fn exchange_registers(iso: &mut RequestIsolate, id: ObjectId) {
+    let current = Registers {
+        frames: std::mem::take(&mut iso.bytecode_frames),
+        windows: std::mem::take(&mut iso.parked_registers),
+        unwinds: std::mem::take(&mut iso.unwinds),
+    };
+    let other = std::mem::replace(
+        &mut state_mut(iso, id).expect("active fiber").registers,
+        current,
+    );
+    iso.bytecode_frames = other.frames;
+    iso.parked_registers = other.windows;
+    iso.unwinds = other.unwinds;
+}
+
 struct FiberState {
+    registers: Registers,
     callback: PhpValue,
     status: Status,
     command: Option<Sender<Command>>,
@@ -104,6 +129,17 @@ impl PhpResource for FiberState {
     fn php_values(&self) -> Vec<&PhpValue> {
         let mut values = vec![&self.callback];
         values.extend(self.result.iter());
+        values.extend(self.registers.frames.iter().flat_map(|f| f.locals.iter()));
+        for slot in &self.registers.windows {
+            if let VarSlot::Value(v) = slot {
+                values.push(v);
+            }
+        }
+        for flow in &self.registers.unwinds {
+            if let crate::vm_dispatch::Transfer::Return(Some(v)) = flow {
+                values.push(v);
+            }
+        }
         if let Some(saved) = &self.saved {
             for frame in &saved.frames {
                 values.extend(frame.args.iter());
@@ -161,6 +197,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
             return Err(iso.throw_error("Error", "Fiber is already initialized"));
         }
         let rid = iso.resources.insert(FiberState {
+            registers: Registers::default(),
             callback,
             status: Status::New,
             command: None,
@@ -350,6 +387,7 @@ fn run(
     let ctx_base = iso.ctx_stack.len();
     let stack_base = iso.limits.stack_base;
     let stack_budget = iso.limits.stack_budget_bytes;
+    exchange_registers(&mut iso, id);
     let parent_scalars = Some(Scalars::take(&mut iso));
     iso.active_fiber = Some(id);
     iso.limits.stack_base = crate::sapi::approx_stack_pointer();
@@ -383,6 +421,7 @@ fn run(
     if let Some(parent) = c.parent_scalars.take() {
         parent.restore(&mut iso);
     }
+    exchange_registers(&mut iso, id);
     iso.fiber_threads = iso.fiber_threads.saturating_sub(1);
     if let Some(s) = state_mut(&mut iso, id) {
         s.status = Status::Terminated;
@@ -398,6 +437,7 @@ fn run(
 fn suspend(iso: &mut RequestIsolate, c: &mut Control, value: PhpValue) -> R {
     let frame_count = iso.frames.len();
     let ctx_count = iso.ctx_stack.len();
+    exchange_registers(iso, c.id);
     let saved = Saved {
         frames: iso.frames.split_off(c.frame_base),
         contexts: iso.ctx_stack.split_off(c.ctx_base),
@@ -440,6 +480,7 @@ fn suspend(iso: &mut RequestIsolate, c: &mut Control, value: PhpValue) -> R {
     let saved = state_mut(iso, c.id).unwrap().saved.take().unwrap();
     iso.frames.extend(saved.frames);
     iso.ctx_stack.extend(saved.contexts);
+    exchange_registers(iso, c.id);
     saved.scalars.restore(iso);
     iso.active_fiber = Some(c.id);
     iso.limits.stack_base = crate::sapi::approx_stack_pointer();

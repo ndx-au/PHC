@@ -147,6 +147,7 @@ pub struct RequestIsolate {
     pub frames: Vec<CallFrame>,
     /// Optional counts of updates actually dispatched by the AST and bytecode.
     pub operator_counts: Option<OperatorCounts>,
+    pub(crate) unwinds: Vec<crate::vm_dispatch::Transfer>,
     pub(crate) parked_registers: Vec<VarSlot>,
     pub(crate) bytecode_frames: Vec<crate::vm_dispatch::BytecodeFrame>,
     pub ctx_stack: Vec<Arc<FileCtx>>,
@@ -300,6 +301,7 @@ impl RequestIsolate {
             resources: ResourceArena::new(),
             superglobals: IndexMap::new(),
             frames: vec![CallFrame::default()],
+            unwinds: Vec::new(),
             parked_registers: Vec::new(),
             bytecode_frames: Vec::new(),
             operator_counts: None,
@@ -1319,6 +1321,15 @@ impl RequestIsolate {
                 VarSlot::Ref(_) => total += 16,
             }
         }
+        pending.extend(
+            self.bytecode_frames
+                .iter()
+                .flat_map(|frame| frame.locals.iter()),
+        );
+        pending.extend(self.parked_registers.iter().filter_map(|slot| match slot {
+            VarSlot::Value(v) => Some(v),
+            VarSlot::Ref(_) => None,
+        }));
         pending.extend(self.refs.values());
         pending.extend(self.superglobals.values());
         pending.extend(self.resources.php_values());
@@ -1407,13 +1418,9 @@ impl RequestIsolate {
     }
 
     pub fn exec_program(&mut self, program: Arc<Program>) -> Result<PhpValue, VmSignal> {
-        let ctx = Arc::new(scan_file_ctx(
-            &program.statements,
-            program.file_path.clone(),
-            program.strict_types,
-            None,
-        ));
-        self.exec_with_context(program, ctx, None)
+        let unit = crate::compiled::CompiledUnit::build(program, &Arc::default(), 0)
+            .map_err(|e| self.fatal(format!("Bytecode verification failed: {e}")))?;
+        self.exec_with_context(unit.program.clone(), unit.ctx.clone(), Some(&unit.entry))
     }
 
     fn exec_with_context(

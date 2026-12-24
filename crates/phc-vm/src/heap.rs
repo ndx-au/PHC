@@ -438,6 +438,14 @@ impl<'a> Trace<'a> {
                 self.push(Edge::Object(object))?;
             }
         }
+        for transfer in &iso.unwinds {
+            use crate::vm_dispatch::Transfer;
+            match transfer {
+                Transfer::Throw(id) => self.push(Edge::Object(*id))?,
+                Transfer::Return(Some(value)) => self.values([value])?,
+                _ => {}
+            }
+        }
         self.slots(iso.parked_registers.iter())?;
         for bc_frame in &iso.bytecode_frames {
             self.charge()?;

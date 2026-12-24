@@ -833,41 +833,47 @@ impl RequestIsolate {
         }
     }
 
+    pub(crate) fn spread_array(&mut self, arr: &mut PhpArray, v: PhpValue) -> Result<(), VmSignal> {
+        match v {
+            PhpValue::Array(src) => {
+                for (k, v) in src.iter() {
+                    let key = match k {
+                        ArrayKey::Int(_) => arr
+                            .append_key()
+                            .map_err(|message| self.throw_error("Error", message))?,
+                        ArrayKey::Str(_) => k.clone(),
+                    };
+                    arr.unbind_reference(&key);
+                    arr.insert(key.clone(), v.clone());
+                    if let Some(id) = src.reference(&k) {
+                        arr.bind_reference(key, id);
+                    }
+                }
+            }
+            PhpValue::Object(id) => {
+                let items = self.iterate_to_vec(PhpValue::Object(id))?;
+                for (_, v) in items {
+                    let k = arr
+                        .append_key()
+                        .map_err(|message| self.throw_error("Error", message))?;
+                    arr.insert(k, v);
+                }
+            }
+            _ => {
+                return Err(
+                    self.throw_error("Error", "Only arrays and Traversables can be unpacked")
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn eval_array_literal(&mut self, items: &[ArrayElement]) -> Result<PhpValue, VmSignal> {
         let mut arr = PhpArray::with_capacity(items.len());
         for el in items {
             if el.unpack {
                 let v = self.eval(&el.value)?;
-                match v {
-                    PhpValue::Array(src) => {
-                        for (k, v) in src.iter() {
-                            let key = match k {
-                                ArrayKey::Int(_) => arr
-                                    .append_key()
-                                    .map_err(|message| self.throw_error("Error", message))?,
-                                ArrayKey::Str(_) => k.clone(),
-                            };
-                            arr.unbind_reference(&key);
-                            arr.insert(key.clone(), v.clone());
-                            if let Some(id) = src.reference(&k) {
-                                arr.bind_reference(key, id);
-                            }
-                        }
-                    }
-                    PhpValue::Object(id) => {
-                        let items = self.iterate_to_vec(PhpValue::Object(id))?;
-                        for (_, v) in items {
-                            let k = arr
-                                .append_key()
-                                .map_err(|message| self.throw_error("Error", message))?;
-                            arr.insert(k, v);
-                        }
-                    }
-                    _ => {
-                        return Err(self
-                            .throw_error("Error", "Only arrays and Traversables can be unpacked"));
-                    }
-                }
+                self.spread_array(&mut arr, v)?;
                 continue;
             }
             let key = match &el.key {
@@ -1237,7 +1243,11 @@ impl RequestIsolate {
         if let Some(body) = default_arm {
             return self.eval(body);
         }
-        let shown = match &s {
+        Err(self.unhandled_match(&s))
+    }
+
+    pub(crate) fn unhandled_match(&mut self, s: &PhpValue) -> VmSignal {
+        let shown = match s {
             PhpValue::String(st) => format!(
                 "'{}'",
                 st.to_utf8_lossy()
@@ -1256,10 +1266,10 @@ impl RequestIsolate {
             PhpValue::Null => "NULL".to_string(),
             other => other.to_php_string(),
         };
-        Err(self.throw_error(
+        self.throw_error(
             "UnhandledMatchError",
             &format!("Unhandled match case {shown}"),
-        ))
+        )
     }
 
     fn eval_first_class_callable(&mut self, target: &Expr) -> Result<PhpValue, VmSignal> {
@@ -1336,7 +1346,7 @@ impl RequestIsolate {
         Ok(v)
     }
 
-    fn clone_value(&mut self, v: PhpValue) -> Result<PhpValue, VmSignal> {
+    pub(crate) fn clone_value(&mut self, v: PhpValue) -> Result<PhpValue, VmSignal> {
         match v {
             PhpValue::Object(id) => {
                 let Some(mut obj) = self.arena.get(id).cloned() else {
@@ -1376,7 +1386,7 @@ impl RequestIsolate {
     }
 
     #[allow(clippy::too_many_arguments)] // Mirrors PHP closure syntax metadata; no host authority is passed.
-    fn create_closure(
+    pub(crate) fn create_closure(
         &mut self,
         returns_reference: bool,
         is_static: bool,
@@ -1451,7 +1461,7 @@ impl RequestIsolate {
         Ok(PhpValue::Closure(self.closures.insert(closure)))
     }
 
-    fn magic_const(&self, m: MagicConst) -> PhpValue {
+    pub(crate) fn magic_const(&self, m: MagicConst) -> PhpValue {
         let ctx = self.current_ctx();
         let frame = self.frame();
         match m {

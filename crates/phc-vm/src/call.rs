@@ -1940,6 +1940,18 @@ impl RequestIsolate {
         positional: Vec<PhpValue>,
         named: IndexMap<String, PhpValue>,
     ) -> Result<ObjectId, VmSignal> {
+        let (id, name) = self.allocate_instance(class_lower)?;
+        let class_key = self.canonical_class_key(class_lower);
+        if let Some((m, _)) = self.find_method(&class_key, "__construct") {
+            self.call_method_ref(m, Some(id), &name, "__construct", positional, named)?;
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn allocate_instance(
+        &mut self,
+        class_lower: &str,
+    ) -> Result<(ObjectId, String), VmSignal> {
         let class_key = self.canonical_class_key(class_lower);
         let (is_abstract, is_interface, is_trait, is_enum, name) = match self.class_def(&class_key)
         {
@@ -1968,10 +1980,7 @@ impl RequestIsolate {
             return Err(self.throw_error("Error", &format!("Cannot instantiate {kind} {name}")));
         }
         let id = self.create_object(&class_key)?;
-        if let Some((m, _)) = self.find_method(&class_key, "__construct") {
-            self.call_method_ref(m, Some(id), &name, "__construct", positional, named)?;
-        }
-        Ok(id)
+        Ok((id, name))
     }
 
     /// Reads a native-backed resource handle attached to an object (PDO, PDOStatement, ...).

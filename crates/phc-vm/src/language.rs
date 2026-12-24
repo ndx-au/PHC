@@ -12,7 +12,26 @@ use phc_value::{ObjectId, PhpArray, PhpValue};
 use std::any::Any;
 use std::sync::Arc;
 
+enum Delegate {
+    Generator(ObjectId),
+    Items(std::vec::IntoIter<(PhpValue, PhpValue)>),
+}
+
+pub(crate) struct Suspended {
+    pub inv: Invocation,
+    frame: Option<crate::eval::CallFrame>,
+    pub registers: Vec<PhpValue>,
+    pub pc: usize,
+    pub dst: usize,
+    pub pending: Vec<crate::vm_dispatch::Transfer>,
+    pub item: Option<(Option<PhpValue>, PhpValue, bool)>,
+    pub result: PhpValue,
+    next_key: i64,
+    delegate: Option<Delegate>,
+}
+
 pub struct GeneratorState {
+    suspended: Option<Box<Suspended>>,
     pub pending: Option<(Invocation, Vec<PhpValue>, IndexMap<String, PhpValue>)>,
     pub items: Vec<(PhpValue, PhpValue)>,
     pub index: i64,
@@ -23,6 +42,27 @@ pub struct GeneratorState {
 impl PhpResource for GeneratorState {
     fn php_values(&self) -> Vec<&PhpValue> {
         let mut values = vec![&self.return_value];
+        if let Some(saved) = &self.suspended {
+            values.extend(saved.registers.iter());
+            if let Some(Delegate::Items(items)) = &saved.delegate {
+                for (key, value) in items.as_slice() {
+                    values.extend([key, value]);
+                }
+            }
+            if let Some(frame) = &saved.frame {
+                values.extend(frame.args.iter());
+                for slot in frame.vars.values() {
+                    if let crate::VarSlot::Value(v) = slot {
+                        values.push(v);
+                    }
+                }
+            }
+            for transfer in &saved.pending {
+                if let crate::vm_dispatch::Transfer::Return(Some(v)) = transfer {
+                    values.push(v);
+                }
+            }
+        }
         for (k, v) in &self.items {
             values.push(k);
             values.push(v);
@@ -346,6 +386,7 @@ impl RequestIsolate {
     ) -> Result<PhpValue, VmSignal> {
         let id = self.create_object("generator")?;
         let state = GeneratorState {
+            suspended: None,
             pending: Some((inv, positional, named)),
             items: Vec::new(),
             index: -1,
@@ -395,14 +436,7 @@ impl RequestIsolate {
 
     pub fn generator_next(&mut self, id: ObjectId) -> Result<PhpValue, VmSignal> {
         self.materialize_generator(id)?;
-        if let Some(s) = self.generator_state_mut(id) {
-            if s.index >= 0 {
-                s.index += 1;
-            }
-            if (s.index as usize) >= s.items.len() {
-                s.index = s.items.len() as i64;
-            }
-        }
+        self.advance_generator(id, Ok(PhpValue::Null))?;
         Ok(PhpValue::Null)
     }
 
@@ -424,6 +458,138 @@ impl RequestIsolate {
         self.resources.get_downcast_mut::<GeneratorState>(rid)
     }
 
+    fn advance_generator(
+        &mut self,
+        id: ObjectId,
+        input: Result<PhpValue, VmSignal>,
+    ) -> Result<PhpValue, VmSignal> {
+        let Some(mut suspended) = self
+            .generator_state_mut(id)
+            .and_then(|s| s.suspended.take())
+        else {
+            if let Some(s) = self.generator_state_mut(id) {
+                s.index = s.index.saturating_add(1).min(s.items.len() as i64);
+            }
+            input?;
+            return self.generator_current(id);
+        };
+        self.check_control_budget()?;
+        let mut input = input;
+        if let Some(delegate) = suspended.delegate.take() {
+            let next = match delegate {
+                Delegate::Generator(child) => {
+                    let step = self.advance_generator(child, input);
+                    match step {
+                        Err(e) => Err(e),
+                        Ok(_) if self.generator_valid(child)?.is_truthy() => {
+                            let k = self.generator_key(child)?;
+                            let v = self.generator_current(child)?;
+                            suspended.delegate = Some(Delegate::Generator(child));
+                            self.save_generator(id, suspended, k, v.clone());
+                            return Ok(v);
+                        }
+                        Ok(_) => self.generator_return(child),
+                    }
+                }
+                Delegate::Items(mut items) => match input {
+                    Ok(_) => {
+                        if let Some((k, v)) = items.next() {
+                            suspended.delegate = Some(Delegate::Items(items));
+                            self.save_generator(id, suspended, k, v.clone());
+                            return Ok(v);
+                        }
+                        Ok(PhpValue::Null)
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            input = next;
+        }
+        self.frames.push(
+            suspended
+                .frame
+                .take()
+                .ok_or_else(|| self.fatal("Missing generator frame"))?,
+        );
+        self.ctx_stack.push(suspended.inv.ctx.clone());
+        self.drive_generator(id, *suspended, Some(input))
+    }
+
+    fn save_generator(
+        &mut self,
+        id: ObjectId,
+        suspended: Box<Suspended>,
+        key: PhpValue,
+        value: PhpValue,
+    ) {
+        if let Some(s) = self.generator_state_mut(id) {
+            s.items = vec![(key, value)];
+            s.index = 0;
+            s.suspended = Some(suspended);
+        }
+    }
+
+    fn drive_generator(
+        &mut self,
+        id: ObjectId,
+        mut suspended: Suspended,
+        mut input: Option<Result<PhpValue, VmSignal>>,
+    ) -> Result<PhpValue, VmSignal> {
+        let result = loop {
+            let outcome = self.resume_registers(&mut suspended, input.take());
+            let Some((key, value, from)) = suspended.item.take() else {
+                break outcome;
+            };
+            if !from {
+                let key = key.unwrap_or(PhpValue::Int(suspended.next_key));
+                if let PhpValue::Int(k) = key {
+                    suspended.next_key = suspended.next_key.max(k.saturating_add(1));
+                }
+                break Ok(Some((key, value)));
+            }
+            if let PhpValue::Object(child) = value
+                && self.generator_state(child).is_some()
+            {
+                match self.generator_valid(child) {
+                    Ok(valid) if valid.is_truthy() => {
+                        suspended.delegate = Some(Delegate::Generator(child));
+                        break Ok(Some((
+                            self.generator_key(child)?,
+                            self.generator_current(child)?,
+                        )));
+                    }
+                    Ok(_) => input = Some(self.generator_return(child)),
+                    Err(e) => input = Some(Err(e)),
+                }
+            } else {
+                match self.iterate_to_vec(value) {
+                    Ok(items) => {
+                        let mut items = items.into_iter();
+                        if let Some(pair) = items.next() {
+                            suspended.delegate = Some(Delegate::Items(items));
+                            break Ok(Some(pair));
+                        }
+                        input = Some(Ok(PhpValue::Null));
+                    }
+                    Err(e) => input = Some(Err(e)),
+                }
+            }
+        };
+        self.ctx_stack.pop();
+        suspended.frame = self.frames.pop();
+        if let Some(state) = self.generator_state_mut(id) {
+            state.items.clear();
+            state.index = -1;
+            state.return_value = std::mem::take(&mut suspended.result);
+        }
+        if let Some((key, value)) = result? {
+            self.save_generator(id, Box::new(suspended), key, value.clone());
+            Ok(value)
+        } else {
+            Ok(PhpValue::Null)
+        }
+    }
+
     fn materialize_generator(&mut self, id: ObjectId) -> Result<(), VmSignal> {
         let pending = {
             let Some(state) = self.generator_state_mut(id) else {
@@ -439,6 +605,38 @@ impl RequestIsolate {
             return Ok(());
         };
         inv.is_generator_body = true;
+        if inv.bytecode.is_some() {
+            self.check_user_depth()?;
+            let mut named = named;
+            self.begin_user(&mut inv, positional, &mut named)?;
+            if let Some(code) = &inv.bytecode
+                && self.can_bind_chunk(code)
+            {
+                let registers = code
+                    .chunk()
+                    .local_names
+                    .iter()
+                    .map(|name| self.read_var(name).unwrap_or_default())
+                    .collect();
+                let suspended = Suspended {
+                    inv,
+                    registers,
+                    frame: None,
+                    pc: 0,
+                    dst: 0,
+                    pending: Vec::new(),
+                    item: None,
+                    result: PhpValue::Null,
+                    next_key: 0,
+                    delegate: None,
+                };
+                self.drive_generator(id, suspended, None)?;
+                return Ok(());
+            }
+            self.frames.pop();
+            self.ctx_stack.pop();
+            return Err(self.fatal("Unsupported generator argument binding"));
+        }
         let parent_collecting = std::mem::replace(&mut self.collecting_generator, true);
         let parent_items = self.generator_items.replace(Vec::new());
         let parent_key = std::mem::replace(&mut self.generator_next_key, 0);
@@ -473,11 +671,7 @@ impl RequestIsolate {
             PhpValue::Object(id) => {
                 let class = self.object_class_lower(id);
                 if self.instance_of(&class, "generator") {
-                    self.materialize_generator(id)?;
-                    return Ok(self
-                        .generator_state(id)
-                        .map(|s| s.items.clone())
-                        .unwrap_or_default());
+                    return self.iterate_to_vec(PhpValue::Object(id));
                 }
                 if self.instance_of(&class, "iteratoraggregate") {
                     let inner = self.call_method(id, "getIterator", vec![])?;
@@ -664,6 +858,21 @@ pub fn register_language_classes(reg: &mut crate::registry::ExtensionRegistry) {
             return Ok(PhpValue::Null);
         };
         iso.generator_key(id)
+    });
+    generator.add_native_method("send", |iso, this, ctx| {
+        let Some(id) = this else {
+            return Ok(PhpValue::Null);
+        };
+        iso.materialize_generator(id)?;
+        iso.advance_generator(id, Ok(ctx.arg_or_null(0)))
+    });
+    generator.add_native_method("throw", |iso, this, ctx| {
+        let Some(id) = this else {
+            return Ok(PhpValue::Null);
+        };
+        iso.materialize_generator(id)?;
+        let signal = iso.throw_value(ctx.arg_or_null(0));
+        iso.advance_generator(id, Err(signal))
     });
     generator.add_native_method("next", |iso, this, _| {
         let Some(id) = this else {

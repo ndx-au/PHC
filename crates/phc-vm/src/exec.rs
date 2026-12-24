@@ -443,7 +443,7 @@ impl RequestIsolate {
         }
     }
 
-    fn resolve_catch_type(&self, raw: &str) -> String {
+    pub(crate) fn resolve_catch_type(&self, raw: &str) -> String {
         self.current_ctx().resolve_class(raw).to_ascii_lowercase()
     }
 
@@ -1123,7 +1123,7 @@ fn uncached_code(
     body: &[Stmt],
     by_ref: bool,
 ) -> Option<Arc<crate::bytecode::VerifiedChunk>> {
-    if ctx.unit.compiled.get().is_some() || crate::language::contains_yield_stmts(body) {
+    if ctx.unit.compiled.get().is_some() {
         return None;
     }
     crate::bytecode::compile_function(params, body, by_ref)
@@ -1140,7 +1140,7 @@ pub(crate) fn function_template(
     return_type: &Option<String>,
     bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
 ) -> Arc<crate::registry::FunctionTemplate> {
-    let yields = bytecode.is_none() && crate::language::contains_yield_stmts(body);
+    let yields = crate::language::contains_yield_stmts(body);
     Arc::new(crate::registry::FunctionTemplate {
         identity: crate::symbols::FunctionId::fresh(),
         unit: ctx.unit.id,
@@ -1161,10 +1161,10 @@ pub(crate) fn compile_method(
     ctx: &Arc<FileCtx>,
     bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
 ) -> UserMethod {
-    let yields = bytecode.is_none()
-        && m.body
-            .as_ref()
-            .is_some_and(|body| crate::language::contains_yield_stmts(body));
+    let yields = m
+        .body
+        .as_ref()
+        .is_some_and(|body| crate::language::contains_yield_stmts(body));
     let integer_leaf = bytecode
         .as_deref()
         .and_then(|bc| crate::integer_leaf::IntegerLeaf::lower(def, m, bc))
