@@ -76,11 +76,21 @@ def absent(pid):
     return False
 
 
-def exercise(root, binary, group, evidence, workers):
+def exercise(root, binary, group, evidence, workers, immutable):
     public = root / "public"
     public.mkdir()
     (root / "uploads").mkdir()
-    (public / "id.php").write_text("<?php echo getmypid();")
+    (public / "drain.php").write_text("""<?php
+file_put_contents(__DIR__ . '/draining', getmypid());
+usleep(400000); echo 'drained';
+""")
+    code = ""
+    if immutable:
+        code = '[code]\nvalidation="immutable"\npreload=["pre.php"]'
+        (root / "pre.php").write_text("<?php function worker_id(){return getmypid();}")
+        (public / "id.php").write_text("<?php echo worker_id();")
+    else:
+        (public / "id.php").write_text("<?php echo getmypid();")
     (public / "forms.php").write_text("""<?php
 echo $_POST['v'][0], ':', $_FILES['f']['name'], ':';
 echo file_get_contents($_FILES['f']['tmp_name']);
@@ -141,6 +151,7 @@ save_path = "sessions"
 memory_mb = 256
 [sandbox]
 allow_proc_open = {str(PROCESS_GROUPS).lower()}
+{code}
 """)
 
     installed_binary = root / "phc-installed"
@@ -161,6 +172,12 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
 
             evidence.mark("http_startup")
             eventually(worker_pid)
+            if immutable:
+                # Even after a child is killed, only the original sources may run.
+                (public / "id.php").write_text("<?php echo 'changed';")
+                (root / "pre.php").unlink()
+                (public / "new.php").write_text("<?php echo 'unverified';")
+                assert request(base + "/new.php")[0] == 404
             leaves = [] if PROCESS_GROUPS else sorted(group.cgroup.glob("phc-worker-*"))
             if PROCESS_GROUPS:
                 for name in ("memory_bytes", "memory_peak_bytes", "oom_kills_total", "populated"):
@@ -287,10 +304,6 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
                 assert sum(metrics("replacements_total")) == 3
                 print("Verified", "RSS watchdog" if DARWIN else "64 MiB soft/hard RLIMIT_DATA", "and crash group teardown and recovery.")
             final_pids = live_pids()
-            (public / "drain.php").write_text("""<?php
-file_put_contents(__DIR__ . '/draining', getmypid());
-usleep(400000); echo 'drained';
-""")
             with ThreadPoolExecutor(1) as executor:
                 pending = executor.submit(request, base + "/drain.php")
                 eventually((public / "draining").exists)
@@ -320,6 +333,7 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--evidence", type=Path, help="Append and sync validation events to a new JSONL file")
     parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--immutable", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with Evidence(args.evidence, "supervised-http") as evidence:
@@ -332,7 +346,7 @@ def main():
         group = Supervision()
         evidence.group = group.cgroup
         with tempfile.TemporaryDirectory(prefix="phc-supervised-") as temp:
-            exercise(Path(temp), binary, group, evidence, args.workers)
+            exercise(Path(temp), binary, group, evidence, args.workers, args.immutable)
         evidence.mark("pass")
 
 

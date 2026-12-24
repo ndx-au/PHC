@@ -296,3 +296,66 @@ contract would require separate shareable representations for strings,
 keys and bytecode operands, with conversions at request boundaries. The
 timings charge none of that extra work. No production sharing guarantee
 or value layout changes as a result of the trial.
+
+## Warm HTTP autoload
+
+Build the production CLI with `CARGO_BUILD_JOBS=2 cargo build --release --locked`
+and run `python3 scripts/bench-p32-preload.py /path/to/phc`. These are
+loopback HTTP round trips with one PHP worker and one persistent connection.
+Each of five rounds rotates the four modes, starts a fresh server for each
+mode, warms it with five requests, and times 31 more. The result is the
+median of the five round medians, with 155 timed requests per mode. Every
+response returned 19900. The script waits for the source timestamps to
+settle before starting. The 2,000 ms sample fits within one TTL window.
+
+| Validation | TTL ms | Preloaded classes | Median ms | Stats/request | Opens/request | Units compiled/request | Function compile attempts/request |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Checked | 0 | 0 | 24.641 | 201 | 201 | 0 | 0 |
+| Checked | 2000 | 0 | 11.321 | 0 | 0 | 0 | 0 |
+| Immutable | — | 0 | 10.428 | 0 | 0 | 0 | 0 |
+| Immutable | — | 200 | 6.090 | 0 | 0 | 0 | 0 |
+
+Stats and opens are deltas of the sandbox counters for source validation.
+They exclude ambient routing metadata in checked mode and do not measure
+all system calls. A TTL hit can go stale until expiry. Immutable dispatch
+uses an in-memory route table and verified units even after removal of the
+document root. Preloading runs the 200 class definitions in the isolate,
+so PHP skips dynamic autoload callbacks. The compilation counters cover
+both entry units and function lowering.
+
+### Release controls
+
+* HTTP and FastCGI reject new PHP files. Include returns false and require
+  fails on an unknown member. Failed compilation and a symlink substitution
+  preserve the active generation. A held request includes G1 after another
+  request has already served G2. Ingress also retains a removed handler
+  after a failed reload.
+* The dedicated counter test removes the document root and checks index
+  and PATH_INFO requests. Each sees a fresh static counter. The supervised
+  replacement test edits a script and removes its preload before inducing
+  timeout and memory failures. The parent supplies the pinned sources to
+  replacement children. This costs a retained copy of source in the parent
+  and compilation in each new child.
+* Explicit 4 MiB threads cover 2,500 calls, 1,100 nested callbacks, 500
+  parked fibers and 15,000-level packed and mixed freeze, thaw and drop.
+  The 8 and 4 MiB runs reject 500 and 2,000 nested syntax constructs and
+  exercise deep JSON, serialization, DOM, XPath, regex, SQLite and GD.
+  The parser and bytecode compiler check 1 MiB of stack growth. JSON
+  observes the isolate stack budget even with an oversized depth argument.
+  XPath rejects more than 32 nested delimiters or comments.
+* The default stack is 4 MiB. OpenBSD validation reserves another 48 MiB
+  under the process data limit. The 52 MiB minimum follows from the configuration check.
+  Actual working sets will vary. Linux cgroup v2 tests cover worker recovery
+  and session locking. These local results do not certify other systems
+  or live framework deployments.
+
+### Local verification
+
+Formatting and Clippy with warnings denied passed. Workspace tests passed
+437 in the default lane, 452 with `ndx`, 458 with `ndx-ingress` and 425
+without default features. Each lane had ten ignored tests and zero failures.
+Both specialization settings passed 15/15 PHPT cases, 99/99 compatibility
+fixtures with disposable MariaDB and PostgreSQL, and all five differential
+scripts against PHP 8.4.29. The session suite preserved 40 of 40 locked
+increments and lost an update in the unlocked control. Supervision passed
+in both checked and immutable modes.
