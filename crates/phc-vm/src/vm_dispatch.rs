@@ -92,7 +92,66 @@ impl Control {
         paths
     }
 }
+pub(crate) struct FiberRun {
+    inv: Invocation,
+    pub locals: Vec<PhpValue>,
+    stack: Vec<VmFrame>,
+    paused: Option<(Control, usize, usize)>,
+    closing: bool,
+}
+impl FiberRun {
+    pub fn start(
+        iso: &mut RequestIsolate,
+        callback: &PhpValue,
+        args: Vec<PhpValue>,
+    ) -> Result<Self, VmSignal> {
+        let mut inv = iso.callback_target(callback).ok_or_else(|| {
+            iso.throw_error("FiberError", "Fiber callback requires a PHP function")
+        })?;
+        iso.check_user_depth()?;
+        iso.begin_user(&mut inv, args, &mut IndexMap::new())?;
+        let code = inv.bytecode.as_ref().unwrap();
+        let locals = code
+            .chunk()
+            .local_names
+            .iter()
+            .map(|name| iso.read_var(name).unwrap_or_default())
+            .collect();
+        Ok(Self {
+            inv,
+            locals,
+            stack: vec![],
+            paused: None,
+            closing: false,
+        })
+    }
+    pub fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.locals.capacity() * size_of::<PhpValue>()
+            + self.stack.capacity() * size_of::<VmFrame>()
+    }
+    pub fn suspended(&self) -> bool {
+        self.paused.is_some()
+    }
+    pub fn drive(
+        &mut self,
+        iso: &mut RequestIsolate,
+        input: Option<Result<PhpValue, VmSignal>>,
+    ) -> Result<PhpValue, VmSignal> {
+        let code = self.inv.bytecode.clone().unwrap();
+        let mut locals = std::mem::take(&mut self.locals);
+        let result = iso.dispatch_resumable(&code, &mut locals, &mut [], None, input, Some(self));
+        self.locals = locals;
+        if self.suspended() || self.closing {
+            return result.map(Option::unwrap_or_default);
+        }
+        let value = result.and_then(|v| iso.validate_return(&self.inv, v));
+        iso.finish_user(&self.inv, false, value).map(|v| v.0)
+    }
+}
+
 enum Step {
+    Suspend(PhpValue, usize, usize),
     Native(
         Box<crate::CallContext>,
         Result<PhpValue, VmSignal>,
@@ -245,7 +304,7 @@ impl RequestIsolate {
         bindings: &mut [Binding],
     ) -> Result<Option<PhpValue>, VmSignal> {
         let depth = self.ctx_stack.len();
-        let result = self.dispatch_resumable(verified, locals, bindings, None, None);
+        let result = self.dispatch_resumable(verified, locals, bindings, None, None, None);
         self.ctx_stack.truncate(depth);
         result
     }
@@ -261,7 +320,7 @@ impl RequestIsolate {
             .clone()
             .ok_or_else(|| self.fatal("Missing generator code"))?;
         let mut locals = std::mem::take(&mut saved.registers);
-        let result = self.dispatch_resumable(&code, &mut locals, &mut [], Some(saved), input);
+        let result = self.dispatch_resumable(&code, &mut locals, &mut [], Some(saved), input, None);
         saved.registers = locals;
         saved.result = result?.unwrap_or_default();
         Ok(None)
@@ -341,8 +400,11 @@ impl RequestIsolate {
         bindings: &mut [Binding],
         mut generator: Option<&mut crate::language::Suspended>,
         input: Option<Result<PhpValue, VmSignal>>,
+        mut fiber: Option<&mut FiberRun>,
     ) -> Result<Option<PhpValue>, VmSignal> {
-        locals.resize(verified.frame_slots, PhpValue::Null);
+        if !fiber.as_ref().is_some_and(|f| f.suspended()) {
+            locals.resize(verified.frame_slots, PhpValue::Null);
+        }
         let mut stack = Vec::<VmFrame>::new();
         let mut pc = 0;
         let mut state = Control {
@@ -353,7 +415,22 @@ impl RequestIsolate {
             fault_pc: 0,
         };
         let mut injected = None;
-        if let Some(saved) = generator.as_mut() {
+        let mut queued = None;
+        if let Some(run) = fiber.as_mut()
+            && let Some((control, resume, dst)) = run.paused.take()
+        {
+            stack = std::mem::take(&mut run.stack);
+            state = control;
+            pc = resume;
+            match input {
+                Some(Ok(v)) => locals[dst] = v,
+                Some(Err(e)) => injected = Some(e),
+                None => {
+                    run.closing = true;
+                    queued = Some(Step::Return(None));
+                }
+            }
+        } else if let Some(saved) = generator.as_mut() {
             pc = saved.pc;
             self.unwinds.append(&mut saved.pending);
             match input {
@@ -365,8 +442,11 @@ impl RequestIsolate {
                 None => {}
             }
         }
-        let native_base = self.native_frames.len();
-        let mut queued = None;
+        let native_base = if fiber.is_some() {
+            0
+        } else {
+            self.native_frames.len()
+        };
         'dispatch: loop {
             let code = stack.last().map_or(verified, |frame| frame.code.as_ref());
             let active = if stack.is_empty() {
@@ -471,6 +551,16 @@ impl RequestIsolate {
             }
             let mut branch = None;
             let mut result = match step {
+                Ok(Step::Suspend(value, resume, dst)) => {
+                    if let Some(run) = fiber.as_mut()
+                        && !run.closing
+                    {
+                        run.stack = stack;
+                        run.paused = Some((state, resume, dst));
+                        return Ok(Some(value));
+                    }
+                    Err(self.throw_error("FiberError", "Cannot suspend outside of a fiber"))
+                }
                 Ok(Step::Native(..)) => unreachable!(),
                 Ok(Step::Call(inv, args, mut named, resume, dst)) => {
                     let mut inv = *inv;
@@ -618,10 +708,21 @@ impl RequestIsolate {
                 let Some(frame) = stack.pop() else {
                     return result;
                 };
-                let value = result.and_then(|v| self.validate_return(&frame.inv, v));
+                let closing = fiber.as_ref().is_some_and(|run| run.closing);
+                let value = result.and_then(|v| {
+                    if closing {
+                        Ok(PhpValue::Null)
+                    } else {
+                        self.validate_return(&frame.inv, v)
+                    }
+                });
                 let outcome = self.finish_user(&frame.inv, frame.direct, value);
                 self.restore_window(locals, frame.base);
                 state = frame.caller;
+                if closing {
+                    result = outcome.map(|_| None);
+                    continue;
+                }
                 if self.native_at(native_base, stack.len()) {
                     queued = Some(self.resume_native(locals, outcome));
                     continue 'dispatch;
@@ -1293,6 +1394,19 @@ impl RequestIsolate {
                     let (args, named, paths) =
                         self.register_args(chunk, locals, b + 1, labels, argc, state)?;
                     let site = Site::new(unit_id, verified, ins_pc);
+                    if matches!(kind, InvokeKind::Static(_))
+                        && name.eq_ignore_ascii_case("suspend")
+                        && target.to_php_string().eq_ignore_ascii_case("fiber")
+                    {
+                        return Ok(Step::Suspend(
+                            args.into_iter()
+                                .next()
+                                .or_else(|| named.get("value").cloned())
+                                .unwrap_or_default(),
+                            pc,
+                            dst,
+                        ));
+                    }
                     let inv = if let InvokeKind::Static(forward) = kind {
                         self.static_target(&target.to_php_string(), &name, forward)
                     } else {

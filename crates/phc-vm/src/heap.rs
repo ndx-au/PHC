@@ -122,6 +122,12 @@ impl RequestIsolate {
         id: ObjectId,
         ctx: &mut crate::CallContext,
     ) -> Result<PhpValue, crate::VmSignal> {
+        if crate::fiber::is_suspended(self, id) {
+            if !self.trace_reachable(None).unwrap().objects.contains(&id) {
+                crate::fiber::close(self, id)?;
+            }
+            return Ok(PhpValue::Null);
+        }
         if self.gc.finalized_objects.contains(&id)
             || self
                 .find_method(&self.object_class_lower(id), "__destruct")
@@ -193,6 +199,23 @@ impl RequestIsolate {
 
     fn collect_cycles_inner(&mut self) -> Result<usize, crate::VmSignal> {
         let initial = self.trace_reachable(None).expect("unbounded trace");
+
+        let abandoned: Vec<_> = self
+            .arena
+            .iter()
+            .filter_map(|(id, _)| {
+                (!initial.objects.contains(&id) && crate::fiber::is_suspended(self, id))
+                    .then_some(id)
+            })
+            .collect();
+        for id in &abandoned {
+            crate::fiber::close(self, *id)?;
+        }
+        let initial = if abandoned.is_empty() {
+            initial
+        } else {
+            self.trace_reachable(None).unwrap()
+        };
 
         // Identify unreachable objects with `__destruct()` that have not yet been finalized.
         let to_finalize: Vec<ObjectId> = self

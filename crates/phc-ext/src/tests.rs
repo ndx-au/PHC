@@ -1964,3 +1964,50 @@ fn nested_native_frames_fit_four_mib() {
         assert_eq!(iso.take_output(),b"42caught!cc");
     }).unwrap().join().unwrap();
 }
+
+#[test]
+fn five_hundred_parked_fibers_fit_four_mib() {
+    std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(|| {
+            assert_eq!(
+                run(r#"<?php
+        $all=[];$sum=0;
+        for($i=0;$i<500;$i++) {
+            $f=new Fiber(function($k){
+                $a=array_map(function($v){
+                    if(!Fiber::getCurrent()->isRunning())throw new Exception();
+                    return Fiber::suspend($v);
+                },[$k]);
+                return $a[0]+1;
+            });
+            $sum+=$f->start($i);
+            $all[]=$f;
+        }
+        echo count($all),":",$sum,":";
+        foreach($all as $i=>$f) {
+            if(!$f->isSuspended())throw new Exception();
+            $f->resume($i);
+            $sum+=$f->getReturn();
+        }
+        echo $sum,":";
+        $parent=new Fiber(function(){
+            $child=new Fiber(function(){
+                try { call_user_func(function(){Fiber::suspend("child");}); }
+                catch(Exception $e){echo $e->getMessage();}
+            });
+            echo $child->start();
+            Fiber::suspend("parent");
+            $child->throw(new Exception("caught"));
+        });
+        echo $parent->start(); $parent->resume();
+        $gone=new Fiber(function(){try{Fiber::suspend();echo "wrong";}finally{echo "closed";}});
+        $gone->start();unset($gone);
+        "#),
+                "500:124750:250000:childparentcaughtclosed"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
