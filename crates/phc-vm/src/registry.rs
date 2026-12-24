@@ -112,6 +112,8 @@ impl FileCtx {
 }
 
 pub struct CallContext {
+    pub pending: Option<Box<crate::CallbackRequest>>,
+    pub scratch: Vec<PhpValue>,
     pub wants_reference: bool,
     pub return_reference: Option<phc_value::RefId>,
     pub args: Vec<PhpValue>,
@@ -126,6 +128,8 @@ pub struct CallContext {
 impl CallContext {
     pub fn new(args: Vec<PhpValue>, strict_types: bool, line: u32) -> Self {
         Self {
+            pending: None,
+            scratch: vec![],
             wants_reference: false,
             return_reference: None,
             args,

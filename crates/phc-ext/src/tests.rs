@@ -1941,3 +1941,26 @@ fn gd_colors_and_resampled_png() {
     assert_eq!(image.get_pixel(0, 1).0, [255, 0, 0]);
     assert_eq!(image.get_pixel(1, 1).0, [0, 255, 0]);
 }
+
+#[test]
+fn nested_native_frames_fit_four_mib() {
+    std::thread::Builder::new().stack_size(4 * 1024 * 1024).spawn(|| {
+        let mut iso=isolate();
+        iso.limits.max_call_depth=8192;
+        let result=iso.execute_source(r#"<?php
+        function descend($n) {
+            if (!$n) return 42;
+            return array_map("descend", [$n-1])[0];
+        }
+        function fail_nested($n) {
+            if (!$n) throw new Exception("caught");
+            return call_user_func("fail_nested", $n-1);
+        }
+        echo descend(1100);
+        try { fail_nested(1100); } catch (Exception $e) { echo $e->getMessage(); } finally { echo "!"; }
+        echo preg_replace_callback_array(["/a/"=>fn($m)=>"b","/b/"=>fn($m)=>"c"],"aa");
+        "#,None);
+        assert!(result.fatal.is_none() && result.uncaught.is_none(),"{result:?}");
+        assert_eq!(iso.take_output(),b"42caught!cc");
+    }).unwrap().join().unwrap();
+}

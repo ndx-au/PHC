@@ -132,7 +132,6 @@ pub struct OperatorCounts {
 
 /// All state for one PHP request. Dropping it releases every object, closure, reference cell
 /// and native resource the request created, in O(arena) time and without reference cycles.
-#[derive(Clone)]
 pub struct RequestIsolate {
     /// Run the same verified instructions with generic operations and lookups.
     pub disable_specialization: bool,
@@ -153,6 +152,7 @@ pub struct RequestIsolate {
     /// Optional counts of updates actually dispatched by the AST and bytecode.
     pub operator_counts: Option<OperatorCounts>,
     pub(crate) unwinds: Vec<crate::vm_dispatch::Transfer>,
+    pub(crate) native_frames: Vec<crate::native::NativeFrame>,
     pub(crate) parked_registers: Vec<VarSlot>,
     pub(crate) bytecode_frames: Vec<crate::vm_dispatch::BytecodeFrame>,
     pub ctx_stack: Vec<Arc<FileCtx>>,
@@ -311,6 +311,7 @@ impl RequestIsolate {
             disable_specialization: std::env::var_os("PHC_DISABLE_SPECIALIZATION")
                 .is_some_and(|v| v == "1"),
             inline_caches: Default::default(),
+            native_frames: Vec::new(),
             parked_registers: Vec::new(),
             bytecode_frames: Vec::new(),
             operator_counts: None,
@@ -925,7 +926,9 @@ impl RequestIsolate {
                     let previous = self.read_var(name);
                     self.unset_var(name);
                     if let Some(PhpValue::Object(id)) = previous {
-                        self.finalize_unset_object(id)?;
+                        let mut ctx = crate::CallContext::new(vec![], false, self.current_line);
+                        let result = self.finalize_unset_object(id, &mut ctx);
+                        self.drive_native(&mut ctx, result)?;
                     }
                 }
                 LBase::Prop(id, prop) => {
@@ -967,6 +970,17 @@ impl RequestIsolate {
     /// Raises a PHP warning/notice/deprecation, honouring `@`, `error_reporting()` and
     /// `set_error_handler()`. A user handler may throw (e.g. `ErrorException`), which propagates.
     pub fn raise(&mut self, level: i64, message: &str) -> Result<(), VmSignal> {
+        let mut ctx = crate::CallContext::new(vec![], false, self.current_line);
+        let result = self.raise_native(level, message, &mut ctx);
+        self.drive_native(&mut ctx, result).map(|_| ())
+    }
+
+    pub(crate) fn raise_native(
+        &mut self,
+        level: i64,
+        message: &str,
+        ctx: &mut crate::CallContext,
+    ) -> Result<PhpValue, VmSignal> {
         let file = self.current_file();
         let line = self.current_line;
         self.last_error = Some(LastError {
@@ -976,29 +990,42 @@ impl RequestIsolate {
             line,
         });
         if self.silence_depth > 0 {
-            return Ok(());
+            return Ok(PhpValue::Bool(true));
         }
         if !self.in_error_handler
             && let Some(handler) = self.error_handlers.last().cloned()
             && !handler.is_null()
         {
             self.in_error_handler = true;
-            let r = self.call_callable(
-                &handler,
+            let message = message.to_owned();
+            return ctx.invoke(
+                handler,
                 vec![
                     PhpValue::Int(level),
-                    PhpValue::from_string(message),
+                    PhpValue::from_string(&message),
                     PhpValue::from_string(&file),
                     PhpValue::Int(i64::from(line)),
                 ],
+                move |iso, _, result| {
+                    iso.in_error_handler = false;
+                    if matches!(result?.0, PhpValue::Bool(false)) {
+                        iso.report_error(level, &message, &file, line)?;
+                    }
+                    Ok(PhpValue::Bool(true))
+                },
             );
-            self.in_error_handler = false;
-            match r {
-                Ok(v) if !matches!(v, PhpValue::Bool(false)) => return Ok(()),
-                Ok(_) => {}
-                Err(e) => return Err(e),
-            }
         }
+        self.report_error(level, message, &file, line)?;
+        Ok(PhpValue::Bool(true))
+    }
+
+    fn report_error(
+        &mut self,
+        level: i64,
+        message: &str,
+        file: &str,
+        line: u32,
+    ) -> Result<(), VmSignal> {
         if self.error_reporting & level == 0 {
             return Ok(());
         }

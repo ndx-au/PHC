@@ -93,6 +93,12 @@ impl Control {
     }
 }
 enum Step {
+    Native(
+        Box<crate::CallContext>,
+        Result<PhpValue, VmSignal>,
+        usize,
+        usize,
+    ),
     Yield(Option<PhpValue>, PhpValue, bool, usize, usize),
     Jump(usize),
     Call(
@@ -261,6 +267,73 @@ impl RequestIsolate {
         Ok(None)
     }
 
+    pub(crate) fn callback_target(&self, target: &PhpValue) -> Option<Invocation> {
+        let method = |receiver: &PhpValue, name: &str| {
+            if let PhpValue::String(class) = receiver {
+                return self.static_target(
+                    &class
+                        .to_string()
+                        .trim_start_matches('\\')
+                        .to_ascii_lowercase(),
+                    name,
+                    false,
+                );
+            }
+            let PhpValue::Object(id) = receiver else {
+                return None;
+            };
+            let class = &self.arena.get(*id)?.class_name;
+            let (MethodRef::User(m), owner) =
+                self.find_method(&class.to_ascii_lowercase(), &name.to_ascii_lowercase())?
+            else {
+                return None;
+            };
+            if !self.property_visible(&owner, m.decl.visibility) {
+                return None;
+            }
+            let body = m.body.clone()?;
+            let display = format!("{}::{}", m.owner, m.decl.name);
+            let this = (!m.decl.is_static).then_some(*id);
+            Some(Invocation::method(m, body, this, class, display))
+        };
+        let inv = match target {
+            PhpValue::Closure(id) => {
+                let c = self.closures.get(*id)?;
+                if let Some(inner) = &c.target {
+                    return self.callback_target(inner);
+                }
+                Invocation::closure(c.clone())
+            }
+            PhpValue::String(s) => {
+                let name = s.as_str()?.trim_start_matches('\\').to_ascii_lowercase();
+                if let Some((class, name)) = name.split_once("::") {
+                    return self.static_target(class, name, false);
+                }
+                Invocation::function(self.functions.get(&name)?)
+            }
+            PhpValue::Object(_) => method(target, "__invoke")?,
+            PhpValue::Array(a) if a.len() == 2 => {
+                method(a.get_int(0)?, &a.get_int(1)?.to_php_string())?
+            }
+            _ => return None,
+        };
+        (inv.bytecode.is_some() && !inv.yields).then_some(inv)
+    }
+
+    fn start_native(
+        &mut self,
+        handler: crate::NativeFn,
+        mut ctx: Box<crate::CallContext>,
+        pc: usize,
+        dst: usize,
+    ) -> Step {
+        self.returned_reference = None;
+        let result = self
+            .check_native_budget()
+            .and_then(|_| handler(self, &mut ctx));
+        Step::Native(ctx, result, pc, dst)
+    }
+
     fn dispatch_resumable(
         &mut self,
         verified: &VerifiedChunk,
@@ -292,6 +365,8 @@ impl RequestIsolate {
                 None => {}
             }
         }
+        let native_base = self.native_frames.len();
+        let mut queued = None;
         'dispatch: loop {
             let code = stack.last().map_or(verified, |frame| frame.code.as_ref());
             let active = if stack.is_empty() {
@@ -299,12 +374,104 @@ impl RequestIsolate {
             } else {
                 &mut []
             };
-            let step = match injected.take() {
-                Some(e) => Err(e),
-                None => self.run_registers(code, locals, active, pc, &mut state),
+            let mut step = if let Some(next) = queued.take() {
+                Ok(next)
+            } else {
+                match injected.take() {
+                    Some(e) => Err(e),
+                    None => self.run_registers(code, locals, active, pc, &mut state),
+                }
             };
+            while let Ok(Step::Native(mut ctx, result, resume, dst)) = step {
+                self.returned_reference = None;
+                let answer = match ctx.outcome(result) {
+                    crate::NativeOutcome::InvokePhp(mut request) => {
+                        let args = std::mem::take(&mut request.args);
+                        let named = std::mem::take(&mut request.named);
+                        let target = request.callable.clone();
+                        let paths = request.paths.clone();
+                        self.native_frames.push(crate::native::NativeFrame {
+                            ctx: *ctx,
+                            request,
+                            depth: stack.len(),
+                            resume,
+                            dst,
+                        });
+                        if let Some(inv) = self.callback_target(&target) {
+                            self.argument_paths = (!paths.is_empty()).then_some(paths);
+                            step = Ok(Step::Call(Box::new(inv), args, named, resume, dst));
+                            break;
+                        }
+                        if let PhpValue::String(name) = &target
+                            && let Some(handler) = self
+                                .extensions
+                                .functions
+                                .get(
+                                    &name
+                                        .to_string()
+                                        .trim_start_matches('\\')
+                                        .to_ascii_lowercase(),
+                                )
+                                .copied()
+                        {
+                            let mut nested =
+                                Box::new(crate::CallContext::new(args, false, self.current_line));
+                            nested.named_args = named;
+                            nested.argument_paths = paths;
+                            step = Ok(self.with_rooted_frame(locals, |iso| {
+                                iso.start_native(handler, nested, resume, dst)
+                            }));
+                            continue;
+                        }
+                        self.with_rooted_frame(locals, |iso| {
+                            iso.with_argument_paths(paths, |iso| {
+                                iso.call_value(&target, args, named)
+                            })
+                        })
+                    }
+                    crate::NativeOutcome::Throw(error) => Err(error),
+                    crate::NativeOutcome::Return(value) => {
+                        if !self.native_at(native_base, stack.len()) {
+                            let done = self.check_native_budget().and_then(|()| {
+                                self.apply_evaluated_writebacks(
+                                    &ctx.argument_paths,
+                                    std::mem::take(&mut ctx.ref_writebacks),
+                                )
+                            });
+                            if let Err(error) = done {
+                                step = Err(error);
+                                break;
+                            }
+                            if active.is_empty() && !code.live {
+                                for path in &ctx.argument_paths {
+                                    if let Some(crate::eval::LPath {
+                                        base: crate::eval::LBase::Var(name),
+                                        ..
+                                    }) = &path.path
+                                        && let Some(i) =
+                                            code.chunk().local_names.iter().position(|n| n == name)
+                                    {
+                                        locals[i] = self.read_var(name).unwrap_or_default();
+                                    }
+                                }
+                            }
+                            self.reload_bindings(code.chunk(), locals, active);
+                            locals[dst] = value;
+                            pc = resume;
+                            continue 'dispatch;
+                        }
+                        Ok((value, ctx.ref_writebacks))
+                    }
+                };
+                if !self.native_at(native_base, stack.len()) {
+                    step = Err(answer.unwrap_err());
+                    break;
+                }
+                step = Ok(self.resume_native(locals, answer));
+            }
             let mut branch = None;
             let mut result = match step {
+                Ok(Step::Native(..)) => unreachable!(),
                 Ok(Step::Call(inv, args, mut named, resume, dst)) => {
                     let mut inv = *inv;
                     // The caller may have register-only locals. Publish their
@@ -371,6 +538,11 @@ impl RequestIsolate {
                         Err(e) => Err(e),
                     };
                     self.restore_window(locals, base);
+                    if self.native_at(native_base, stack.len()) {
+                        queued =
+                            Some(self.resume_native(locals, outcome.map(|v| (v, IndexMap::new()))));
+                        continue;
+                    }
                     match outcome {
                         Ok(value) => {
                             self.reload_bindings(code.chunk(), locals, active);
@@ -450,6 +622,10 @@ impl RequestIsolate {
                 let outcome = self.finish_user(&frame.inv, frame.direct, value);
                 self.restore_window(locals, frame.base);
                 state = frame.caller;
+                if self.native_at(native_base, stack.len()) {
+                    queued = Some(self.resume_native(locals, outcome));
+                    continue 'dispatch;
+                }
                 match outcome {
                     Ok((value, _)) => {
                         if stack.is_empty() {
@@ -463,6 +639,21 @@ impl RequestIsolate {
                 }
             }
         }
+    }
+
+    fn native_at(&self, base: usize, depth: usize) -> bool {
+        self.native_frames.len() > base
+            && self.native_frames.last().is_some_and(|f| f.depth == depth)
+    }
+    fn resume_native(
+        &mut self,
+        locals: &mut Vec<PhpValue>,
+        answer: crate::call::CallResult,
+    ) -> Step {
+        let mut f = self.native_frames.pop().unwrap();
+        let result =
+            self.with_rooted_frame(locals, |iso| (f.request.resume)(iso, &mut f.ctx, answer));
+        Step::Native(Box::new(f.ctx), result, f.resume, f.dst)
     }
 
     fn check_register_call(
@@ -1135,6 +1326,25 @@ impl RequestIsolate {
                             dst,
                         ));
                     }
+                    if let PhpValue::Closure(id) = &target
+                        && name.eq_ignore_ascii_case("call")
+                        && !args.is_empty()
+                    {
+                        let mut positional = args;
+                        let this = match positional.remove(0) {
+                            PhpValue::Object(id) => Some(id),
+                            _ => None,
+                        };
+                        let bound = self.rebind_closure(*id, this, None).unwrap_or(*id);
+                        let mut ctx =
+                            Box::new(crate::CallContext::new(vec![], false, self.current_line));
+                        let result =
+                            ctx.invoke(PhpValue::Closure(bound), positional, |_, _, answer| {
+                                answer.map(|v| v.0)
+                            });
+                        ctx.pending.as_mut().unwrap().named = named;
+                        return Ok(Step::Native(ctx, result, pc, dst));
+                    }
                     let (value,writebacks)=self.with_rooted_frame(locals,|iso|iso.with_argument_paths(paths.clone(),|iso| match kind {
                         InvokeKind::Static(forward)=>iso.call_static_method(&target.to_php_string(),&name,args,named,forward),
                         InvokeKind::Constructor if matches!(target,PhpValue::Object(id) if iso.find_method(&iso.object_class_lower(id),"__construct").is_none())=>Ok((PhpValue::Null,IndexMap::new())),
@@ -1183,12 +1393,22 @@ impl RequestIsolate {
                         }
                         Op::Unset(_) => {
                             locals[i] = PhpValue::Null;
-                            self.with_rooted_frame(locals, |iso| {
-                                iso.unset_path(&crate::eval::LPath {
-                                    base: crate::eval::LBase::Var(name.clone()),
-                                    dims: vec![],
-                                })
-                            })?;
+                            let previous = self.read_var(name);
+                            self.unset_var(name);
+                            if let Some(PhpValue::Object(id)) = previous {
+                                let mut ctx =
+                                    Box::new(crate::CallContext::new(vec![], false, line));
+                                let result = self.with_rooted_frame(locals, |iso| {
+                                    iso.finalize_unset_object(id, &mut ctx)
+                                });
+                                if ctx.pending.is_some() {
+                                    if !bindings.is_empty() {
+                                        bindings[i] = Binding::Absent;
+                                    }
+                                    return Ok(Step::Native(ctx, result, pc, i));
+                                }
+                                result?;
+                            }
                         }
                         Op::Alias(_, other) => {
                             let id = self.make_var_ref(&chunk.local_names[usize::from(other)]);
@@ -1933,6 +2153,28 @@ impl RequestIsolate {
                         }
                         return Ok(Step::Call(Box::new(inv), args, named, pc, dst));
                     }
+                    if let PhpValue::String(name) = &target {
+                        let name = name.to_string();
+                        let raw = if dynamic {
+                            format!("\\{}", name.trim_start_matches('\\'))
+                        } else {
+                            name
+                        };
+                        if let Some(FunctionTarget::Native(handler)) =
+                            self.function_target(Site::new(unit_id, verified, ins_pc), &raw)
+                        {
+                            let mut ctx = Box::new(crate::CallContext::new(
+                                args,
+                                self.current_ctx().strict_types,
+                                line,
+                            ));
+                            ctx.named_args = named;
+                            ctx.argument_paths = paths;
+                            return Ok(self.with_rooted_frame(locals, |iso| {
+                                iso.start_native(handler, ctx, pc, dst)
+                            }));
+                        }
+                    }
                     let (value, _) = self.with_rooted_frame(locals, |iso| {
                         if dynamic {
                             iso.call_value(&target, args, named)
@@ -2055,33 +2297,12 @@ impl RequestIsolate {
                     }
                     if let Some(FunctionTarget::Native(handler)) = function {
                         let strict = self.ctx_stack.last().is_some_and(|ctx| ctx.strict_types);
-                        let (value, writebacks) = self.with_rooted_frame(locals, |iso| {
-                            iso.with_argument_paths(paths.clone(), |iso| {
-                                iso.call_native_function(
-                                    handler,
-                                    call_args,
-                                    IndexMap::new(),
-                                    strict,
-                                )
-                            })
-                        })?;
-                        self.apply_evaluated_writebacks(&paths, writebacks)?;
-                        if bindings.is_empty() && !paths.is_empty() {
-                            for path in &paths {
-                                if let Some(crate::eval::LPath {
-                                    base: crate::eval::LBase::Var(name),
-                                    ..
-                                }) = &path.path
-                                    && let Some(i) =
-                                        chunk.local_names.iter().position(|n| n == name)
-                                {
-                                    locals[i] = self.read_var(name).unwrap_or_default();
-                                }
-                            }
-                        }
-                        self.reload_bindings(chunk, locals, bindings);
-                        locals[dst] = value;
-                        continue;
+                        let mut ctx =
+                            Box::new(crate::CallContext::new(call_args, strict, call_line));
+                        ctx.argument_paths = paths;
+                        return Ok(self.with_rooted_frame(locals, |iso| {
+                            iso.start_native(handler, ctx, pc, dst)
+                        }));
                     }
                     if let Some(inv) = self.register_target(
                         Site::new(unit_id, verified, ins_pc),
@@ -2115,6 +2336,25 @@ impl RequestIsolate {
                             pc,
                             dst,
                         ));
+                    }
+                    if let PhpValue::Closure(id) = receiver.as_ref().unwrap_or(&PhpValue::Null)
+                        && fn_name.eq_ignore_ascii_case("call")
+                        && !call_args.is_empty()
+                    {
+                        let mut positional = call_args;
+                        let this = match positional.remove(0) {
+                            PhpValue::Object(id) => Some(id),
+                            _ => None,
+                        };
+                        let bound = self.rebind_closure(*id, this, None).unwrap_or(*id);
+                        let mut ctx =
+                            Box::new(crate::CallContext::new(vec![], false, self.current_line));
+                        let result =
+                            ctx.invoke(PhpValue::Closure(bound), positional, |_, _, answer| {
+                                answer.map(|v| v.0)
+                            });
+                        ctx.pending.as_mut().unwrap().named = IndexMap::new();
+                        return Ok(Step::Native(ctx, result, pc, dst));
                     }
                     let (value, _) = self.with_rooted_frame(locals, |iso| match receiver {
                         Some(target) => iso.call_method_on_value(

@@ -117,13 +117,17 @@ impl RequestIsolate {
         })
     }
 
-    pub(crate) fn finalize_unset_object(&mut self, id: ObjectId) -> Result<(), crate::VmSignal> {
+    pub(crate) fn finalize_unset_object(
+        &mut self,
+        id: ObjectId,
+        ctx: &mut crate::CallContext,
+    ) -> Result<PhpValue, crate::VmSignal> {
         if self.gc.finalized_objects.contains(&id)
             || self
                 .find_method(&self.object_class_lower(id), "__destruct")
                 .is_none()
         {
-            return Ok(());
+            return Ok(PhpValue::Null);
         }
         // Trace the object's outgoing edges too. Cycles belong to the collector.
         let mut trace = Trace::new(None);
@@ -135,9 +139,16 @@ impl RequestIsolate {
         trace.walk(self).expect("unbounded trace");
         if !trace.objects.contains(&id) {
             self.gc.finalized_objects.insert(id);
-            self.call_method(id, "__destruct", Vec::new())?;
+            return ctx.invoke(
+                PhpValue::from_array(phc_value::PhpArray::from_vec(vec![
+                    PhpValue::Object(id),
+                    PhpValue::from_string("__destruct"),
+                ])),
+                vec![],
+                |_, _, answer| answer.map(|_| PhpValue::Null),
+            );
         }
-        Ok(())
+        Ok(PhpValue::Null)
     }
 
     pub fn gc_enable(&mut self) {
@@ -491,6 +502,23 @@ impl<'a> Trace<'a> {
         if let Some(items) = &iso.generator_items {
             for (key, value) in items {
                 self.values([key, value])?;
+            }
+        }
+        for native in &iso.native_frames {
+            self.values(&native.ctx.args)?;
+            self.values(&native.ctx.scratch)?;
+            self.values(native.ctx.named_args.values())?;
+            self.values(native.ctx.ref_writebacks.values())?;
+            self.values([&native.request.callable])?;
+            for arg in native
+                .ctx
+                .argument_paths
+                .iter()
+                .chain(&native.request.paths)
+            {
+                if let Some(path) = &arg.path {
+                    self.path_root(&path.base)?;
+                }
             }
         }
         if let Some(object) = iso.active_fiber {

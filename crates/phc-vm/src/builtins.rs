@@ -772,11 +772,13 @@ fn is_callable(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     Ok(PhpValue::Bool(iso.prepare_callable(&v)?))
 }
 
-fn call_user_func(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
+fn call_user_func(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let callable = ctx.arg_or_null(0);
     let args: Vec<PhpValue> = ctx.args.iter().skip(1).cloned().collect();
     let named = std::mem::take(&mut ctx.named_args);
-    iso.call_value(&callable, args, named).map(|(v, _)| v)
+    let result = ctx.invoke(callable, args, |_, _, answer| answer.map(|(v, _)| v));
+    ctx.pending.as_mut().unwrap().named = named;
+    result
 }
 
 fn call_user_func_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
@@ -813,20 +815,22 @@ fn call_user_func_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
             }
         }
     }
-    if paths.is_empty() {
-        return iso.call_value(&callable, positional, named).map(|(v, _)| v);
-    }
-    let (value, writeback) = iso.with_argument_paths(paths.clone(), |iso| {
-        iso.call_value(&callable, positional, named)
-    })?;
-    for provided in paths {
-        if let Some(updated) = provided.position.and_then(|i| writeback.get(&i))
-            && let Some(path) = provided.path
-        {
-            iso.write_path(&path, updated.clone())?;
+    let provided_paths = paths.clone();
+    let result = ctx.invoke(callable, positional, move |iso, _, answer| {
+        let (value, writeback) = answer?;
+        for provided in provided_paths {
+            if let Some(updated) = provided.position.and_then(|i| writeback.get(&i))
+                && let Some(path) = provided.path
+            {
+                iso.write_path(&path, updated.clone())?;
+            }
         }
-    }
-    Ok(value)
+        Ok(value)
+    });
+    let request = ctx.pending.as_mut().unwrap();
+    request.paths = paths;
+    request.named = named;
+    result
 }
 
 fn spl_autoload_register(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
@@ -1088,11 +1092,11 @@ fn trigger_error(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
             "trigger_error(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED",
         ));
     }
-    iso.raise(level, &msg)?;
-    if level == E_USER_ERROR {
+    let value = iso.raise_native(level, &msg, ctx)?;
+    if level == E_USER_ERROR && ctx.pending.is_none() {
         return Err(VmSignal::Exit(255));
     }
-    Ok(PhpValue::Bool(true))
+    Ok(value)
 }
 
 fn compact(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {

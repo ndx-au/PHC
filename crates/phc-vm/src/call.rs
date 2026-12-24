@@ -1099,7 +1099,7 @@ impl RequestIsolate {
         cctx.argument_paths = argument_paths;
         self.returned_reference = None;
         let outcome = f(self, &mut cctx);
-        let v = self.drive_native(outcome)?;
+        let v = self.drive_native(&mut cctx, outcome)?;
         self.returned_reference = None;
         self.check_native_budget()?;
         Ok((v, cctx.ref_writebacks))
@@ -1534,7 +1534,7 @@ impl RequestIsolate {
                 let r = f(self, this, &mut cctx);
                 self.returned_reference = cctx.return_reference;
                 self.native_called_class = saved;
-                let result = self.drive_native(r)?;
+                let result = self.drive_native(&mut cctx, r)?;
                 self.check_native_budget()?;
                 Ok((result, cctx.ref_writebacks))
             }

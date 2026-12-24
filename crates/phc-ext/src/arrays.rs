@@ -1,4 +1,4 @@
-//! Array functions. Sorting always goes through `merge_sort_by`, which cannot panic on
+//! Array functions. Sorting uses stable merges, which cannot panic on
 //! inconsistent user comparators.
 
 use crate::{NativeResult, arg_array, arg_bool, arg_int, arr_val, str_val, value_error};
@@ -334,76 +334,96 @@ fn array_pad(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 
 fn array_filter(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let a = arr(iso, ctx, 0, "array_filter")?;
-    let cb = ctx.arg(1).cloned().filter(|c| !c.is_null());
-    let mode = arg_int(ctx, 2, 0);
-    let mut out = PhpArray::new();
-    for (k, v) in a.iter() {
-        let keep = match &cb {
-            None => v.to_bool(),
-            Some(cb) => {
-                let args = match mode {
-                    2 => vec![key_val(&k)],
-                    1 => vec![v.clone(), key_val(&k)],
-                    _ => vec![v.clone()],
-                };
-                iso.call_callable(cb, args)?.to_bool()
-            }
-        };
-        if keep {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    Ok(arr_val(out))
-}
-
-fn array_map(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let cb = ctx.arg_or_null(0);
-    if ctx.len() <= 2 {
-        let a = arr(iso, ctx, 1, "array_map")?;
-        let mut out = PhpArray::with_capacity(a.len());
+    if ctx.arg_or_null(1).is_null() {
+        let mut out = PhpArray::new();
         for (k, v) in a.iter() {
-            let nv = if cb.is_null() {
-                v.clone()
-            } else {
-                iso.call_callable(&cb, vec![v.clone()])?
-            };
-            out.insert(k.clone(), nv);
+            if v.to_bool() {
+                out.insert(k, v.clone());
+            }
         }
         return Ok(arr_val(out));
     }
-    let mut lists = Vec::new();
-    for i in 1..ctx.len() {
-        lists.push(
-            arr(iso, ctx, i, "array_map")?
-                .values()
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-    }
-    let n = lists.iter().map(Vec::len).max().unwrap_or(0);
-    let mut out = PhpArray::with_capacity(n);
-    for i in 0..n {
-        let args: Vec<PhpValue> = lists
-            .iter()
-            .map(|l| l.get(i).cloned().unwrap_or(PhpValue::Null))
-            .collect();
-        out.push(if cb.is_null() {
-            arr_val(PhpArray::from_vec(args))
+    ctx.scratch.push(PhpValue::empty_array());
+    filter_next(ctx, a, 0)
+}
+
+fn filter_next(ctx: &mut CallContext, a: Arc<PhpArray>, i: usize) -> NativeResult {
+    let Some((key, value)) = a.get_index(i) else {
+        return Ok(ctx.scratch.pop().unwrap());
+    };
+    let value = value.clone();
+    let args = match arg_int(ctx, 2, 0) {
+        2 => vec![key_val(&key)],
+        1 => vec![value.clone(), key_val(&key)],
+        _ => vec![value.clone()],
+    };
+    ctx.invoke(ctx.arg_or_null(1), args, move |_, ctx, result| {
+        if result?.0.to_bool() {
+            ctx.scratch[0].as_array_mut().unwrap().insert(key, value);
+        }
+        filter_next(ctx, a, i + 1)
+    })
+}
+
+fn array_map(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    let arrays = (1..ctx.len().max(2))
+        .map(|i| arr(iso, ctx, i, "array_map"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let n = arrays.iter().map(|a| a.len()).max().unwrap_or_default();
+    ctx.scratch.push(arr_val(PhpArray::with_capacity(n)));
+    map_next(ctx, arrays, 0, n)
+}
+
+fn map_next(
+    ctx: &mut CallContext,
+    arrays: Vec<Arc<PhpArray>>,
+    start: usize,
+    n: usize,
+) -> NativeResult {
+    let cb = ctx.arg_or_null(0);
+    for i in start..n {
+        let key = if arrays.len() == 1 {
+            arrays[0].get_index(i).unwrap().0
         } else {
-            iso.call_callable(&cb, args)?
+            ArrayKey::Int(i as i64)
+        };
+        let mut args: Vec<_> = arrays
+            .iter()
+            .map(|a| a.get_index(i).map(|(_, v)| v.clone()).unwrap_or_default())
+            .collect();
+        if cb.is_null() {
+            let value = if args.len() == 1 {
+                args.pop().unwrap()
+            } else {
+                arr_val(PhpArray::from_vec(args))
+            };
+            ctx.scratch[0].as_array_mut().unwrap().insert(key, value);
+            continue;
+        }
+        return ctx.invoke(cb, args, move |_, ctx, result| {
+            ctx.scratch[0]
+                .as_array_mut()
+                .unwrap()
+                .insert(key, result?.0);
+            map_next(ctx, arrays, i + 1, n)
         });
     }
-    Ok(arr_val(out))
+    Ok(ctx.scratch.pop().unwrap())
 }
 
 fn array_reduce(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let a = arr(iso, ctx, 0, "array_reduce")?;
-    let cb = ctx.arg_or_null(1);
-    let mut acc = ctx.arg_or_null(2);
-    for v in a.values() {
-        acc = iso.call_callable(&cb, vec![acc, v.clone()])?;
-    }
-    Ok(acc)
+    reduce_next(ctx, a, 0, ctx.arg_or_null(2))
+}
+fn reduce_next(ctx: &mut CallContext, a: Arc<PhpArray>, i: usize, acc: PhpValue) -> NativeResult {
+    let Some((_, value)) = a.get_index(i) else {
+        return Ok(acc);
+    };
+    ctx.invoke(
+        ctx.arg_or_null(1),
+        vec![acc, value.clone()],
+        move |_, ctx, result| reduce_next(ctx, a, i + 1, result?.0),
+    )
 }
 
 // Root the caller path in a reference cell before entering callbacks: their
@@ -432,83 +452,71 @@ fn walk_root(
     })
 }
 
+type WalkLevel = (phc_vm::eval::LPath, std::collections::HashSet<ArrayKey>);
 fn walk_array(
     iso: &mut RequestIsolate,
-    path: &phc_vm::eval::LPath,
-    cb: &PhpValue,
-    extra: &Option<PhpValue>,
+    ctx: &mut CallContext,
+    mut levels: Vec<WalkLevel>,
     recursive: bool,
-    depth: usize,
-) -> Result<(), phc_vm::VmSignal> {
-    if depth > 64 || iso.limits.stack_exhausted() {
-        return Err(iso.throw_error("Error", "array_walk_recursive(): recursion limit reached"));
-    }
-    let mut visited = std::collections::HashSet::new();
-    loop {
+) -> NativeResult {
+    while let Some((path, visited)) = levels.last_mut() {
         iso.check_native_budget()?;
-        let Some(PhpValue::Array(current)) = iso.read_path(path) else {
-            break;
+        let next = match iso.read_path(path) {
+            Some(PhpValue::Array(a)) => a
+                .iter()
+                .find(|(key, _)| !visited.contains(key))
+                .map(|(k, v)| (k, v.clone())),
+            _ => None,
         };
-        let Some((key, value)) = current.iter().find(|(key, _)| !visited.contains(key)) else {
-            break;
+        let Some((key, value)) = next else {
+            let (path, _) = levels.pop().unwrap();
+            if levels.is_empty() && ctx.argument_paths.is_empty() {
+                ctx.set_out_arg(0, iso.read_path(&path).unwrap_or_default());
+            }
+            continue;
         };
-        let value = value.clone();
         visited.insert(key.clone());
         let mut element = path.clone();
         element.dims.push(Some(key.clone()));
         if recursive && matches!(value, PhpValue::Array(_)) {
-            walk_array(iso, &element, cb, extra, true, depth + 1)?;
-        } else {
-            let mut args = vec![value, key_val(&key)];
-            if let Some(extra) = extra {
-                args.push(extra.clone());
+            if levels.len() > 64 {
+                return Err(
+                    iso.throw_error("Error", "array_walk_recursive(): recursion limit reached")
+                );
             }
-            let paths = vec![phc_vm::references::ArgumentPath {
+            levels.push((element, Default::default()));
+            continue;
+        }
+        let mut args = vec![value, key_val(&key)];
+        args.extend(ctx.arg(2).cloned());
+        let path = element.clone();
+        let result = ctx.invoke(ctx.arg_or_null(1), args, move |iso, ctx, answer| {
+            if let Some(v) = answer?.1.get(&0) {
+                iso.write_path(&element, v.clone())?;
+            }
+            walk_array(iso, ctx, levels, recursive)
+        });
+        ctx.pending
+            .as_mut()
+            .unwrap()
+            .paths
+            .push(phc_vm::references::ArgumentPath {
                 position: Some(0),
                 name: None,
-                path: Some(element.clone()),
-            }];
-            let (_, wb) =
-                iso.with_argument_paths(paths, |iso| iso.call_value(cb, args, Default::default()))?;
-            // Native callbacks may still use the established writeback protocol.
-            if let Some(value) = wb.get(&0) {
-                iso.write_path(&element, value.clone())?;
-            }
-        }
+                path: Some(path),
+            });
+        return result;
     }
-    Ok(())
+    Ok(PhpValue::Bool(true))
 }
 
 fn array_walk(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let path = walk_root(iso, ctx, "array_walk")?;
-    walk_array(
-        iso,
-        &path,
-        &ctx.arg_or_null(1),
-        &ctx.arg(2).cloned(),
-        false,
-        0,
-    )?;
-    if ctx.argument_paths.is_empty() {
-        ctx.set_out_arg(0, iso.read_path(&path).unwrap_or_default());
-    }
-    Ok(PhpValue::Bool(true))
+    walk_array(iso, ctx, vec![(path, Default::default())], false)
 }
-
 fn array_walk_recursive(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let path = walk_root(iso, ctx, "array_walk_recursive")?;
-    walk_array(
-        iso,
-        &path,
-        &ctx.arg_or_null(1),
-        &ctx.arg(2).cloned(),
-        true,
-        0,
-    )?;
-    if ctx.argument_paths.is_empty() {
-        ctx.set_out_arg(0, iso.read_path(&path).unwrap_or_default());
-    }
-    Ok(PhpValue::Bool(true))
+    walk_array(iso, ctx, vec![(path, Default::default())], true)
 }
 
 fn array_search(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -1141,41 +1149,103 @@ fn flag_cmp(
     })
 }
 
-fn user_cmp(
-    iso: &mut RequestIsolate,
-    cb: &PhpValue,
-    a: PhpValue,
-    b: PhpValue,
-) -> Result<Ordering, VmSignal> {
-    let r = iso.call_callable(cb, vec![a, b])?;
-    let n = match r {
-        PhpValue::Float(f) => {
-            if f < 0.0 {
-                -1
-            } else if f > 0.0 {
-                1
-            } else {
-                0
-            }
-        }
-        PhpValue::Bool(true) => 1,
-        other => other.to_int(),
-    };
-    Ok(n.cmp(&0))
-}
-
-enum SortBy<'a> {
+enum SortBy {
     Value(i64),
     Key(i64),
-    UserValue(&'a PhpValue),
-    UserKey(&'a PhpValue),
+}
+
+// Stable bottom-up merge. Only indices move while callbacks can observe the input.
+struct UserSort {
+    input: Arc<PhpArray>,
+    order: Vec<usize>,
+    merged: Vec<usize>,
+    width: usize,
+    left: usize,
+    right: usize,
+    keys: bool,
+    preserve: bool,
+}
+impl UserSort {
+    fn start(iso: &mut RequestIsolate, ctx: &mut CallContext, name: &str) -> NativeResult {
+        let input = arr(iso, ctx, 0, name)?;
+        let n = input.len();
+        Self {
+            input,
+            order: (0..n).collect(),
+            merged: Vec::with_capacity(n),
+            width: 1,
+            left: 0,
+            right: 1,
+            keys: name == "uksort",
+            preserve: name != "usort",
+        }
+        .advance(ctx)
+    }
+    fn take(&mut self, right: bool) {
+        let index = if right {
+            &mut self.right
+        } else {
+            &mut self.left
+        };
+        self.merged.push(self.order[*index]);
+        *index += 1;
+    }
+    fn operand(&self, i: usize) -> PhpValue {
+        let (key, v) = self.input.get_index(self.order[i]).unwrap();
+        if self.keys { key_val(&key) } else { v.clone() }
+    }
+    fn advance(mut self, ctx: &mut CallContext) -> NativeResult {
+        let n = self.order.len();
+        while self.width < n {
+            let pos = self.merged.len();
+            if pos == n {
+                std::mem::swap(&mut self.order, &mut self.merged);
+                self.merged.clear();
+                self.width *= 2;
+                self.left = 0;
+                self.right = self.width;
+                continue;
+            }
+            let base = pos / (2 * self.width) * (2 * self.width);
+            if base == pos {
+                self.left = base;
+                self.right = base + self.width;
+            }
+            if self.left >= base + self.width {
+                self.take(true);
+            } else if self.right >= (base + 2 * self.width).min(n) {
+                self.take(false);
+            } else {
+                let args = vec![self.operand(self.right), self.operand(self.left)];
+                return ctx.invoke(ctx.arg_or_null(1), args, move |_, ctx, answer| {
+                    let less = match answer?.0 {
+                        PhpValue::Float(f) => f < 0.,
+                        v => v.to_int() < 0,
+                    };
+                    self.take(less);
+                    self.advance(ctx)
+                });
+            }
+        }
+        let mut out = PhpArray::with_capacity(n);
+        for i in self.order {
+            let (k, v) = self.input.get_index(i).unwrap();
+            if self.preserve {
+                out.insert(k, v.clone());
+            } else {
+                out.push(v.clone());
+            }
+        }
+        ctx.set_out_arg(0, arr_val(out));
+        Ok(PhpValue::Bool(true))
+    }
 }
 
 fn do_sort(
     iso: &mut RequestIsolate,
     ctx: &mut CallContext,
     name: &str,
-    by: SortBy<'_>,
+    by: SortBy,
     reverse: bool,
     keep_keys: bool,
 ) -> NativeResult {
@@ -1185,8 +1255,6 @@ fn do_sort(
         let o = match &by {
             SortBy::Value(f) => flag_cmp(iso, &x.1, &y.1, *f)?,
             SortBy::Key(f) => flag_cmp(iso, &key_val(&x.0), &key_val(&y.0), *f)?,
-            SortBy::UserValue(cb) => user_cmp(iso, cb, x.1.clone(), y.1.clone())?,
-            SortBy::UserKey(cb) => user_cmp(iso, cb, key_val(&x.0), key_val(&y.0))?,
         };
         Ok::<_, VmSignal>(if reverse { o.reverse() } else { o })
     })?;
@@ -1211,16 +1279,13 @@ fn rsort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     do_sort(iso, ctx, "rsort", SortBy::Value(f), true, false)
 }
 fn usort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let cb = ctx.arg_or_null(1);
-    do_sort(iso, ctx, "usort", SortBy::UserValue(&cb), false, false)
+    UserSort::start(iso, ctx, "usort")
 }
 fn uasort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let cb = ctx.arg_or_null(1);
-    do_sort(iso, ctx, "uasort", SortBy::UserValue(&cb), false, true)
+    UserSort::start(iso, ctx, "uasort")
 }
 fn uksort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let cb = ctx.arg_or_null(1);
-    do_sort(iso, ctx, "uksort", SortBy::UserKey(&cb), false, true)
+    UserSort::start(iso, ctx, "uksort")
 }
 fn asort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let f = arg_int(ctx, 1, 0);
