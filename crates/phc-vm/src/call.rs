@@ -1062,7 +1062,7 @@ impl RequestIsolate {
                         let lowered = class.to_ascii_lowercase();
                         let forward = matches!(lowered.as_str(), "self" | "parent" | "static");
                         let lower = if forward {
-                            self.resolve_class_name_to_lower(&class)?
+                            self.resolve_class_name_to_lower(class)?
                         } else {
                             self.resolve_class_name_to_lower(&format!(
                                 "\\{}",

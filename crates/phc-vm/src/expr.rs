@@ -23,7 +23,7 @@ impl RequestIsolate {
             Expr::Bool(b) => Ok(PhpValue::Bool(*b)),
             Expr::Int(i) => Ok(PhpValue::Int(*i)),
             Expr::Float(f) => Ok(PhpValue::Float(f.parse::<f64>().unwrap_or(0.0))),
-            Expr::String(s) => Ok(PhpValue::from_string(phc_value::php_bytes(s))),
+            Expr::String(s) => Ok(PhpValue::String(s.clone())),
             Expr::InterpolatedString(parts) => {
                 let mut out = phc_value::PhpString::empty();
                 for p in parts {
@@ -36,7 +36,7 @@ impl RequestIsolate {
             Expr::Constant(name) => self.lookup_constant(name),
             Expr::ClassConstant { class, name } => self.eval_class_constant(class, name),
             Expr::DynamicClassConstant { class, name } => {
-                let ordinary_class_name = matches!(name.as_ref(), Expr::String(s) if s.eq_ignore_ascii_case("class"))
+                let ordinary_class_name = matches!(name.as_ref(), Expr::String(s) if s.as_bytes().eq_ignore_ascii_case(b"class"))
                     && !matches!(class.as_ref(), Expr::Constant(_));
                 let (class, name) = self.eval_static_name(class, name, true)?;
                 if name.eq_ignore_ascii_case("class") && !ordinary_class_name {

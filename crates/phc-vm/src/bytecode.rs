@@ -790,7 +790,7 @@ impl Compiler {
                 Ok(())
             }
             Expr::String(s) => {
-                let idx = self.add_const(PhpValue::from_string(phc_value::php_bytes(s)))?;
+                let idx = self.add_const(PhpValue::String(s.clone()))?;
                 self.emit(Op::PushConst(idx))?;
                 Ok(())
             }

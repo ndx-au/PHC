@@ -3,7 +3,7 @@
 
 use crate::fs::{Stream, StreamKind};
 use crate::{NativeResult, arg_int, arg_str, arr_val, bytes_val, str_val};
-use phc_value::{ObjectId, PhpArray, PhpValue, ResourceId, php_bytes};
+use phc_value::{ObjectId, PhpArray, PhpValue, ResourceId};
 use phc_vm::{CallContext, ClassDef, ExtensionRegistry, PhpResource, RequestIsolate, VmSignal};
 use std::any::Any;
 use std::io::{BufReader, Read};
@@ -159,9 +159,9 @@ fn set_opt(
         (10015, PhpValue::Array(_)) => {
             let (q, _) =
                 iso.call_function_named("http_build_query", vec![v.clone()], Default::default())?;
-            Some(php_bytes(&q.to_php_string()).into_owned())
+            Some(iso.to_bytes_string(&q)?.into_bytes())
         }
-        (10015, other) => Some(php_bytes(&iso.to_str(other)?).into_owned()),
+        (10015, other) => Some(iso.to_bytes_string(other)?.into_bytes()),
         _ => None,
     };
     let headers: Option<Vec<String>> = match (opt, v) {

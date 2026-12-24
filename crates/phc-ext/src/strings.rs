@@ -4,7 +4,7 @@ use crate::{
     NativeResult, arg_array, arg_bool, arg_bytes, arg_int, arg_str, arr_val, bytes_val, str_val,
     value_error,
 };
-use phc_value::{ArrayKey, PhpArray, PhpValue, php_bytes, string_from_bytes};
+use phc_value::{ArrayKey, PhpArray, PhpValue};
 use phc_vm::{CallContext, ExtensionRegistry, RequestIsolate, VmSignal};
 
 pub fn register(reg: &mut ExtensionRegistry) {
@@ -136,7 +136,11 @@ pub fn register(reg: &mut ExtensionRegistry) {
 
 // ----- helpers -----
 
-fn b(iso: &mut RequestIsolate, ctx: &CallContext, i: usize) -> Result<Vec<u8>, VmSignal> {
+fn b<'a>(
+    iso: &mut RequestIsolate,
+    ctx: &'a CallContext,
+    i: usize,
+) -> Result<std::borrow::Cow<'a, [u8]>, VmSignal> {
     arg_bytes(iso, ctx, i)
 }
 
@@ -239,8 +243,8 @@ fn substr_compare(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResu
         ));
     }
     if arg_bool(ctx, 4, false) {
-        haystack.make_ascii_lowercase();
-        needle.make_ascii_lowercase();
+        haystack.to_mut().make_ascii_lowercase();
+        needle.to_mut().make_ascii_lowercase();
     }
     let tail = &haystack[norm_offset(offset, haystack.len())..];
     let length = length.unwrap_or(tail.len().max(needle.len()));
@@ -253,8 +257,8 @@ fn strpos_impl(iso: &mut RequestIsolate, ctx: &CallContext, ci: bool, fname: &st
     let mut hay = b(iso, ctx, 0)?;
     let mut needle = b(iso, ctx, 1)?;
     if ci {
-        hay.make_ascii_lowercase();
-        needle.make_ascii_lowercase();
+        hay.to_mut().make_ascii_lowercase();
+        needle.to_mut().make_ascii_lowercase();
     }
     let off = arg_int(ctx, 2, 0);
     if off.unsigned_abs() as usize > hay.len() {
@@ -278,8 +282,8 @@ fn strrpos_impl(iso: &mut RequestIsolate, ctx: &CallContext, ci: bool) -> Native
     let mut hay = b(iso, ctx, 0)?;
     let mut needle = b(iso, ctx, 1)?;
     if ci {
-        hay.make_ascii_lowercase();
-        needle.make_ascii_lowercase();
+        hay.to_mut().make_ascii_lowercase();
+        needle.to_mut().make_ascii_lowercase();
     }
     let off = arg_int(ctx, 2, 0);
     let res = if off >= 0 {
@@ -308,7 +312,10 @@ fn strstr_impl(iso: &mut RequestIsolate, ctx: &CallContext, ci: bool) -> NativeR
     let needle = b(iso, ctx, 1)?;
     let before = arg_bool(ctx, 2, false);
     let (h, n) = if ci {
-        (hay.to_ascii_lowercase(), needle.to_ascii_lowercase())
+        (
+            hay.to_ascii_lowercase().into(),
+            needle.to_ascii_lowercase().into(),
+        )
     } else {
         (hay.clone(), needle)
     };
@@ -391,8 +398,16 @@ fn replace_bytes(
     out
 }
 
-fn to_bytes_value(iso: &mut RequestIsolate, v: &PhpValue) -> Result<Vec<u8>, VmSignal> {
-    Ok(iso.to_bytes_string(v)?.into_bytes())
+fn to_bytes_value<'a>(
+    iso: &mut RequestIsolate,
+    v: &'a PhpValue,
+) -> Result<std::borrow::Cow<'a, [u8]>, VmSignal> {
+    if let PhpValue::String(s) = v {
+        return Ok(std::borrow::Cow::Borrowed(s.as_bytes()));
+    }
+    Ok(std::borrow::Cow::Owned(
+        iso.to_bytes_string(v)?.into_bytes(),
+    ))
 }
 
 fn str_replace_one(
@@ -411,7 +426,7 @@ fn str_replace_one(
                 _ => None,
             };
             let rep_scalar = match replace {
-                PhpValue::Array(_) => Vec::new(),
+                PhpValue::Array(_) => std::borrow::Cow::Borrowed(&[][..]),
                 other => to_bytes_value(iso, other)?,
             };
             for (i, s) in searches.values().enumerate() {
@@ -419,11 +434,11 @@ fn str_replace_one(
                 let r = match &replaces {
                     Some(list) => match list.get(i) {
                         Some(v) => to_bytes_value(iso, v)?,
-                        None => Vec::new(),
+                        None => std::borrow::Cow::Borrowed(&[][..]),
                     },
                     None => rep_scalar.clone(),
                 };
-                cur = replace_bytes(&cur, &s, &r, ci, count);
+                cur = replace_bytes(&cur, &s, &r, ci, count).into();
             }
         }
         other => {
@@ -437,10 +452,10 @@ fn str_replace_one(
                 }
                 v => to_bytes_value(iso, v)?,
             };
-            cur = replace_bytes(&cur, &s, &r, ci, count);
+            cur = replace_bytes(&cur, &s, &r, ci, count).into();
         }
     }
-    Ok(bytes_val(&cur))
+    Ok(owned_bytes(cur.into_owned()))
 }
 
 fn str_replace_impl(iso: &mut RequestIsolate, ctx: &mut CallContext, ci: bool) -> NativeResult {
@@ -518,47 +533,51 @@ fn substr_count(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
 
 // ----- case / trim -----
 
+fn owned_bytes(v: Vec<u8>) -> PhpValue {
+    PhpValue::String(phc_value::PhpString::from_vec(v))
+}
+
 fn strtolower(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    Ok(str_val(arg_str(iso, ctx, 0)?.to_ascii_lowercase()))
+    Ok(owned_bytes(arg_bytes(iso, ctx, 0)?.to_ascii_lowercase()))
 }
 
 fn strtoupper(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    Ok(str_val(arg_str(iso, ctx, 0)?.to_ascii_uppercase()))
+    Ok(owned_bytes(arg_bytes(iso, ctx, 0)?.to_ascii_uppercase()))
 }
 
 fn ucfirst(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let mut s = arg_str(iso, ctx, 0)?;
+    let mut s = arg_bytes(iso, ctx, 0)?.into_owned();
     if let Some(f) = s.get_mut(0..1) {
         f.make_ascii_uppercase();
     }
-    Ok(str_val(s))
+    Ok(owned_bytes(s))
 }
 
 fn lcfirst(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let mut s = arg_str(iso, ctx, 0)?;
+    let mut s = arg_bytes(iso, ctx, 0)?.into_owned();
     if let Some(f) = s.get_mut(0..1) {
         f.make_ascii_lowercase();
     }
-    Ok(str_val(s))
+    Ok(owned_bytes(s))
 }
 
 fn ucwords(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let s = arg_str(iso, ctx, 0)?;
+    let s = arg_bytes(iso, ctx, 0)?;
     let delims = match ctx.arg(1) {
-        Some(_) => arg_str(iso, ctx, 1)?,
-        None => " \t\r\n\x0c\x0b".to_string(),
+        Some(_) => arg_bytes(iso, ctx, 1)?,
+        None => b" \t\r\n\x0c\x0b".as_slice().into(),
     };
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(s.len());
     let mut up = true;
-    for c in s.chars() {
+    for &c in s.iter() {
         if up {
             out.push(c.to_ascii_uppercase());
         } else {
             out.push(c);
         }
-        up = delims.contains(c);
+        up = delims.contains(&c);
     }
-    Ok(str_val(out))
+    Ok(owned_bytes(out))
 }
 
 fn char_mask(spec: &[u8]) -> Vec<u8> {
@@ -645,9 +664,9 @@ fn explode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 
 fn implode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let (sep, arr) = match (ctx.arg(0).cloned(), ctx.arg(1).cloned()) {
-        (Some(PhpValue::Array(a)), None) => (String::new(), a),
-        (Some(PhpValue::Array(a)), Some(s)) => (iso.to_str(&s)?, a),
-        (Some(s), Some(PhpValue::Array(a))) => (iso.to_str(&s)?, a),
+        (Some(PhpValue::Array(a)), None) => (phc_value::PhpString::empty(), a),
+        (Some(PhpValue::Array(a)), Some(s)) => (iso.to_bytes_string(&s)?, a),
+        (Some(s), Some(PhpValue::Array(a))) => (iso.to_bytes_string(&s)?, a),
         _ => {
             return Err(iso.throw_error(
                 "TypeError",
@@ -655,14 +674,14 @@ fn implode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
             ));
         }
     };
-    let mut out = String::new();
+    let mut out = phc_value::PhpString::empty();
     for (i, v) in arr.values().enumerate() {
         if i > 0 {
-            out.push_str(&sep);
+            out.push_bytes(sep.as_bytes());
         }
-        out.push_str(&iso.to_str(v)?);
+        out.push_bytes(iso.to_bytes_string(v)?.as_bytes());
     }
-    Ok(str_val(out))
+    Ok(PhpValue::String(out))
 }
 
 fn str_split(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -840,6 +859,7 @@ fn sscanf(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         }
     }
     if ctx.len() > 2 {
+        let empty = input.is_empty();
         let mut assigned = 0;
         for (n, v) in results.into_iter().enumerate() {
             if 2 + n < ctx.len() {
@@ -849,7 +869,7 @@ fn sscanf(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
                 ctx.set_out_arg(2 + n, v);
             }
         }
-        return Ok(PhpValue::Int(if input.is_empty() { -1 } else { assigned }));
+        return Ok(PhpValue::Int(if empty { -1 } else { assigned }));
     }
     if input.is_empty() {
         return Ok(PhpValue::Int(-1));
@@ -867,7 +887,10 @@ fn strtok(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let token = if ctx.len() >= 2 {
         let s = b(iso, ctx, 0)?;
         let t = b(iso, ctx, 1)?;
-        *iso.ext_state.get_mut::<StrtokState>() = StrtokState { buf: s, pos: 0 };
+        *iso.ext_state.get_mut::<StrtokState>() = StrtokState {
+            buf: s.into_owned(),
+            pos: 0,
+        };
         t
     } else {
         b(iso, ctx, 0)?
@@ -935,7 +958,7 @@ fn chunk_split(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult 
     }
     let end = match ctx.arg(2) {
         Some(_) => b(iso, ctx, 2)?,
-        None => b"\r\n".to_vec(),
+        None => b"\r\n".as_slice().into(),
     };
     let mut out = Vec::with_capacity(s.len() + s.len() / n as usize * end.len() + end.len());
     for chunk in s.chunks(n as usize) {
@@ -950,7 +973,7 @@ fn str_pad(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let len = arg_int(ctx, 1, 0).max(0) as usize;
     let pad = match ctx.arg(2) {
         Some(_) => b(iso, ctx, 2)?,
-        None => b" ".to_vec(),
+        None => b" ".as_slice().into(),
     };
     let ty = arg_int(ctx, 3, 1); // STR_PAD_RIGHT
     if pad.is_empty() {
@@ -977,7 +1000,7 @@ fn str_pad(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 }
 
 fn str_repeat(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let s = arg_str(iso, ctx, 0)?;
+    let s = arg_bytes(iso, ctx, 0)?;
     let n = arg_int(ctx, 1, 0);
     if n < 0 {
         return Err(value_error(
@@ -986,12 +1009,14 @@ fn str_repeat(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         ));
     }
     iso.reserve_native(s.len().saturating_mul(n as usize).saturating_mul(2))?;
-    Ok(str_val(s.repeat(n as usize)))
+    Ok(PhpValue::String(phc_value::PhpString::from_vec(
+        s.repeat(n as usize),
+    )))
 }
 
 fn strrev(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let mut s = b(iso, ctx, 0)?;
-    s.reverse();
+    s.to_mut().reverse();
     Ok(bytes_val(&s))
 }
 
@@ -1252,7 +1277,7 @@ fn addcslashes(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult 
     }
     iso.reserve_native(input.len().saturating_mul(4))?;
     let mut out = Vec::with_capacity(input.len());
-    for value in input {
+    for &value in input.iter() {
         if !mask[value as usize] {
             out.push(value);
             continue;
@@ -1369,15 +1394,15 @@ pub fn php_sprintf(
     iso: &mut RequestIsolate,
     fmt: &str,
     args: &[PhpValue],
-) -> Result<String, VmSignal> {
-    let mut out = String::with_capacity(fmt.len() + 16);
+) -> Result<Vec<u8>, VmSignal> {
+    let mut out = Vec::with_capacity(fmt.len() + 16);
     let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0;
     let mut next_arg = 0usize;
     while i < chars.len() {
         let c = chars[i];
         if c != '%' {
-            out.push(c);
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
             i += 1;
             continue;
         }
@@ -1389,7 +1414,7 @@ pub fn php_sprintf(
             ));
         }
         if chars[i] == '%' {
-            out.push('%');
+            out.push(b'%');
             i += 1;
             continue;
         }
@@ -1474,79 +1499,82 @@ pub fn php_sprintf(
                 ),
             ));
         };
-        let body: String = match spec {
-            'd' | 'i' => {
-                let v = arg.to_int();
-                let mut s = v.to_string();
-                if plus && v >= 0 {
-                    s.insert(0, '+');
-                }
-                s
-            }
-            'u' => (arg.to_int() as u64).to_string(),
-            'f' | 'F' => {
-                let v = arg.to_float();
-                let p = precision.unwrap_or(6);
-                let mut s = format!("{v:.p$}");
-                if plus && v >= 0.0 {
-                    s.insert(0, '+');
-                }
-                s
-            }
-            'e' | 'E' => {
-                let v = arg.to_float();
-                let p = precision.unwrap_or(6);
-                let s = format!("{v:.p$e}");
-                let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-                let exp: i32 = e.parse().unwrap_or(0);
-                let mut s = format!("{m}e{}{}", if exp < 0 { '-' } else { '+' }, exp.abs());
-                if spec == 'E' {
-                    s = s.to_uppercase();
-                }
-                if plus && v >= 0.0 {
-                    s.insert(0, '+');
-                }
-                s
-            }
-            'g' | 'G' => {
-                let v = arg.to_float();
-                let s = PhpValue::Float(v).to_php_string();
-                if spec == 'G' { s.to_uppercase() } else { s }
-            }
+        let body = match spec {
+            'c' => vec![arg.to_int() as u8],
             's' => {
-                let s = iso.to_str(&arg)?;
-                match precision {
-                    Some(p) => s.chars().take(p).collect(),
-                    None => s,
+                let mut bytes = iso.to_bytes_string(&arg)?.into_bytes();
+                if let Some(p) = precision {
+                    bytes.truncate(p)
+                }
+                bytes
+            }
+            _ => match spec {
+                'd' | 'i' => {
+                    let v = arg.to_int();
+                    let mut s = v.to_string();
+                    if plus && v >= 0 {
+                        s.insert(0, '+');
+                    }
+                    s
+                }
+                'u' => (arg.to_int() as u64).to_string(),
+                'f' | 'F' => {
+                    let v = arg.to_float();
+                    let p = precision.unwrap_or(6);
+                    let mut s = format!("{v:.p$}");
+                    if plus && v >= 0.0 {
+                        s.insert(0, '+');
+                    }
+                    s
+                }
+                'e' | 'E' => {
+                    let v = arg.to_float();
+                    let p = precision.unwrap_or(6);
+                    let s = format!("{v:.p$e}");
+                    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+                    let exp: i32 = e.parse().unwrap_or(0);
+                    let mut s = format!("{m}e{}{}", if exp < 0 { '-' } else { '+' }, exp.abs());
+                    if spec == 'E' {
+                        s = s.to_uppercase();
+                    }
+                    if plus && v >= 0.0 {
+                        s.insert(0, '+');
+                    }
+                    s
+                }
+                'g' | 'G' => {
+                    let v = arg.to_float();
+                    let s = PhpValue::Float(v).to_php_string();
+                    if spec == 'G' { s.to_uppercase() } else { s }
+                }
+                'x' => format!("{:x}", arg.to_int()),
+                'X' => format!("{:X}", arg.to_int()),
+                'o' => format!("{:o}", arg.to_int()),
+                'b' => format!("{:b}", arg.to_int()),
+                other => {
+                    return Err(value_error(
+                        iso,
+                        &format!("Unknown format specifier \"{other}\""),
+                    ));
                 }
             }
-            'x' => format!("{:x}", arg.to_int()),
-            'X' => format!("{:X}", arg.to_int()),
-            'o' => format!("{:o}", arg.to_int()),
-            'b' => format!("{:b}", arg.to_int()),
-            'c' => string_from_bytes(&[(arg.to_int() & 0xff) as u8]),
-            other => {
-                return Err(value_error(
-                    iso,
-                    &format!("Unknown format specifier \"{other}\""),
-                ));
-            }
+            .into_bytes(),
         };
-        let len = body.chars().count();
+        let len = body.len();
         if len >= width {
-            out.push_str(&body);
+            out.extend_from_slice(&body);
         } else if left {
-            out.push_str(&body);
+            out.extend_from_slice(&body);
             let fill = if pad == '0' { ' ' } else { pad };
-            out.extend(std::iter::repeat_n(fill, width - len));
-        } else if pad == '0' && (body.starts_with('-') || body.starts_with('+')) && spec != 's' {
+            out.extend(std::iter::repeat_n(fill as u8, width - len));
+        } else if pad == '0' && (body.starts_with(b"-") || body.starts_with(b"+")) && spec != 's' {
             let (sgn, rest) = body.split_at(1);
-            out.push_str(sgn);
-            out.extend(std::iter::repeat_n('0', width - len));
-            out.push_str(rest);
+            out.extend_from_slice(sgn);
+            out.extend(std::iter::repeat_n(b'0', width - len));
+            out.extend_from_slice(rest);
         } else {
-            out.extend(std::iter::repeat_n(pad, width - len));
-            out.push_str(&body);
+            out.extend(std::iter::repeat_n(pad as u8, width - len));
+            out.extend_from_slice(&body);
         }
     }
     Ok(out)
@@ -1571,7 +1599,9 @@ pub fn round_half_away(v: f64, places: i32) -> f64 {
 fn sprintf(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let fmt = arg_str(iso, ctx, 0)?;
     let args = ctx.args[1.min(ctx.args.len())..].to_vec();
-    Ok(str_val(php_sprintf(iso, &fmt, &args)?))
+    Ok(PhpValue::String(phc_value::PhpString::from_vec(
+        php_sprintf(iso, &fmt, &args)?,
+    )))
 }
 
 fn vsprintf(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -1580,19 +1610,25 @@ fn vsprintf(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         .values()
         .cloned()
         .collect();
-    Ok(str_val(php_sprintf(iso, &fmt, &args)?))
+    Ok(PhpValue::String(phc_value::PhpString::from_vec(
+        php_sprintf(iso, &fmt, &args)?,
+    )))
 }
 
 fn printf(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let s = sprintf(iso, ctx)?.to_php_string();
-    iso.echo(&s);
-    Ok(PhpValue::Int(php_bytes(&s).len() as i64))
+    let PhpValue::String(s) = sprintf(iso, ctx)? else {
+        unreachable!()
+    };
+    iso.output.write_bytes(s.as_bytes());
+    Ok(PhpValue::Int(s.len() as i64))
 }
 
 fn vprintf(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let s = vsprintf(iso, ctx)?.to_php_string();
-    iso.echo(&s);
-    Ok(PhpValue::Int(php_bytes(&s).len() as i64))
+    let PhpValue::String(s) = vsprintf(iso, ctx)? else {
+        unreachable!()
+    };
+    iso.output.write_bytes(s.as_bytes());
+    Ok(PhpValue::Int(s.len() as i64))
 }
 
 pub fn format_number(v: f64, decimals: i64, dec_point: &str, thousands: &str) -> String {
@@ -1755,11 +1791,11 @@ fn strtr(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     if let Some(PhpValue::Array(map)) = ctx.arg(1).cloned() {
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for (k, v) in map.iter() {
-            let key = php_bytes(&k.to_string()).into_owned();
+            let key = iso.to_bytes_string(&k.to_php_value())?.into_bytes();
             if key.is_empty() {
                 continue;
             }
-            pairs.push((key, to_bytes_value(iso, v)?));
+            pairs.push((key, to_bytes_value(iso, v)?.into_owned()));
         }
         pairs.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
         let mut out = Vec::with_capacity(s.len());
@@ -1891,7 +1927,7 @@ fn count_chars(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult 
     let s = b(iso, ctx, 0)?;
     let mode = arg_int(ctx, 1, 0);
     let mut counts = [0i64; 256];
-    for c in &s {
+    for c in s.iter() {
         counts[*c as usize] += 1;
     }
     let mut out = PhpArray::new();
@@ -2216,7 +2252,7 @@ fn settype(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let nv = match ty.as_str() {
         "int" | "integer" => PhpValue::Int(v.to_int()),
         "float" | "double" => PhpValue::Float(v.to_float()),
-        "string" => str_val(iso.to_str(&v)?),
+        "string" => PhpValue::String(iso.to_bytes_string(&v)?),
         "bool" | "boolean" => PhpValue::Bool(v.to_bool()),
         "array" => match v {
             PhpValue::Array(_) => v,

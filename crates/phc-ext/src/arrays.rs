@@ -260,18 +260,12 @@ fn array_change_key_case(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nat
         let key = match k {
             ArrayKey::Int(i) => ArrayKey::Int(*i),
             ArrayKey::Str(s) => {
-                let folded: String = s
-                    .to_utf8_lossy()
-                    .chars()
-                    .map(|c| {
-                        if upper {
-                            c.to_ascii_uppercase()
-                        } else {
-                            c.to_ascii_lowercase()
-                        }
-                    })
-                    .collect();
-                ArrayKey::from_str_canonical(&folded)
+                let folded = if upper {
+                    s.as_bytes().to_ascii_uppercase()
+                } else {
+                    s.as_bytes().to_ascii_lowercase()
+                };
+                ArrayKey::Str(phc_value::PhpString::from_vec(folded))
             }
         };
         out.insert(key, v.clone());

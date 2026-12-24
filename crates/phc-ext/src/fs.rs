@@ -2,7 +2,7 @@
 //! included) and checked against the isolate's `SandboxPolicy` before it is touched.
 
 use crate::{NativeResult, arg_bool, arg_bytes, arg_int, arg_str, arr_val, bytes_val, str_val};
-use phc_value::{ArrayKey, PhpArray, PhpValue, ResourceId, php_bytes};
+use phc_value::{ArrayKey, PhpArray, PhpValue, ResourceId};
 use phc_vm::filesystem::OpenOptions;
 use phc_vm::{CallContext, ExtensionRegistry, PhpResource, RequestIsolate, VmSignal};
 use std::any::Any;
@@ -626,23 +626,26 @@ fn write_atomic(
     policy.fs_rename(&temp.path, path)
 }
 
-fn data_bytes(iso: &mut RequestIsolate, v: &PhpValue) -> Result<Vec<u8>, VmSignal> {
-    Ok(match v {
+fn data_bytes<'a>(
+    iso: &mut RequestIsolate,
+    ctx: &'a CallContext,
+) -> Result<std::borrow::Cow<'a, [u8]>, VmSignal> {
+    Ok(match ctx.arg(1).unwrap_or(&PhpValue::Null) {
         PhpValue::Array(a) => {
             let mut out = Vec::new();
             for item in a.values() {
                 out.extend_from_slice(iso.to_bytes_string(item)?.as_bytes());
             }
-            out
+            out.into()
         }
-        PhpValue::Resource(id) => read_all(iso, *id),
-        other => iso.to_bytes_string(other)?.into_bytes(),
+        PhpValue::Resource(id) => read_all(iso, *id).into(),
+        _ => return arg_bytes(iso, ctx, 1),
     })
 }
 
 fn file_put_contents(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let raw = arg_str(iso, ctx, 0)?;
-    let data = data_bytes(iso, &ctx.arg_or_null(1))?;
+    let data = data_bytes(iso, ctx)?;
     let flags = arg_int(ctx, 2, 0);
     if raw == "php://output" || raw == "php://stdout" {
         iso.output.write_bytes(&data);
@@ -1091,12 +1094,13 @@ fn fwrite(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let Some(id) = res_id(ctx, 0) else {
         return Err(bad_resource(iso, "fwrite"));
     };
-    let mut data = arg_bytes(iso, ctx, 1)?;
-    if let Some(PhpValue::Int(n)) = ctx.arg(2) {
-        data.truncate((*n).max(0) as usize);
-    }
+    let bytes = arg_bytes(iso, ctx, 1)?;
+    let data = match ctx.arg(2) {
+        Some(PhpValue::Int(n)) => &bytes[..bytes.len().min((*n).max(0) as usize)],
+        _ => bytes.as_ref(),
+    };
     iso.check_budget(data.len().saturating_mul(2))?;
-    Ok(write_stream(iso, id, &data)
+    Ok(write_stream(iso, id, data)
         .map(|n| PhpValue::Int(n as i64))
         .unwrap_or(PhpValue::Bool(false)))
 }
@@ -2326,7 +2330,7 @@ fn error_log(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
                     .create(true)
                     .append(true),
             )
-            .and_then(|mut f| f.write_all(&php_bytes(&msg)));
+            .and_then(|mut f| f.write_all(msg.as_bytes()));
         return Ok(PhpValue::Bool(r.is_ok()));
     }
     if let Some(dest) = iso

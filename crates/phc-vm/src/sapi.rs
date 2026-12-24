@@ -29,8 +29,7 @@ impl OutputBufferStack {
     }
 
     pub fn write_str(&mut self, s: &str) {
-        let bytes = phc_value::php_bytes(s);
-        self.write_bytes(&bytes);
+        self.write_bytes(s.as_bytes());
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) {
@@ -53,8 +52,10 @@ impl OutputBufferStack {
         self.stack.push(Vec::new());
     }
 
-    pub fn ob_get_contents(&self) -> Option<String> {
-        self.stack.last().map(|b| phc_value::string_from_bytes(b))
+    pub fn ob_get_contents(&self) -> Option<phc_value::PhpString> {
+        self.stack
+            .last()
+            .map(|b| phc_value::PhpString::from_bytes(b))
     }
 
     pub fn ob_get_length(&self) -> Option<usize> {
@@ -74,8 +75,8 @@ impl OutputBufferStack {
         self.stack.pop().is_some()
     }
 
-    pub fn ob_get_clean(&mut self) -> Option<String> {
-        self.stack.pop().map(|b| phc_value::string_from_bytes(&b))
+    pub fn ob_get_clean(&mut self) -> Option<phc_value::PhpString> {
+        self.stack.pop().map(phc_value::PhpString::from_vec)
     }
 
     pub fn ob_end_flush(&mut self) -> bool {

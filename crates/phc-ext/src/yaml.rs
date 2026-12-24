@@ -128,15 +128,9 @@ impl<'a> BoundedYaml<'a> {
                     .as_ref()
                     .is_some_and(|t| t.is_yaml_core_schema() && t.suffix == "binary")
                 {
-                    let encoded: Vec<u8> =
-                        raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-                    let decoded = base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map_err(|_| {
-                            iso.throw_error(PARSE_EXC, "Invalid base64 YAML binary scalar")
-                        })?;
-                    self.charge(iso, decoded.len())?;
-                    Scalar::String(phc_value::string_from_bytes(&decoded).into())
+                    // Keep the tag through alias expansion and budget decoded storage.
+                    self.charge(iso, raw.len().div_ceil(4).saturating_mul(3))?;
+                    Scalar::String(raw)
                 } else if tag.is_none() && style == saphyr_parser::ScalarStyle::Plain && {
                     let digits = raw.trim_start_matches(['+', '-']);
                     digits.len() > 1
@@ -192,7 +186,7 @@ impl<'a> BoundedYaml<'a> {
             }
             _ => return Err(iso.throw_error(PARSE_EXC, "Expected a YAML value")),
         };
-        if let Some(tag) = tag.filter(|t| !t.is_yaml_core_schema()) {
+        if let Some(tag) = tag.filter(|t| !t.is_yaml_core_schema() || t.suffix == "binary") {
             self.charge(iso, tag.handle.len().saturating_add(tag.suffix.len()))?;
             value = Yaml::Tagged(tag, Box::new(value));
         }
@@ -463,6 +457,16 @@ fn value_to_php(iso: &mut RequestIsolate, v: &Yaml<'_>, flags: i64) -> NativeRes
                 arr.insert(key, value_to_php(iso, item, flags)?);
             }
             arr_val(arr)
+        }
+        Yaml::Tagged(tag, value) if tag.is_yaml_core_schema() && tag.suffix == "binary" => {
+            let Yaml::Value(Scalar::String(raw)) = value.as_ref() else {
+                return Err(iso.throw_error(PARSE_EXC, "Invalid binary scalar"));
+            };
+            let encoded: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| iso.throw_error(PARSE_EXC, "Invalid base64 YAML binary scalar"))?;
+            PhpValue::String(phc_value::PhpString::from_vec(decoded))
         }
         Yaml::Tagged(tag, value) => {
             let inner = value_to_php(iso, value, flags)?;

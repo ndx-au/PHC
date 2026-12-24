@@ -239,7 +239,7 @@ fn openssl_encrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
         "aes-128-ctr" => {
             let k = fit_bytes(&key_raw, 16);
             let iv = fit_bytes(&iv_raw, 16);
-            let mut buf = data;
+            let mut buf = data.into_owned();
             Aes128Ctr::new_from_slices(&k, &iv)
                 .unwrap()
                 .apply_keystream(&mut buf);
@@ -248,7 +248,7 @@ fn openssl_encrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
         "aes-192-ctr" => {
             let k = fit_bytes(&key_raw, 24);
             let iv = fit_bytes(&iv_raw, 16);
-            let mut buf = data;
+            let mut buf = data.into_owned();
             Aes192Ctr::new_from_slices(&k, &iv)
                 .unwrap()
                 .apply_keystream(&mut buf);
@@ -257,7 +257,7 @@ fn openssl_encrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
         "aes-256-ctr" => {
             let k = fit_bytes(&key_raw, 32);
             let iv = fit_bytes(&iv_raw, 16);
-            let mut buf = data;
+            let mut buf = data.into_owned();
             Aes256Ctr::new_from_slices(&k, &iv)
                 .unwrap()
                 .apply_keystream(&mut buf);
@@ -333,7 +333,7 @@ fn openssl_decrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
     let raw_data = (options & OPENSSL_RAW_DATA) != 0;
 
     let ct = if raw_data {
-        data_in
+        data_in.into_owned()
     } else {
         match BASE64.decode(&data_in) {
             Ok(b) => b,

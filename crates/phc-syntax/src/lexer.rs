@@ -11,14 +11,14 @@ pub enum LexError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StringSegment {
-    Literal(String),
+    Literal(phc_value::PhpString),
     Variable(String),
     ExprSource(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
-    InlineHtml(String),
+    InlineHtml(phc_value::PhpString),
     OpenTag,
     OpenTagWithEcho,
     CloseTag,
@@ -27,7 +27,7 @@ pub enum TokenKind {
     Ident(String),
     IntLiteral(i64),
     FloatLiteral(String),
-    StringLiteral(String),
+    StringLiteral(phc_value::PhpString),
     InterpolatedString(Vec<StringSegment>),
 
     // Keywords
@@ -389,7 +389,7 @@ impl<'a> Lexer<'a> {
             let html = self.input[start..self.pos].to_string();
             tokens.push(Token {
                 spelling: None,
-                kind: TokenKind::InlineHtml(html),
+                kind: TokenKind::InlineHtml(html.into()),
                 line: start_line,
             });
         }
@@ -831,7 +831,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 return Ok(Token {
                     spelling: None,
-                    kind: TokenKind::StringLiteral(out),
+                    kind: TokenKind::StringLiteral(out.into()),
                     line: start_line,
                 });
             }
@@ -864,22 +864,29 @@ impl<'a> Lexer<'a> {
 
     fn lex_double_quoted_string(&mut self, start_line: u32) -> Result<Token, LexError> {
         self.pos += 1; // skip `"`
+        self.lex_encapsed(start_line, false)
+    }
+    fn lex_encapsed(&mut self, start_line: u32, heredoc: bool) -> Result<Token, LexError> {
         let mut segments: Vec<StringSegment> = Vec::new();
-        let mut current_lit = String::new();
+        let mut current_lit = Vec::new();
 
-        while self.pos < self.bytes.len() {
-            let ch = self.current_char();
-            if ch == '"' {
-                self.pos += 1;
+        loop {
+            let end = self.pos == self.bytes.len();
+            if (heredoc && end) || (!heredoc && self.bytes.get(self.pos) == Some(&b'"')) {
+                if !heredoc {
+                    self.pos += 1;
+                }
                 if segments.is_empty() {
                     return Ok(Token {
                         spelling: None,
-                        kind: TokenKind::StringLiteral(current_lit),
+                        kind: TokenKind::StringLiteral(phc_value::PhpString::from_vec(current_lit)),
                         line: start_line,
                     });
                 }
                 if !current_lit.is_empty() {
-                    segments.push(StringSegment::Literal(current_lit));
+                    segments.push(StringSegment::Literal(phc_value::PhpString::from_vec(
+                        current_lit,
+                    )));
                 }
                 return Ok(Token {
                     spelling: None,
@@ -887,13 +894,17 @@ impl<'a> Lexer<'a> {
                     line: start_line,
                 });
             }
+            if end {
+                break;
+            }
+            let ch = self.current_char();
             if ch == '\\' {
                 self.pos += 1;
-                if self.pos >= self.bytes.len() {
-                    break;
+                if self.pos == self.bytes.len() {
+                    current_lit.push(b'\\');
+                    continue;
                 }
-                let esc = self.read_escape_sequence();
-                push_escaped(&mut current_lit, &esc);
+                self.read_escape_sequence(&mut current_lit, heredoc);
                 continue;
             }
             // Complex interpolation `{$expr}` or `${expr}`
@@ -903,7 +914,9 @@ impl<'a> Lexer<'a> {
                     && self.bytes[self.pos + 1] == b'{')
             {
                 if !current_lit.is_empty() {
-                    segments.push(StringSegment::Literal(std::mem::take(&mut current_lit)));
+                    segments.push(StringSegment::Literal(phc_value::PhpString::from_vec(
+                        std::mem::take(&mut current_lit),
+                    )));
                 }
                 self.pos += 2; // skip `{$` or `${`
                 let expr_start = self.pos;
@@ -942,7 +955,9 @@ impl<'a> Lexer<'a> {
                 && is_ident_start(self.bytes[self.pos + 1])
             {
                 if !current_lit.is_empty() {
-                    segments.push(StringSegment::Literal(std::mem::take(&mut current_lit)));
+                    segments.push(StringSegment::Literal(phc_value::PhpString::from_vec(
+                        std::mem::take(&mut current_lit),
+                    )));
                 }
                 self.pos += 1; // skip `$`
                 let var_name = self.read_ident();
@@ -985,7 +1000,7 @@ impl<'a> Lexer<'a> {
                 self.line += 1;
             }
             self.pos += ch.len_utf8();
-            current_lit.push(ch);
+            current_lit.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
         }
 
         Err(LexError::SyntaxError {
@@ -1064,25 +1079,14 @@ impl<'a> Lexer<'a> {
                         let stripped = l.strip_prefix(closing_indent).unwrap_or(l);
                         body.push_str(stripped);
                     }
-                    if is_nowdoc || !body.contains('$') {
+                    if is_nowdoc {
                         return Ok(Token {
                             spelling: None,
-                            kind: TokenKind::StringLiteral(body),
+                            kind: TokenKind::StringLiteral(body.into()),
                             line: start_line,
                         });
                     }
-                    // Parse heredoc body using double-quoted interpolation rules
-                    let escaped = body.replace('"', "\\\"");
-                    let wrapped = format!("\"{escaped}\"");
-                    let mut sub = Lexer::new_php_mode(&wrapped, start_line);
-                    if let Some(tok) = sub.lex_php_token()? {
-                        return Ok(tok);
-                    }
-                    return Ok(Token {
-                        spelling: None,
-                        kind: TokenKind::StringLiteral(body),
-                        line: start_line,
-                    });
+                    return Lexer::new_php_mode(&body, start_line).lex_encapsed(start_line, true);
                 }
             }
             lines.push(line_str);
@@ -1099,33 +1103,29 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn read_escape_sequence(&mut self) -> String {
+    fn read_escape_sequence(&mut self, out: &mut Vec<u8>, heredoc: bool) {
         let ch = self.current_char();
         self.pos += ch.len_utf8();
         match ch {
-            'n' => "\n".to_string(),
-            'r' => "\r".to_string(),
-            't' => "\t".to_string(),
-            'v' => "\x0B".to_string(),
-            'e' => "\x1B".to_string(),
-            'f' => "\x0C".to_string(),
-            '\\' => "\\".to_string(),
-            '$' => "$".to_string(),
-            '"' => "\"".to_string(),
-            'x' => {
-                let mut hex_str = String::new();
-                for _ in 0..2 {
-                    if self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_hexdigit() {
-                        hex_str.push(self.bytes[self.pos] as char);
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            'v' => out.push(11),
+            'e' => out.push(27),
+            'f' => out.push(12),
+            '\\' | '$' => out.push(ch as u8),
+            '"' if !heredoc => out.push(b'"'),
+            'x' | 'X' => {
+                let start = self.pos;
+                while self.pos - start < 2
+                    && self.bytes.get(self.pos).is_some_and(u8::is_ascii_hexdigit)
+                {
+                    self.pos += 1;
                 }
-                if let Ok(byte) = u8::from_str_radix(&hex_str, 16) {
-                    raw_byte_char(byte).to_string()
+                if let Ok(byte) = u8::from_str_radix(&self.input[start..self.pos], 16) {
+                    out.push(byte);
                 } else {
-                    format!("\\x{hex_str}")
+                    out.extend_from_slice(&[b'\\', ch as u8]);
                 }
             }
             'u' if self.bytes.get(self.pos) == Some(&b'{') => {
@@ -1140,9 +1140,9 @@ impl<'a> Lexer<'a> {
                 ) {
                     (Some(e), Some(c)) => {
                         self.pos += e + 1;
-                        c.to_string()
+                        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                     }
-                    _ => "\\u".to_string(),
+                    _ => out.extend_from_slice(b"\\u"),
                 }
             }
             '0'..='7' => {
@@ -1156,17 +1156,17 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                raw_byte_char((v & 0xFF) as u8).to_string()
+                out.push(v as u8);
             }
             other => {
                 if other == '\n' {
                     self.line += 1;
                 }
-                format!("\\{other}")
+                out.push(b'\\');
+                out.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
             }
         }
     }
-
     fn lex_number(&mut self, line: u32) -> Result<Token, LexError> {
         let start = self.pos;
         if self.bytes[self.pos] == b'0' && self.pos + 1 < self.bytes.len() {
@@ -1408,22 +1408,5 @@ fn match_keyword_or_ident(ident: &str) -> TokenKind {
         "__function__" => TokenKind::MagicFunction,
         "__namespace__" => TokenKind::MagicNamespace,
         _ => TokenKind::Ident(ident.to_string()),
-    }
-}
-
-/// A byte from a `\x`/octal escape, in PHC's binary-safe string encoding.
-fn raw_byte_char(b: u8) -> char {
-    phc_value::string_from_bytes(&[b])
-        .chars()
-        .next()
-        .unwrap_or('\u{FFFD}')
-}
-
-/// Appends an escape result; raw bytes that complete a UTF-8 sequence are re-joined so that
-/// `"\xC3\xA9"` and `"é"` are the same string.
-fn push_escaped(lit: &mut String, esc: &str) {
-    lit.push_str(esc);
-    if esc.as_bytes().contains(&0xF4) {
-        *lit = phc_value::string_from_bytes(&phc_value::php_bytes(lit));
     }
 }

@@ -2,7 +2,7 @@
 //! rustls TLS, host-level connection pool). No libpq, no C extension API.
 
 use crate::date::Zone;
-use phc_value::{PhpValue, string_from_bytes};
+use phc_value::PhpValue;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 use std::collections::HashMap;
@@ -496,7 +496,7 @@ fn sqlite_run(
                     ValueRef::Real(f) => PhpValue::Float(f),
                     ValueRef::Text(t) | ValueRef::Blob(t) => {
                         bytes += t.len();
-                        PhpValue::from_string(string_from_bytes(t))
+                        PhpValue::from_string(t)
                     }
                 };
                 row.push(v);
@@ -1081,7 +1081,7 @@ fn be<const N: usize>(raw: &[u8], at: usize) -> Result<[u8; N], BoxErr> {
 }
 
 fn text(raw: &[u8]) -> PhpValue {
-    PhpValue::from_string(string_from_bytes(raw))
+    PhpValue::from_string(raw)
 }
 
 const PG_EPOCH_DAYS: i64 = 10957; // 1970-01-01 → 2000-01-01
@@ -1405,7 +1405,7 @@ fn decode(ty: &Type, raw: &[u8]) -> Result<Cell, BoxErr> {
         Type::INET => PhpValue::from_string(fmt_inet(raw, false)?),
         Type::CIDR => PhpValue::from_string(fmt_inet(raw, true)?),
         Type::VOID => PhpValue::Null,
-        Type::BYTEA => PhpValue::from_string(string_from_bytes(raw)),
+        Type::BYTEA => PhpValue::from_string(raw),
         _ => text(raw),
     };
     Ok(Cell::Value(v))

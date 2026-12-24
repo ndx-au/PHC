@@ -3,7 +3,7 @@
 
 use crate::config::{AppConfig, ExecMode, ip_in};
 use crate::request::{RequestBody, RequestHead};
-use phc_value::{ArrayKey, PhpArray, PhpValue, string_from_bytes};
+use phc_value::{ArrayKey, PhpArray, PhpValue};
 use phc_vm::{ExtensionRegistry, RequestIsolate, ScriptCache, WarmState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,8 +74,8 @@ fn materialize(body: &RequestBody, max: usize, max_files: usize) -> Materialized
             for field in data.fields.iter().take(max) {
                 phc_ext::http::insert_bracketed(
                     &mut out.post,
-                    &string_from_bytes(&field.name),
-                    PhpValue::from_string(string_from_bytes(&field.value)),
+                    &String::from_utf8_lossy(&field.name),
+                    PhpValue::from_string(&field.value),
                 );
             }
             if data.vars_exceeded || data.fields.len() > max {
@@ -186,10 +186,9 @@ fn parse_cookies(header: &str) -> PhpArray {
         if !k.contains('[') && out.get(&ArrayKey::from_str_canonical(k)).is_some() {
             continue;
         }
-        let val = PhpValue::from_string(string_from_bytes(&phc_ext::http::url_decode_bytes(
-            v.trim().as_bytes(),
-            false,
-        )));
+        let val = PhpValue::String(phc_value::PhpString::from_vec(
+            phc_ext::http::url_decode_bytes(v.trim().as_bytes(), false),
+        ));
         phc_ext::http::insert_bracketed(&mut out, k, val);
     }
     out
@@ -714,7 +713,7 @@ fn declarations_only(stmts: &[phc_syntax::Stmt]) -> bool {
         | Stmt::Use { .. }
         | Stmt::ConstDecl { .. }
         | Stmt::Noop => true,
-        Stmt::InlineHtml(h) => h.trim().is_empty(),
+        Stmt::InlineHtml(h) => h.as_bytes().trim_ascii().is_empty(),
         Stmt::Declare { body, .. } => body.as_deref().is_none_or(declarations_only),
         Stmt::Namespace { body, .. } => body.as_deref().is_none_or(declarations_only),
         Stmt::Block(b) => declarations_only(b),

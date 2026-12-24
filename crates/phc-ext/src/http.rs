@@ -1,7 +1,7 @@
 //! SAPI-facing functions: headers, cookies, URL handling, filters and runtime information.
 
 use crate::{NativeResult, arg_array, arg_bool, arg_int, arg_str, arr_val, bytes_val, str_val};
-use phc_value::{ArrayKey, PhpArray, PhpValue, php_bytes};
+use phc_value::{ArrayKey, PhpArray, PhpValue};
 use phc_vm::sapi::CookieSpec;
 use phc_vm::{CallContext, ExtensionRegistry, RequestIsolate, VmSignal};
 
@@ -225,7 +225,7 @@ fn cookie_impl(iso: &mut RequestIsolate, ctx: &CallContext, raw: bool) -> Native
         value: if raw {
             value
         } else {
-            raw_url_encode(&php_bytes(&value))
+            raw_url_encode(value.as_bytes())
         },
         expires: None,
         path: String::new(),
@@ -424,11 +424,11 @@ fn build_query(
             .collect(),
         _ => return Ok(()),
     };
-    let enc = |s: &str| {
+    let enc = |s: &[u8]| {
         if raw {
-            raw_url_encode(&php_bytes(s))
+            raw_url_encode(s)
         } else {
-            url_encode(&php_bytes(s))
+            url_encode(s)
         }
     };
     for (k, v) in entries {
@@ -442,10 +442,14 @@ fn build_query(
             PhpValue::Array(_) | PhpValue::Object(_) => {
                 build_query(iso, out, Some(&key), &v, num_prefix, raw)?
             }
-            PhpValue::Bool(b) => out.push(format!("{}={}", enc(&key), if *b { 1 } else { 0 })),
+            PhpValue::Bool(b) => out.push(format!(
+                "{}={}",
+                enc(key.as_bytes()),
+                if *b { 1 } else { 0 }
+            )),
             other => {
-                let s = iso.to_str(other)?;
-                out.push(format!("{}={}", enc(&key), enc(&s)));
+                let s = iso.to_bytes_string(other)?;
+                out.push(format!("{}={}", enc(key.as_bytes()), enc(s.as_bytes())));
             }
         }
     }
@@ -477,7 +481,7 @@ pub fn parse_query_into(out: &mut PhpArray, query: &[u8]) {
         };
         let key = url_decode_bytes(k, true);
         let val = bytes_val(&url_decode_bytes(v, true));
-        insert_bracketed(out, &phc_value::string_from_bytes(&key), val);
+        insert_bracketed(out, &String::from_utf8_lossy(&key), val);
     }
 }
 

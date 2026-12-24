@@ -73,7 +73,7 @@ impl RequestIsolate {
             }
             Stmt::Label { .. } => Ok(()),
             Stmt::InlineHtml(html) => {
-                self.echo(html);
+                self.output.write_bytes(html.as_bytes());
                 Ok(())
             }
             Stmt::Echo(exprs) => {
@@ -1069,7 +1069,7 @@ fn simple_literal(expr: &Expr) -> Option<PhpValue> {
         Expr::Null => Some(PhpValue::Null),
         Expr::Bool(b) => Some(PhpValue::Bool(*b)),
         Expr::Int(i) => Some(PhpValue::Int(*i)),
-        Expr::String(s) => Some(PhpValue::from_string(phc_value::php_bytes(s))),
+        Expr::String(s) => Some(PhpValue::String(s.clone())),
         Expr::Float(f) => f.parse::<f64>().ok().map(PhpValue::Float),
         Expr::ArrayLiteral(items) if items.is_empty() => Some(PhpValue::empty_array()),
         _ => None,

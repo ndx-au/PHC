@@ -157,7 +157,7 @@ pub enum ImportKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stmt {
-    InlineHtml(String),
+    InlineHtml(phc_value::PhpString),
     Echo(Vec<Expr>),
     Expr {
         expr: Expr,
@@ -376,7 +376,7 @@ pub enum Expr {
     Int(i64),
     /// Stored as string bits or exact float string for Eq derive
     Float(Arc<str>),
-    String(Arc<str>),
+    String(phc_value::PhpString),
     InterpolatedString(Vec<Expr>),
     MagicConst(MagicConst),
     Constant(String),

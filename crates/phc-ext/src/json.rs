@@ -589,9 +589,10 @@ fn json_decode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult 
 
 fn json_validate(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let text = arg_bytes(iso, ctx, 0)?;
-    let ok = !text.is_empty() && decode_value(iso, &text, true, 512, 0).is_ok();
-    iso.ext_state.get_mut::<JsonState>().last_error = if ok { 0 } else { 4 };
-    Ok(PhpValue::Bool(ok))
+    let result = decode_value(iso, &text, true, 512, 0);
+    let error = result.err().unwrap_or(0);
+    iso.ext_state.get_mut::<JsonState>().last_error = error;
+    Ok(PhpValue::Bool(error == 0))
 }
 
 fn json_last_error(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {

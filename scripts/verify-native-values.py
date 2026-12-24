@@ -32,3 +32,31 @@ $s = "\x00a\xff"; $t = $s; $s[1] = "\xfe"; $s[-1] = "\x01";
 echo bin2hex($t), "/", bin2hex($s), "/", (int)(hex2bin("ff")[0] === "\xff"),
     "/", (int)("é"[0] === "\xc3");
 ''')
+
+compare("binary extensions", r'''
+$b = "\0a\xff\200\377é";
+echo strlen($b), "/", bin2hex(substr($b, 2, 3)), "/", strpos($b,"\xff"), "\n";
+echo bin2hex(implode("\x80", explode("a", $b))), "/", bin2hex(str_replace("\xff", "\0", $b)), "\n";
+echo bin2hex(pack("NnC", 65536, 511, 255)), "/", bin2hex(hash("sha256", $b, true)), "\n";
+echo base64_encode($b), "/", bin2hex(base64_decode(base64_encode($b), true)), "\n";
+echo (int)(json_encode($b) === false), "/", json_last_error(), "/";
+echo (int)(json_decode("\"\xff\"") === null), "/", json_last_error(), "\n";
+echo bin2hex(unserialize(serialize($b))), "/", bin2hex(sprintf("%c%s",255,$b)), "\n";
+ob_start(); echo $b; echo "\xff"; $out=ob_get_clean(); echo bin2hex($out), "\n";
+var_dump($b); echo bin2hex(print_r($b,true)), "\n";
+echo preg_match('/\xff/', $b, $matches), "/", bin2hex($matches[0]), "\n";
+''')
+
+compare("literal bytes", r'''
+$x="\377"; echo bin2hex("A\x80{$x}\0"), "/", bin2hex("\xC3\xA9"), "/", bin2hex("\u{10FFFF}"), "\n";
+$h = <<<TEXT
+\xff$x
+TEXT;
+$n = <<<'TEXT'
+\xff$x
+TEXT;
+$plain = <<<END
+\xff\000
+END;
+echo bin2hex($plain), "/", bin2hex($h), "/", bin2hex($n), "\n";
+''')

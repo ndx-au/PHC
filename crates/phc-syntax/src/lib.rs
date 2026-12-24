@@ -53,12 +53,9 @@ mod tests {
         let src = r#"<h1>Hello <?= e($user["name"]) ?></h1><?php $x = 1 + 2; ?>"#;
         let prog = parse_php_source(src, None).expect("should parse template");
         assert_eq!(prog.statements.len(), 4);
-        assert_eq!(
-            prog.statements[0],
-            Stmt::InlineHtml("<h1>Hello ".to_string())
-        );
+        assert_eq!(prog.statements[0], Stmt::InlineHtml("<h1>Hello ".into()));
         assert!(matches!(prog.statements[1], Stmt::Echo(_)));
-        assert_eq!(prog.statements[2], Stmt::InlineHtml("</h1>".to_string()));
+        assert_eq!(prog.statements[2], Stmt::InlineHtml("</h1>".into()));
         assert!(matches!(prog.statements[3], Stmt::Expr { .. }));
     }
 
@@ -290,6 +287,37 @@ mod tests {
                 }
             ),
             "PHP parses !$v instanceof Foo as !($v instanceof Foo), got {inner:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod byte_literals {
+    use super::*;
+    #[test]
+    fn escapes_and_unicode_are_independent_bytes() {
+        let program = parse_php_source(
+            r#"<?php echo "\x00\x80\377\u{10FFFF}", '\xff', "\xc3\xa9";"#,
+            None,
+        )
+        .unwrap();
+        let Stmt::Echo(items) = &program.statements[0] else {
+            panic!()
+        };
+        let strings: Vec<_> = items
+            .iter()
+            .map(|item| match item {
+                Expr::String(s) => s.as_bytes(),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(
+            strings,
+            [
+                b"\x00\x80\xff\xf4\x8f\xbf\xbf".as_slice(),
+                br"\xff",
+                "é".as_bytes()
+            ]
         );
     }
 }

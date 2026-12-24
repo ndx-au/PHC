@@ -10,7 +10,7 @@ use crate::eval::{
 use crate::registry::{CallContext, ClassDef, ExtensionRegistry};
 use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue};
 use slotmap::Key;
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 type R = Result<PhpValue, VmSignal>;
 
@@ -294,28 +294,28 @@ pub fn register(reg: &mut ExtensionRegistry) {
     f("assert", php_assert);
     f("var_dump", |iso, ctx| {
         for v in ctx.args.clone() {
-            let mut out = String::new();
+            let mut out = Vec::new();
             let mut dump = DumpCtx::new(iso);
             var_dump_with(iso, &mut dump, &v, 0, &mut out);
             dump.into_result(iso, "var_dump")?;
-            iso.echo(&out);
+            iso.output.write_bytes(&out);
         }
         Ok(PhpValue::Null)
     });
     f("print_r", |iso, ctx| {
         let v = ctx.arg_or_null(0);
-        let mut out = String::new();
+        let mut out = Vec::new();
         print_r_into(iso, &v, 0, &mut out)?;
         if ctx.arg(1).is_some_and(PhpValue::is_truthy) {
-            Ok(PhpValue::from_string(out))
+            Ok(PhpValue::String(phc_value::PhpString::from_vec(out)))
         } else {
-            iso.echo(&out);
+            iso.output.write_bytes(&out);
             Ok(PhpValue::Bool(true))
         }
     });
     f("var_export", |iso, ctx| {
         let v = ctx.arg_or_null(0);
-        let mut out = String::new();
+        let mut out = Vec::new();
         let mut dump = DumpCtx::new(iso);
         var_export_with(iso, &mut dump, &v, 0, &mut out);
         for _ in 0..dump.circular {
@@ -323,9 +323,9 @@ pub fn register(reg: &mut ExtensionRegistry) {
         }
         dump.into_result(iso, "var_export")?;
         if ctx.arg(1).is_some_and(PhpValue::is_truthy) {
-            Ok(PhpValue::from_string(out))
+            Ok(PhpValue::String(phc_value::PhpString::from_vec(out)))
         } else {
-            iso.echo(&out);
+            iso.output.write_bytes(&out);
             Ok(PhpValue::Null)
         }
     });
@@ -337,14 +337,14 @@ pub fn register(reg: &mut ExtensionRegistry) {
         Ok(iso
             .output
             .ob_get_clean()
-            .map(PhpValue::from_string)
+            .map(PhpValue::String)
             .unwrap_or(PhpValue::Bool(false)))
     });
     f("ob_get_contents", |iso, _| {
         Ok(iso
             .output
             .ob_get_contents()
-            .map(PhpValue::from_string)
+            .map(PhpValue::String)
             .unwrap_or(PhpValue::Bool(false)))
     });
     f("ob_end_clean", |iso, _| {
@@ -357,7 +357,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
         let contents = iso.output.ob_get_contents();
         iso.output.ob_end_flush();
         Ok(contents
-            .map(PhpValue::from_string)
+            .map(PhpValue::String)
             .unwrap_or(PhpValue::Bool(false)))
     });
     f("ob_clean", |iso, _| {
@@ -1253,7 +1253,7 @@ impl DumpCtx {
         }
     }
 
-    fn stop(&mut self, iso: &RequestIsolate, out: &str) -> bool {
+    fn stop(&mut self, iso: &RequestIsolate, out: &[u8]) -> bool {
         if !self.overflow && (out.len() > self.budget || iso.limits.stack_exhausted()) {
             self.overflow = true;
         }
@@ -1271,7 +1271,7 @@ impl DumpCtx {
     }
 }
 
-pub fn var_dump_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut String) {
+pub fn var_dump_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut Vec<u8>) {
     let mut ctx = DumpCtx::new(iso);
     var_dump_with(iso, &mut ctx, v, indent, out);
 }
@@ -1281,7 +1281,7 @@ pub fn var_dump_with(
     ctx: &mut DumpCtx,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) {
     if ctx.stop(iso, out) {
         return;
@@ -1301,7 +1301,9 @@ pub fn var_dump_with(
             let _ = writeln!(out, "{pad}float({})", format_float_repr(*f));
         }
         PhpValue::String(s) => {
-            let _ = writeln!(out, "{pad}string({}) \"{s}\"", s.len());
+            let _ = write!(out, "{pad}string({}) \"", s.len());
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\"\n");
         }
         PhpValue::Array(a) => {
             let _ = writeln!(out, "{pad}array({}) {{", a.len());
@@ -1314,7 +1316,9 @@ pub fn var_dump_with(
                         let _ = writeln!(out, "{pad}  [{i}]=>");
                     }
                     ArrayKey::Str(s) => {
-                        let _ = writeln!(out, "{pad}  [\"{s}\"]=>");
+                        let _ = write!(out, "{pad}  [\"");
+                        out.extend_from_slice(s.as_bytes());
+                        out.extend_from_slice(b"\"]=>\n");
                     }
                 }
                 var_dump_with(iso, ctx, item, indent + 2, out);
@@ -1366,7 +1370,7 @@ pub fn print_r_into(
     iso: &mut RequestIsolate,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> Result<(), VmSignal> {
     let mut ctx = DumpCtx::new(iso);
     print_r_with(iso, &mut ctx, v, indent, out)?;
@@ -1378,7 +1382,7 @@ pub fn print_r_with(
     ctx: &mut DumpCtx,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> Result<(), VmSignal> {
     if ctx.stop(iso, out) {
         return Ok(());
@@ -1386,15 +1390,22 @@ pub fn print_r_with(
     let pad = " ".repeat(indent);
     match v {
         PhpValue::Array(a) => {
-            out.push_str("Array\n");
+            out.extend_from_slice(b"Array\n");
             let _ = writeln!(out, "{pad}(");
             for (k, item) in a.iter() {
                 if ctx.overflow {
                     return Ok(());
                 }
-                let _ = write!(out, "{pad}    [{k}] => ");
+                let _ = write!(out, "{pad}    [");
+                match k {
+                    ArrayKey::Str(s) => out.extend_from_slice(s.as_bytes()),
+                    ArrayKey::Int(i) => {
+                        let _ = write!(out, "{i}");
+                    }
+                }
+                out.extend_from_slice(b"] => ");
                 print_r_with(iso, ctx, item, indent + 8, out)?;
-                out.push('\n');
+                out.push(b'\n');
             }
             let _ = writeln!(out, "{pad})");
         }
@@ -1423,24 +1434,35 @@ pub fn print_r_with(
                 }
                 let _ = write!(out, "{pad}    [{k}] => ");
                 print_r_with(iso, ctx, &item, indent + 8, out)?;
-                out.push('\n');
+                out.push(b'\n');
             }
             ctx.seen.pop();
             let _ = writeln!(out, "{pad})");
         }
-        PhpValue::Closure(_) => out.push_str("Closure Object\n(\n)\n"),
-        other => out.push_str(&iso.to_str(other)?),
+        PhpValue::Closure(_) => out.extend_from_slice(b"Closure Object\n(\n)\n"),
+        other => out.extend_from_slice(iso.to_bytes_string(other)?.as_bytes()),
     }
     Ok(())
 }
 
-pub fn var_export_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut String) {
+pub fn var_export_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut Vec<u8>) {
     let mut ctx = DumpCtx::new(iso);
     var_export_with(iso, &mut ctx, v, indent, out);
 }
 
-fn export_str(s: &str) -> String {
-    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+fn export_str(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'\'');
+    for &b in s {
+        match b {
+            b'\'' | b'\\' => {
+                out.push(b'\\');
+                out.push(b);
+            }
+            0 => out.extend_from_slice(b"' . \"\\0\" . '"),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'\'');
 }
 
 pub fn var_export_with(
@@ -1448,27 +1470,27 @@ pub fn var_export_with(
     ctx: &mut DumpCtx,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) {
     if ctx.stop(iso, out) {
         return;
     }
     let pad = " ".repeat(indent);
     match v {
-        PhpValue::Null => out.push_str("NULL"),
-        PhpValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        PhpValue::Int(i) => out.push_str(&i.to_string()),
+        PhpValue::Null => out.extend_from_slice(b"NULL"),
+        PhpValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        PhpValue::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
         PhpValue::Float(f) => {
             let s = phc_value::php_float_repr(*f);
             if f.is_finite() && !s.contains(['.', 'E']) {
                 let _ = write!(out, "{s}.0");
             } else {
-                out.push_str(&s);
+                out.extend_from_slice(s.as_bytes());
             }
         }
-        PhpValue::String(s) => out.push_str(&export_str(&s.to_utf8_lossy())),
+        PhpValue::String(s) => export_str(out, s.as_bytes()),
         PhpValue::Array(a) => {
-            out.push_str("array (\n");
+            out.extend_from_slice(b"array (\n");
             for (k, item) in a.iter() {
                 if ctx.overflow {
                     return;
@@ -1478,7 +1500,9 @@ pub fn var_export_with(
                         let _ = write!(out, "{pad}  {i} => ");
                     }
                     ArrayKey::Str(s) => {
-                        let _ = write!(out, "{pad}  {} => ", export_str(&s.to_utf8_lossy()));
+                        let _ = write!(out, "{pad}  ");
+                        export_str(out, s.as_bytes());
+                        out.extend_from_slice(b" => ");
                     }
                 }
                 if matches!(item, PhpValue::Array(_))
@@ -1487,22 +1511,22 @@ pub fn var_export_with(
                     let _ = write!(out, "\n{pad}  ");
                 }
                 var_export_with(iso, ctx, item, indent + 2, out);
-                out.push_str(",\n");
+                out.extend_from_slice(b",\n");
             }
             let _ = write!(out, "{pad})");
         }
         PhpValue::Object(id) => {
             if ctx.seen.contains(id) {
                 ctx.circular += 1;
-                out.push_str("NULL");
+                out.extend_from_slice(b"NULL");
                 return;
             }
             let Some(o) = iso.arena.get(*id) else {
-                out.push_str("NULL");
+                out.extend_from_slice(b"NULL");
                 return;
             };
             if o.class_name.eq_ignore_ascii_case("stdClass") {
-                out.push_str("(object) array(\n");
+                out.extend_from_slice(b"(object) array(\n");
             } else {
                 let _ = writeln!(out, "\\{}::__set_state(array(", o.class_name);
             }
@@ -1511,14 +1535,16 @@ pub fn var_export_with(
                 if ctx.overflow {
                     break;
                 }
-                let _ = write!(out, "{pad}   {} => ", export_str(k));
+                let _ = write!(out, "{pad}   ");
+                export_str(out, k.as_bytes());
+                out.extend_from_slice(b" => ");
                 if matches!(item, PhpValue::Array(_))
                     || matches!(item, PhpValue::Object(i) if !ctx.seen.contains(i))
                 {
                     let _ = write!(out, "\n{pad}  ");
                 }
                 var_export_with(iso, ctx, item, indent + 2, out);
-                out.push_str(",\n");
+                out.extend_from_slice(b",\n");
             }
             ctx.seen.pop();
             if o.class_name.eq_ignore_ascii_case("stdClass") {
@@ -1527,8 +1553,8 @@ pub fn var_export_with(
                 let _ = write!(out, "{pad}))");
             }
         }
-        PhpValue::Closure(_) => out.push_str("\\Closure::__set_state(array(\n))"),
-        PhpValue::Resource(_) => out.push_str("NULL"),
+        PhpValue::Closure(_) => out.extend_from_slice(b"\\Closure::__set_state(array(\n))"),
+        PhpValue::Resource(_) => out.extend_from_slice(b"NULL"),
     }
 }
 

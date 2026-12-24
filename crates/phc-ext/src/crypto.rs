@@ -1,5 +1,5 @@
 //! Hashing, password hashing, randomness and encodings. Binary results are binary-safe PHP
-//! strings (see `phc_value::php_bytes`).
+//! strings.
 
 use crate::{
     NativeResult, arg_bool, arg_bytes, arg_int, arg_str, arr_val, bytes_val, str_val, value_error,
@@ -291,8 +291,8 @@ fn bin2hex(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 }
 
 fn hex2bin(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let s = arg_str(iso, ctx, 0)?;
-    match hex::decode(s.as_bytes()) {
+    let s = arg_bytes(iso, ctx, 0)?;
+    match hex::decode(s) {
         Ok(b) => Ok(bytes_val(&b)),
         Err(_) => {
             iso.warn("hex2bin(): Input string must be hexadecimal string")?;
@@ -308,39 +308,41 @@ fn base64_encode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
 }
 
 fn base64_decode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let s = arg_str(iso, ctx, 0)?;
+    let input = arg_bytes(iso, ctx, 0)?;
     let strict = arg_bool(ctx, 1, false);
-    let mut cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if !strict {
-        cleaned.retain(|c| {
-            c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
-        });
-    }
-    let cleaned = cleaned.replace('-', "+").replace('_', "/");
-    let trimmed = cleaned.trim_end_matches('=');
-    if strict
-        && cleaned
-            .chars()
-            .any(|c| !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='))
-    {
-        return Ok(PhpValue::Bool(false));
-    }
-    match base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed) {
-        Ok(b) => Ok(bytes_val(&b)),
-        Err(_) if !strict => {
-            // PHP is lenient: drop a dangling partial quantum.
-            let usable = if trimmed.len() % 4 == 1 {
-                trimmed.len() - 1
-            } else {
-                trimmed.len()
-            };
-            Ok(base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(&trimmed[..usable])
-                .map(|b| bytes_val(&b))
-                .unwrap_or(PhpValue::Bool(false)))
+    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+    let mut cleaned = Vec::new();
+    let encoded = if input.iter().all(|&b| valid(b) || b == b'=') {
+        input.as_ref()
+    } else {
+        for &b in input.iter() {
+            if valid(b) || b == b'=' {
+                cleaned.push(b)
+            } else if strict && !b.is_ascii_whitespace() {
+                return Ok(PhpValue::Bool(false));
+            }
         }
-        Err(_) => Ok(PhpValue::Bool(false)),
-    }
+        &cleaned
+    };
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let result = if strict && encoded.contains(&b'=') {
+        engine.decode(encoded)
+    } else {
+        let mut unpadded = std::borrow::Cow::Borrowed(encoded);
+        if encoded.contains(&b'=') {
+            unpadded.to_mut().retain(|&b| b != b'=');
+        }
+        let len = unpadded.len();
+        let usable = if !strict && len % 4 == 1 {
+            len - 1
+        } else {
+            len
+        };
+        base64::engine::general_purpose::STANDARD_NO_PAD.decode(&unpadded[..usable])
+    };
+    Ok(result
+        .map(|v| PhpValue::String(phc_value::PhpString::from_vec(v)))
+        .unwrap_or(PhpValue::Bool(false)))
 }
 
 fn uniqid(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {

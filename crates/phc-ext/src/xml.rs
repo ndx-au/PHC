@@ -1324,12 +1324,16 @@ fn load_xml(
     this: Option<ObjectId>,
     ctx: &mut CallContext,
 ) -> NativeResult {
-    let xml = arg_str(iso, ctx, 0)?;
+    let bytes = crate::arg_bytes(iso, ctx, 0)?;
+    let Ok(xml) = std::str::from_utf8(&bytes) else {
+        push_libxml_error(iso, "Invalid XML encoding");
+        return Ok(PhpValue::Bool(false));
+    };
     if xml.len() > 16 * 1024 * 1024 {
         return Ok(PhpValue::Bool(false));
     }
     iso.reserve_native(xml.len().saturating_mul(4).max(256))?;
-    match parse_xml(&xml) {
+    match parse_xml(xml) {
         Some(node) => {
             if let Some(id) = this {
                 attach_node(
@@ -2916,8 +2920,12 @@ fn simplexml_import_dom(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nati
 }
 
 fn simplexml_load_string(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let xml = arg_str(iso, ctx, 0)?;
-    match parse_xml(&xml) {
+    let bytes = crate::arg_bytes(iso, ctx, 0)?;
+    let Ok(xml) = std::str::from_utf8(&bytes) else {
+        push_libxml_error(iso, "Invalid XML encoding");
+        return Ok(PhpValue::Bool(false));
+    };
+    match parse_xml(xml) {
         Some(node) => wrap_sxe(iso, node),
         None => {
             push_libxml_error(iso, "Failed to parse XML string");

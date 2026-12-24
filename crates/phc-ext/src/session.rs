@@ -9,7 +9,7 @@
 
 use crate::serialize::{session_decode, session_encode};
 use crate::{NativeResult, arg_bool, arg_str, arr_val, bytes_val, str_val};
-use phc_value::{ObjectId, PhpArray, PhpValue, php_bytes};
+use phc_value::{ObjectId, PhpArray, PhpValue};
 use phc_vm::{
     CallContext, ClassDef, CookieSpec, ExtensionRegistry, PhcExtension, RequestIsolate,
     SessionStatus, VmError, VmSignal,
@@ -272,20 +272,18 @@ fn session_handler_write(
     ctx: &mut CallContext,
 ) -> NativeResult {
     let id = arg_str(iso, ctx, 0)?;
-    let data = arg_str(iso, ctx, 1)?;
+    let data = crate::arg_bytes(iso, ctx, 1)?;
     if !valid_id(&id) {
         return Ok(PhpValue::Bool(false));
     }
     let Ok(_lock) = handler_storage_lock(iso, &id) else {
         return Ok(PhpValue::Bool(false));
     };
-    if php_bytes(&data).len() > session_budget(iso) {
+    if data.len() > session_budget(iso) {
         return Ok(PhpValue::Bool(false));
     }
     let path = session_file(iso, &id);
-    Ok(PhpValue::Bool(
-        atomic_write(&path, php_bytes(&data).as_ref()).is_ok(),
-    ))
+    Ok(PhpValue::Bool(atomic_write(&path, data.as_ref()).is_ok()))
 }
 
 fn session_handler_destroy(
@@ -685,15 +683,15 @@ fn open_session(iso: &mut RequestIsolate, requested: Option<String>) -> Result<b
             iso.warn("session_start(): Session handler failed to read session data")?;
             return Ok(false);
         }
-        let s = raw.to_php_string();
-        if php_bytes(&s).len() > session_budget(iso) {
+        let s = iso.to_bytes_string(&raw)?;
+        if s.len() > session_budget(iso) {
             let _ = iso.call_method(hid, "close", Vec::new());
             release(iso);
             iso.warn("session_start(): Session handler payload exceeds limit")?;
             return Ok(false);
         }
         if !s.is_empty() {
-            data = Some(php_bytes(&s).into_owned());
+            data = Some(s.into_bytes());
         }
     }
     let arr = match &data {
@@ -1083,8 +1081,8 @@ fn session_decode_fn(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeR
     if iso.session.status != SessionStatus::Active {
         return Ok(PhpValue::Bool(false));
     }
-    let raw = arg_str(iso, ctx, 0)?;
-    match session_decode(iso, &php_bytes(&raw))? {
+    let raw = crate::arg_bytes(iso, ctx, 0)?;
+    match session_decode(iso, &raw)? {
         Some(a) => {
             let mut cur = current_data(iso);
             for (k, v) in a.iter() {
