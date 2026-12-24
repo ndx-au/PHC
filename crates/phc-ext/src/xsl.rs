@@ -106,18 +106,18 @@ pub fn register(reg: &mut ExtensionRegistry) {
 fn attach_state(iso: &mut RequestIsolate, id: ObjectId, state: XsltProcessorState) {
     let rid = iso.resources.insert(state);
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
 }
 
 fn ensure_state_rid(iso: &mut RequestIsolate, this: Option<ObjectId>) -> Option<ResourceId> {
     let id = this?;
-    if let Some(rid) = iso.arena.get(id).and_then(|o| o.native_resource) {
+    if let Some(rid) = iso.arena.get(id).and_then(|o| o.native_resource()) {
         return Some(rid);
     }
     let rid = iso.resources.insert(XsltProcessorState::default());
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Some(rid)
 }

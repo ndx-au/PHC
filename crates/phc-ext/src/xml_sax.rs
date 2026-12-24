@@ -188,12 +188,12 @@ fn parser_id(iso: &RequestIsolate, ctx: &CallContext) -> Option<ObjectId> {
 }
 
 fn parser_state(iso: &RequestIsolate, id: ObjectId) -> Option<&XmlParserState> {
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast::<XmlParserState>(rid)
 }
 
 fn parser_state_mut(iso: &mut RequestIsolate, id: ObjectId) -> Option<&mut XmlParserState> {
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast_mut::<XmlParserState>(rid)
 }
 
@@ -214,7 +214,7 @@ fn create_parser(
         ..Default::default()
     });
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(id))
 }
@@ -244,7 +244,7 @@ fn xml_parser_free(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
         return Ok(PhpValue::Bool(false));
     };
     if let Some(o) = iso.arena.get_mut(id)
-        && let Some(rid) = o.native_resource.take()
+        && let Some(rid) = o.set_native_resource(None)
     {
         iso.resources.remove(rid);
         return Ok(PhpValue::Bool(true));

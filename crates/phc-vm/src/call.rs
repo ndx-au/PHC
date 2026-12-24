@@ -1946,7 +1946,7 @@ impl RequestIsolate {
 
     /// Reads a native-backed resource handle attached to an object (PDO, PDOStatement, ...).
     pub fn object_resource(&self, id: ObjectId) -> Option<phc_value::ResourceId> {
-        self.arena.get(id).and_then(|o| o.native_resource)
+        self.arena.get(id).and_then(|o| o.native_resource())
     }
 
     pub fn get_prop(&self, id: ObjectId, name: &str) -> PhpValue {
@@ -1965,7 +1965,7 @@ impl RequestIsolate {
         };
         let key = self.property_storage_key(id, name);
         let inserted_new = if let Some(o) = self.arena.get_mut(id) {
-            o.properties.insert(key, value).is_none()
+            o.initialize_property(key, value)
         } else {
             false
         };

@@ -583,7 +583,7 @@ fn pdo_construct(
     }
     let rid = iso.resources.insert(handle);
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Null)
 }
@@ -626,7 +626,7 @@ fn new_statement(
     let id = iso.create_object("pdostatement")?;
     iso.set_prop(id, "queryString", str_val(sql));
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(Ok((id, rid)))
 }

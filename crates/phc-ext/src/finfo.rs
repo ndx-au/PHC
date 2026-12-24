@@ -156,7 +156,7 @@ fn finfo_open(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let rid = iso.resources.insert(FinfoState { flags });
     let oid: ObjectId = iso.create_object("finfo")?;
     if let Some(o) = iso.arena.get_mut(oid) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(oid))
 }
@@ -171,7 +171,7 @@ fn finfo_construct(
     if let Some(oid) = this
         && let Some(o) = iso.arena.get_mut(oid)
     {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Null)
 }

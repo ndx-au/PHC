@@ -286,7 +286,7 @@ fn new_link(iso: &mut RequestIsolate) -> Result<ObjectId, VmSignal> {
     let id = iso.create_object("mysqli")?;
     let rid = iso.resources.insert(ConnHandle::default());
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     sync_props(iso, id);
     Ok(id)
@@ -705,7 +705,7 @@ fn query_inner(iso: &mut RequestIsolate, id: ObjectId, sql: &str) -> Result<PhpV
                 tables,
             });
             if let Some(o) = iso.arena.get_mut(res_id) {
-                o.native_resource = Some(rrid);
+                o.set_native_resource(Some(rrid));
             }
             iso.set_prop(res_id, "num_rows", PhpValue::Int(nrows));
             iso.set_prop(res_id, "field_count", PhpValue::Int(nfields));
@@ -888,7 +888,7 @@ fn mysqli_construct(
     };
     let rid = iso.resources.insert(ConnHandle::default());
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     sync_props(iso, id);
     if ctx.arg(0).is_none() {
@@ -1426,7 +1426,7 @@ fn create_stmt(iso: &mut RequestIsolate, conn_rid: ResourceId, query: String) ->
     });
     let oid = iso.create_object("mysqli_stmt")?;
     if let Some(o) = iso.arena.get_mut(oid) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     iso.set_prop(oid, "param_count", PhpValue::Int(param_count as i64));
     iso.set_prop(oid, "num_rows", PhpValue::Int(0));

@@ -19,26 +19,90 @@ pub enum VarSlot {
 #[derive(Debug, Clone)]
 pub struct PhpObject {
     pub class_name: String,
-    pub properties: IndexMap<String, PhpValue>,
-    pub native_resource: Option<ResourceId>,
-    pub unset_properties: std::collections::HashSet<String>,
-    pub magic_sets: std::collections::HashSet<String>,
-    pub magic_gets: std::collections::HashSet<String>,
-    /// Property names currently inside `__isset` for this object. Prevents
-    /// `isset($this->$name)` from re-entering `__isset` (Zend semantics).
-    pub magic_issets: std::collections::HashSet<String>,
+    pub(crate) properties: IndexMap<String, PhpValue>,
+    extras: Option<Box<ObjectExtras>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ObjectExtras {
+    native_resource: Option<ResourceId>,
+    unset: std::collections::HashSet<String>,
+    guards: [std::collections::HashSet<String>; 3],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Magic {
+    Get,
+    Set,
+    Isset,
 }
 
 impl PhpObject {
+    fn extras_mut(&mut self) -> &mut ObjectExtras {
+        self.extras.get_or_insert_with(Default::default)
+    }
+    pub(crate) fn enter_magic(&mut self, kind: Magic, key: String) -> bool {
+        self.extras_mut().guards[kind as usize].insert(key)
+    }
+    pub(crate) fn inside_magic(&self, kind: Magic, key: &str) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|e| e.guards[kind as usize].contains(key))
+    }
+    pub(crate) fn leave_magic(&mut self, kind: Magic, key: &str) {
+        self.extras_mut().guards[kind as usize].remove(key);
+    }
+    pub(crate) fn reset_magic(&mut self) {
+        if let Some(e) = self.extras.as_mut() {
+            e.guards = Default::default();
+        }
+    }
+    pub(crate) fn was_unset(&self, key: &str) -> bool {
+        self.extras.as_ref().is_some_and(|e| e.unset.contains(key))
+    }
+    pub(crate) fn mark_unset(&mut self, key: String) {
+        self.extras_mut().unset.insert(key);
+    }
+    pub(crate) fn clear_unset(&mut self, key: &str) {
+        if let Some(e) = self.extras.as_mut() {
+            e.unset.remove(key);
+        }
+    }
+    pub(crate) fn extras_bytes(&self) -> usize {
+        self.extras.as_ref().map_or(0, |e| {
+            std::mem::size_of::<ObjectExtras>()
+                + e.unset
+                    .iter()
+                    .chain(e.guards.iter().flatten())
+                    .map(|k| k.len() + 48)
+                    .sum::<usize>()
+        })
+    }
+    pub fn native_resource(&self) -> Option<ResourceId> {
+        self.extras.as_ref()?.native_resource
+    }
+    pub fn set_native_resource(&mut self, id: Option<ResourceId>) -> Option<ResourceId> {
+        std::mem::replace(&mut self.extras_mut().native_resource, id)
+    }
+    pub fn has_property(&self, key: &str) -> bool {
+        self.properties.contains_key(key)
+    }
+    pub fn property_count(&self) -> usize {
+        self.properties.len()
+    }
+    /// Insert a storage key during construction, before the object escapes.
+    pub fn initialize_property(&mut self, key: String, value: PhpValue) -> bool {
+        self.properties.insert(key, value).is_none()
+    }
+    pub fn remove_property(&mut self, key: &str) {
+        self.properties.shift_remove(key);
+    }
+
     pub fn new(class_name: impl Into<String>) -> Self {
         Self {
             class_name: class_name.into(),
             properties: IndexMap::new(),
-            native_resource: None,
-            unset_properties: Default::default(),
-            magic_sets: Default::default(),
-            magic_gets: Default::default(),
-            magic_issets: Default::default(),
+            extras: None,
         }
     }
 }

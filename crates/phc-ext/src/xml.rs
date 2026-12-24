@@ -594,19 +594,19 @@ fn attach_node(iso: &mut RequestIsolate, id: ObjectId, node: XmlNode) {
         hits: IndexMap::new(),
     });
     if let Some(o) = iso.arena.get_mut(id)
-        && let Some(old) = o.native_resource.replace(rid)
+        && let Some(old) = o.set_native_resource(Some(rid))
     {
         iso.resources.remove(old);
     }
 }
 
 fn node_of(iso: &RequestIsolate, this: Option<ObjectId>) -> Option<&XmlNode> {
-    let rid = iso.arena.get(this?)?.native_resource?;
+    let rid = iso.arena.get(this?)?.native_resource()?;
     Some(&iso.resources.get_downcast::<XmlResource>(rid)?.node)
 }
 
 fn resource_mut(iso: &mut RequestIsolate, id: ObjectId) -> Option<&mut XmlResource> {
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast_mut::<XmlResource>(rid)
 }
 
@@ -698,7 +698,7 @@ fn apply_dom_view(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal
             "attributes",
             "textContent",
         ] {
-            obj.properties.shift_remove(key);
+            obj.remove_property(key);
         }
     }
     iso.set_prop(id, "nodeName", PhpValue::from_string(&name));
@@ -1940,7 +1940,7 @@ fn xpath_exec(
     if iso
         .arena
         .get(target_id)
-        .and_then(|o| o.native_resource)
+        .and_then(|o| o.native_resource())
         .and_then(|rid| iso.resources.get_downcast::<XmlResource>(rid))
         .is_none_or(|r| r.xpath.is_none())
     {

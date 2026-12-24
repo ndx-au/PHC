@@ -120,7 +120,7 @@ impl IntegerLeaf {
     pub fn execute(&self, object: &mut crate::arena::PhpObject, args: &[PhpValue]) -> Option<i64> {
         if args.len() != self.arity
             || !args.iter().all(|v| matches!(v, PhpValue::Int(_)))
-            || !object.unset_properties.is_empty()
+            || object.was_unset(&self.key)
         {
             return None;
         }

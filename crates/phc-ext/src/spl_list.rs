@@ -138,11 +138,9 @@ pub fn register(reg: &mut ExtensionRegistry) {
     list.add_native_method("__serialize", |iso, this, _| {
         let id = this.unwrap();
         let mut props = PhpArray::new();
-        if let Some(o) = iso.arena.get(id) {
-            for (k, v) in &o.properties {
-                if ![ITEMS, MODE, POS].contains(&k.as_str()) {
-                    props.insert(k.clone(), v.clone());
-                }
+        for (k, v) in iso.iter_properties(id) {
+            if ![ITEMS, MODE, POS].contains(&k.as_str()) {
+                props.insert(k.clone(), v);
             }
         }
         Ok(arr_val(PhpArray::from_vec(vec![

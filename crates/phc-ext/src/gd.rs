@@ -120,7 +120,7 @@ fn wrap(iso: &mut RequestIsolate, image: DynamicImage) -> NativeResult {
     let id = iso.create_object("gdimage")?;
     let rid = iso.resources.insert(GdImage { image });
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(id))
 }
@@ -129,7 +129,7 @@ fn img_mut<'a>(iso: &'a mut RequestIsolate, v: &PhpValue) -> Option<&'a mut Dyna
     let PhpValue::Object(id) = *v else {
         return None;
     };
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources
         .get_downcast_mut::<GdImage>(rid)
         .map(|g| &mut g.image)
@@ -139,7 +139,7 @@ fn img<'a>(iso: &'a RequestIsolate, v: &PhpValue) -> Option<&'a DynamicImage> {
     let PhpValue::Object(id) = *v else {
         return None;
     };
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast::<GdImage>(rid).map(|g| &g.image)
 }
 
@@ -405,11 +405,11 @@ fn dim(iso: &mut RequestIsolate, ctx: &mut CallContext, width: bool) -> NativeRe
 
 fn destroy(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     if let PhpValue::Object(id) = ctx.arg_or_null(0)
-        && let Some(rid) = iso.arena.get(id).and_then(|o| o.native_resource)
+        && let Some(rid) = iso.arena.get(id).and_then(|o| o.native_resource())
     {
         iso.resources.remove(rid);
         if let Some(o) = iso.arena.get_mut(id) {
-            o.native_resource = None;
+            o.set_native_resource(None);
         }
     }
     Ok(PhpValue::Bool(true))

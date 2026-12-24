@@ -169,7 +169,7 @@ impl Encoder {
                 }
                 self.stack.push(id);
                 out.push('{');
-                let count = iso.arena.get(id).map_or(0, |o| o.properties.len());
+                let count = iso.arena.get(id).map_or(0, |o| o.property_count());
                 let mut written = 0;
                 for index in 0..count {
                     let Some((name, value)) = iso.public_property_at(id, index) else {
@@ -537,7 +537,7 @@ impl Decoder<'_> {
             let id = phc_vm::builtins::new_plain_object(iso, "stdClass");
             if let Some(o) = iso.arena.get_mut(id) {
                 for (k, v) in entries {
-                    o.properties.insert(k, v);
+                    o.initialize_property(k, v);
                 }
             }
             Ok(PhpValue::Object(id))

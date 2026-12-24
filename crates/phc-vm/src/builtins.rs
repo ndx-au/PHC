@@ -747,10 +747,7 @@ fn property_exists(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let target = ctx.arg_or_null(0);
     let prop = ctx.arg_or_null(1).to_php_string();
     if let PhpValue::Object(id) = target
-        && iso
-            .arena
-            .get(id)
-            .is_some_and(|o| o.properties.contains_key(&prop))
+        && iso.arena.get(id).is_some_and(|o| o.has_property(&prop))
     {
         return Ok(PhpValue::Bool(true));
     }

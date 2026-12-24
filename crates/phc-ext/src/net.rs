@@ -144,7 +144,7 @@ fn curl_init(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     });
     let id: ObjectId = iso.create_object("curlhandle")?;
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(id))
 }
@@ -653,7 +653,7 @@ fn curl_multi_init(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeRe
     let rid = iso.resources.insert(CurlMultiState::default());
     let id: ObjectId = iso.create_object("curlmultihandle")?;
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(id))
 }

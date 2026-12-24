@@ -538,11 +538,11 @@ fn array_key_exists(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRe
     let key = ctx.arg_or_null(0);
     match ctx.arg(1).cloned() {
         Some(PhpValue::Array(a)) => Ok(PhpValue::Bool(a.contains_key(&iso.array_key(&key)?))),
-        Some(PhpValue::Object(id)) => {
-            Ok(PhpValue::Bool(iso.arena.get(id).is_some_and(|o| {
-                o.properties.contains_key(&key.to_php_string())
-            })))
-        }
+        Some(PhpValue::Object(id)) => Ok(PhpValue::Bool(
+            iso.arena
+                .get(id)
+                .is_some_and(|o| o.has_property(&key.to_php_string())),
+        )),
         _ => Err(iso.throw_error(
             "TypeError",
             "array_key_exists(): Argument #2 ($array) must be of type array",
@@ -733,10 +733,10 @@ fn array_count_values(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Native
 fn column_of(iso: &RequestIsolate, row: &PhpValue, col: &PhpValue) -> Option<PhpValue> {
     match row {
         PhpValue::Array(r) => r.get(&ArrayKey::from_value(col)).cloned(),
-        PhpValue::Object(id) => iso
-            .arena
-            .get(*id)
-            .and_then(|o| o.properties.get(&col.to_php_string()).cloned()),
+        PhpValue::Object(id) => iso.arena.get(*id).and_then(|o| {
+            o.has_property(&col.to_php_string())
+                .then(|| iso.get_prop(*id, &col.to_php_string()))
+        }),
         _ => None,
     }
 }

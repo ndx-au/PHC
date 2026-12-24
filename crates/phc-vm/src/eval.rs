@@ -695,13 +695,13 @@ impl RequestIsolate {
         if !self
             .arena
             .get_mut(id)
-            .is_some_and(|o| o.magic_sets.insert(name.to_string()))
+            .is_some_and(|o| o.enter_magic(crate::arena::Magic::Set, name.to_string()))
         {
             return Ok(false);
         }
         let result = self.call_method(id, "__set", vec![PhpValue::from_string(name), value]);
         if let Some(o) = self.arena.get_mut(id) {
-            o.magic_sets.remove(name);
+            o.leave_magic(crate::arena::Magic::Set, name);
         }
         result.map(|_| true)
     }
@@ -814,14 +814,11 @@ impl RequestIsolate {
         let value = self.validate_property_write(path, value)?;
         if let (LBase::Prop(id, prop), true) = (&path.base, path.dims.is_empty()) {
             let (exists, class) = match self.arena.get(*id) {
-                Some(o) => (o.properties.contains_key(prop), o.class_name.clone()),
+                Some(o) => (o.has_property(prop), o.class_name.clone()),
                 None => (true, String::new()),
             };
             let declared = self.property_contract(&path.base).is_some();
-            let explicitly_unset = self
-                .arena
-                .get(*id)
-                .is_some_and(|o| o.unset_properties.contains(prop));
+            let explicitly_unset = self.arena.get(*id).is_some_and(|o| o.was_unset(prop));
             if !exists
                 && (!declared || explicitly_unset)
                 && self
@@ -839,7 +836,7 @@ impl RequestIsolate {
             && let LBase::Prop(id, name) = &path.base
             && let Some(object) = self.arena.get_mut(*id)
         {
-            object.unset_properties.remove(name);
+            object.clear_unset(name);
         }
         if let LBase::Reference(id) = normalized.base {
             self.mirror_property_reference(id);
@@ -884,7 +881,7 @@ impl RequestIsolate {
                     if let Some(o) = self.arena.get_mut(*id) {
                         o.properties.shift_remove(prop);
                         if declared {
-                            o.unset_properties.insert(prop.clone());
+                            o.mark_unset(prop.clone());
                         }
                     }
                 }
@@ -1276,15 +1273,8 @@ impl RequestIsolate {
         let mut pending: Vec<&PhpValue> = Vec::new();
         for o in self.arena.values() {
             total +=
-                std::mem::size_of::<PhpObject>() + o.class_name.len() + o.properties.len() * 48;
-            total += o
-                .unset_properties
-                .iter()
-                .chain(&o.magic_sets)
-                .chain(&o.magic_gets)
-                .chain(&o.magic_issets)
-                .map(|name| name.len() + 48)
-                .sum::<usize>();
+                std::mem::size_of::<PhpObject>() + o.class_name.len() + o.property_count() * 48;
+            total += o.extras_bytes();
             pending.extend(o.properties.values());
         }
         for slot in self.frames.iter().flat_map(|f| f.vars.values()) {

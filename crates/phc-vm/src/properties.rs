@@ -87,6 +87,13 @@ impl RequestIsolate {
     pub(crate) fn property_display_name(name: &str) -> &str {
         name.rsplit('\0').next().unwrap_or(name)
     }
+    pub fn iter_properties(&self, id: ObjectId) -> impl Iterator<Item = (&String, PhpValue)> {
+        self.arena
+            .get(id)
+            .into_iter()
+            .flat_map(|o| o.properties.keys())
+            .map(move |k| (k, self.stored_property_value(id, k)))
+    }
     fn stored_property_value(&self, id: ObjectId, key: &str) -> PhpValue {
         if let Some(reference) = self.property_refs.get(&(id, key.to_string())) {
             return self

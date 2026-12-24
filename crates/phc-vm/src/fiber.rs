@@ -169,7 +169,10 @@ pub fn register(reg: &mut ExtensionRegistry) {
             result: None,
             failed: false,
         });
-        iso.arena.get_mut(id).unwrap().native_resource = Some(rid);
+        iso.arena
+            .get_mut(id)
+            .unwrap()
+            .set_native_resource(Some(rid));
         Ok(PhpValue::Null)
     });
     fiber.add_native_method("start", start);

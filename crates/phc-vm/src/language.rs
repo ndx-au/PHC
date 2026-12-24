@@ -354,7 +354,7 @@ impl RequestIsolate {
         };
         let rid = self.resources.insert(state);
         if let Some(o) = self.arena.get_mut(id) {
-            o.native_resource = Some(rid);
+            o.set_native_resource(Some(rid));
         }
         Ok(PhpValue::Object(id))
     }
@@ -415,12 +415,12 @@ impl RequestIsolate {
     }
 
     fn generator_state(&self, id: ObjectId) -> Option<&GeneratorState> {
-        let rid = self.arena.get(id)?.native_resource?;
+        let rid = self.arena.get(id)?.native_resource()?;
         self.resources.get_downcast::<GeneratorState>(rid)
     }
 
     fn generator_state_mut(&mut self, id: ObjectId) -> Option<&mut GeneratorState> {
-        let rid = self.arena.get(id)?.native_resource?;
+        let rid = self.arena.get(id)?.native_resource()?;
         self.resources.get_downcast_mut::<GeneratorState>(rid)
     }
 

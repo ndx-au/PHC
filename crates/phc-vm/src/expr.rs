@@ -343,19 +343,18 @@ impl RequestIsolate {
                         let in_isset = self
                             .arena
                             .get(id)
-                            .is_some_and(|o| o.magic_issets.contains(&name));
+                            .is_some_and(|o| o.inside_magic(crate::arena::Magic::Isset, &name));
                         if in_isset {
                             return Ok(None);
                         }
                         if self.find_method(&class, "__isset").is_some() {
-                            let entered = self
-                                .arena
-                                .get_mut(id)
-                                .is_some_and(|o| o.magic_issets.insert(name.clone()));
+                            let entered = self.arena.get_mut(id).is_some_and(|o| {
+                                o.enter_magic(crate::arena::Magic::Isset, name.clone())
+                            });
                             let isset =
                                 self.call_method(id, "__isset", vec![PhpValue::from_string(&name)]);
                             if entered && let Some(o) = self.arena.get_mut(id) {
-                                o.magic_issets.remove(&name);
+                                o.leave_magic(crate::arena::Magic::Isset, &name);
                             }
                             let isset = isset?;
                             if !isset.is_truthy() {
@@ -712,7 +711,7 @@ impl RequestIsolate {
         if !self
             .arena
             .get_mut(id)
-            .is_some_and(|o| o.magic_gets.insert(name.to_string()))
+            .is_some_and(|o| o.enter_magic(crate::arena::Magic::Get, name.to_string()))
         {
             let class = self.object_class_lower(id);
             self.warn(&format!(
@@ -723,7 +722,7 @@ impl RequestIsolate {
         }
         let result = self.call_method(id, "__get", vec![PhpValue::from_string(name)]);
         if let Some(o) = self.arena.get_mut(id) {
-            o.magic_gets.remove(name);
+            o.leave_magic(crate::arena::Magic::Get, name);
         }
         result
     }
@@ -756,10 +755,7 @@ impl RequestIsolate {
                 let class = self.object_class_lower(*id);
                 if let Some((owner, p, _)) = self.property_contract(&base)
                     && p.type_hint.is_some()
-                    && !self
-                        .arena
-                        .get(*id)
-                        .is_some_and(|o| o.unset_properties.contains(&key))
+                    && !self.arena.get(*id).is_some_and(|o| o.was_unset(&key))
                 {
                     return Err(self.throw_error("Error",&format!("Typed property {owner}::${name} must not be accessed before initialization")));
                 }
@@ -1351,9 +1347,7 @@ impl RequestIsolate {
                     return Err(self.throw_error("Error", "__clone method called on non-object"));
                 };
                 let class = obj.class_name.to_ascii_lowercase();
-                obj.magic_sets.clear();
-                obj.magic_gets.clear();
-                obj.magic_issets.clear();
+                obj.reset_magic();
                 let aliases: Vec<_> = self
                     .property_refs
                     .iter()
