@@ -794,6 +794,9 @@ impl RequestIsolate {
         match target {
             PhpValue::Array(a) => {
                 let k = self.array_key(key)?;
+                if let Some(id) = a.reference(&k) {
+                    return Ok(self.refs.get(id).cloned().unwrap_or_default());
+                }
                 match a.get(&k) {
                     Some(v) => Ok(v.clone()),
                     None => {

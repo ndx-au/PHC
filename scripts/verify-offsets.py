@@ -1,0 +1,26 @@
+"""Check both execution engines against PHP 8.4 using a traced update as a path witness."""
+import json
+import subprocess
+import sys
+
+
+def compare(expr, body, count):
+    for path, ref in (("bytecode", ""), ("ast", "&")):
+        source = f"function probe({ref}$a, $k) {{ $i=0; $i++; return {expr}; }}\n" + body
+        oracle = subprocess.run(["php8.4", "-r", source], capture_output=True, check=True)
+        result = subprocess.run([sys.argv[1], "run", "--operator-report", "-r", source],
+                                capture_output=True, check=True)
+        assert not oracle.stderr and oracle.stdout == result.stdout, (oracle, result)
+        assert json.loads(result.stderr) == {"event": "operator_counts", "ast": 0,
+                                              "bytecode": 0, path: count}, result.stderr
+        print(path, result.stdout.decode())
+
+
+compare("$a[$k]", r'''
+$a = [];
+set_error_handler(function($n,$m){echo $n, " ", $m, "\n"; return true;});
+var_dump(probe($a,"missing"), probe($a,-2), isset($a[1]), $a[2] ?? "quiet");
+set_error_handler(function($n,$m){throw new Exception($m);});
+try { probe($a,"throws"); echo "unreachable"; }
+catch (Exception $e) { echo "caught ", $e->getMessage(); }
+''', 3)

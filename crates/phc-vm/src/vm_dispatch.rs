@@ -10,7 +10,7 @@
 use crate::bytecode::{Chunk, Op, VerifiedChunk, verify_chunk};
 use crate::eval::{RequestIsolate, VmError, VmSignal};
 use phc_syntax::BinaryOp;
-use phc_value::{ArrayKey, PhpValue};
+use phc_value::PhpValue;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -660,14 +660,7 @@ impl RequestIsolate {
                     let idx = stack.pop().unwrap_or(PhpValue::Null);
                     let target = stack.pop().unwrap_or(PhpValue::Null);
                     let val = match target {
-                        PhpValue::Array(arr) => {
-                            let key = ArrayKey::from_value(&idx);
-                            if let Some(ref_id) = arr.reference(&key) {
-                                self.refs.get(ref_id).cloned().unwrap_or(PhpValue::Null)
-                            } else {
-                                arr.get(&key).cloned().unwrap_or(PhpValue::Null)
-                            }
-                        }
+                        PhpValue::Array(_) => self.read_dim(&target, &idx)?,
                         PhpValue::String(s) => {
                             let i = idx.to_int();
                             let bytes = s.as_bytes();
