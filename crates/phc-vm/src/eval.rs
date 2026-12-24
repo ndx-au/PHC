@@ -739,6 +739,48 @@ impl RequestIsolate {
             self.record_alloc(copied + growth);
             return Ok(());
         }
+        if let Some((key, dims)) = path.dims.split_last() {
+            let parent = LPath {
+                base: path.base.clone(),
+                dims: dims.to_vec(),
+            };
+            if let Some(PhpValue::String(s)) = self.read_path(&parent) {
+                let Some(ArrayKey::Int(index)) = key else {
+                    return Err(self.throw_error("TypeError", "Invalid string offset"));
+                };
+                let mut bytes = phc_value::php_bytes(&s).into_owned();
+                let pos = if *index < 0 {
+                    bytes.len() as i64 + index
+                } else {
+                    *index
+                };
+                let Ok(pos) = usize::try_from(pos) else {
+                    self.warn(&format!("Illegal string offset {index}"))?;
+                    return Ok(());
+                };
+                let replacement = value.to_php_string();
+                let replacement = phc_value::php_bytes(&replacement);
+                let Some(&first) = replacement.first() else {
+                    return Err(self
+                        .throw_error("Error", "Cannot assign an empty string to a string offset"));
+                };
+                if replacement.len() > 1 {
+                    self.warn("Only the first byte will be assigned to the string offset")?;
+                }
+                if pos >= bytes.len() {
+                    self.check_budget(pos.saturating_add(1))?;
+                    bytes
+                        .try_reserve(pos - bytes.len() + 1)
+                        .map_err(|_| self.throw_error("Error", "String offset too large"))?;
+                    bytes.resize(pos + 1, b' ');
+                }
+                bytes[pos] = first;
+                return self.write_path(
+                    &parent,
+                    PhpValue::from_string(phc_value::string_from_bytes(&bytes)),
+                );
+            }
+        }
         let canonical = self.property_path(path);
         let path = &canonical;
         let normalized = self.reference_path(path);

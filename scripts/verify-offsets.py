@@ -24,3 +24,16 @@ set_error_handler(function($n,$m){throw new Exception($m);});
 try { probe($a,"throws"); echo "unreachable"; }
 catch (Exception $e) { echo "caught ", $e->getMessage(); }
 ''', 3)
+
+compare("$a[$k]", r'''
+set_error_handler(function($n,$m){echo $m, "\n"; return true;});
+foreach ([hex2bin("ff"), hex2bin("00ff"), "é"] as $s) {
+    foreach ([0,1,-1,-2,2,-3] as $k) {
+        echo bin2hex(probe($s,$k)), "/", bin2hex($s[$k] ?? "!"), "\n";
+    }
+}
+$s = "é";
+$s[-1] = hex2bin("ff");
+$s[4] = hex2bin("00");
+echo bin2hex($s);
+''', 18)

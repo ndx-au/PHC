@@ -659,23 +659,7 @@ impl RequestIsolate {
                 Op::ArrayDimFetch => {
                     let idx = stack.pop().unwrap_or(PhpValue::Null);
                     let target = stack.pop().unwrap_or(PhpValue::Null);
-                    let val = match target {
-                        PhpValue::Array(_) => self.read_dim(&target, &idx)?,
-                        PhpValue::String(s) => {
-                            let i = idx.to_int();
-                            let bytes = s.as_bytes();
-                            let pos = if i < 0 {
-                                bytes.len().wrapping_add(i as usize)
-                            } else {
-                                i as usize
-                            };
-                            bytes
-                                .get(pos)
-                                .map(|b| PhpValue::String(Arc::from(String::from(*b as char))))
-                                .unwrap_or_else(|| PhpValue::from_string(""))
-                        }
-                        _ => PhpValue::Null,
-                    };
+                    let val = self.read_dim(&target, &idx)?;
                     stack.push(val);
                 }
                 Op::Echo => {

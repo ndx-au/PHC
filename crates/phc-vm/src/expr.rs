@@ -301,15 +301,7 @@ impl RequestIsolate {
                         };
                         Ok(a.get(&key).cloned())
                     }
-                    PhpValue::String(s) => {
-                        let len = s.len() as i64;
-                        let Some(idx) = string_offset(&k, len) else {
-                            return Ok(None);
-                        };
-                        Ok(s.as_bytes()
-                            .get(idx as usize)
-                            .map(|b| PhpValue::from_string((*b as char).to_string())))
-                    }
+                    PhpValue::String(s) => Ok(string_offset(s, &k)),
                     PhpValue::Object(id) => {
                         let class = self.object_class_lower(*id);
                         if self.instance_of(&class, "arrayaccess") {
@@ -814,11 +806,8 @@ impl RequestIsolate {
                         "Cannot access offset of type string on string",
                     ));
                 }
-                let len = s.len() as i64;
-                match string_offset(key, len) {
-                    Some(idx) => Ok(PhpValue::from_string(
-                        (s.as_bytes()[idx as usize] as char).to_string(),
-                    )),
+                match string_offset(s, key) {
+                    Some(byte) => Ok(byte),
                     None => {
                         self.warn(&format!("Uninitialized string offset {}", key.to_int()))?;
                         Ok(PhpValue::from_string(""))
@@ -1627,7 +1616,9 @@ pub fn describe_key(k: &ArrayKey) -> String {
     }
 }
 
-fn string_offset(key: &PhpValue, len: i64) -> Option<i64> {
+fn string_offset(s: &str, key: &PhpValue) -> Option<PhpValue> {
+    let bytes = phc_value::php_bytes(s);
+    let len = bytes.len() as i64;
     let idx = match key {
         PhpValue::Int(i) => *i,
         PhpValue::String(s) => s.trim().parse::<i64>().ok()?,
@@ -1636,7 +1627,10 @@ fn string_offset(key: &PhpValue, len: i64) -> Option<i64> {
         _ => return None,
     };
     let idx = if idx < 0 { len + idx } else { idx };
-    (idx >= 0 && idx < len).then_some(idx)
+    let byte = bytes.get(usize::try_from(idx).ok()?)?;
+    Some(PhpValue::from_string(phc_value::string_from_bytes(
+        std::slice::from_ref(byte),
+    )))
 }
 
 /// PHP's alphanumeric string increment: "a" -> "b", "Az" -> "Ba", "zz" -> "aaa".
