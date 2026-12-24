@@ -1,0 +1,5 @@
+1193046
+2147483647
+imagecolorallocate(): Argument #2 ($red) must be between 0 and 255 (inclusive)
+imagecolorallocatealpha(): Argument #5 ($alpha) must be between 0 and 127 (inclusive)
+imagecolorallocate(): Argument #1 ($image) must be of type GdImage, null given

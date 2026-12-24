@@ -1917,3 +1917,27 @@ fn markdown_xml_absent_by_default() {
     "#);
     assert_eq!(out, "xml=0,dom=0");
 }
+
+#[test]
+fn gd_colors_and_resampled_png() {
+    compat("gd_colors");
+    let mut iso = isolate();
+    let result = iso.execute_source(
+        r#"<?php
+        var_dump(function_exists('imagegd2'));
+        $im=imagecreatetruecolor(2,2);
+        imagefill($im,0,0,imagecolorallocate($im,255,0,0));
+        imagefilledrectangle($im,1,0,1,1,imagecolorallocate($im,0,255,0));
+        $dest=imagecreatetruecolor(2,2);
+        imagecopyresampled($dest,$im,0,0,0,0,2,2,2,2);
+        imagepng($dest);
+    "#,
+        None,
+    );
+    assert_eq!(result.exit_code, 0, "{result:?}");
+    let bytes = iso.take_output();
+    let png = bytes.strip_prefix(b"bool(false)\n").unwrap();
+    let image = image::load_from_memory(png).unwrap().to_rgb8();
+    assert_eq!(image.get_pixel(0, 1).0, [255, 0, 0]);
+    assert_eq!(image.get_pixel(1, 1).0, [0, 255, 0]);
+}
