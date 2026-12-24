@@ -648,7 +648,7 @@ impl RequestIsolate {
             };
             cur = match dim {
                 Some(k) => arr.get_or_insert_null(k.clone()),
-                None => arr.push_get_mut(),
+                None => arr.get_or_insert_null(arr.append_key()?),
             };
         }
         Ok(cur)
@@ -731,7 +731,10 @@ impl RequestIsolate {
             let before = array.len();
             match key {
                 Some(k) => array.insert(k.clone(), value),
-                None => array.push(value),
+                None => match array.append_key() {
+                    Ok(k) => array.insert(k, value),
+                    Err(message) => return Err(self.throw_error("Error", message)),
+                },
             }
             let growth = (array.len() - before)
                 * (32

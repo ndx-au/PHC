@@ -178,7 +178,7 @@ fn entry(iso: &RequestIsolate, id: ObjectId) -> Option<(PhpValue, PhpValue)> {
     Some((
         object.clone(),
         array(iso, owner, VALUES)
-            .get(key)
+            .get(&key)
             .cloned()
             .unwrap_or_default(),
     ))

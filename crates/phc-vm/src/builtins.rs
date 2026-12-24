@@ -792,10 +792,12 @@ fn call_user_func_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
             if has_refs {
                 // Keep ordinary arguments in their positions for variadic by-ref
                 // callbacks, without making them aliases of the caller's array.
-                let id = a.reference(k).unwrap_or_else(|| iso.refs.insert(v.clone()));
+                let id = a
+                    .reference(&k)
+                    .unwrap_or_else(|| iso.refs.insert(v.clone()));
                 paths.push(crate::references::ArgumentPath {
                     position: matches!(k, ArrayKey::Int(_)).then_some(positional.len()),
-                    name: match k {
+                    name: match &k {
                         ArrayKey::Str(name) => Some(name.to_string()),
                         _ => None,
                     },

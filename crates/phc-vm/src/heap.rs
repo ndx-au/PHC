@@ -602,10 +602,10 @@ impl<'a> Trace<'a> {
                     if key_alive && self.traced_weak_entries.insert((wm_id, array_key.clone())) {
                         progressed = true;
                         if let Some(vals) = values_arr {
-                            if let Some(val) = vals.get(array_key) {
+                            if let Some(val) = vals.get(&array_key) {
                                 self.push(Edge::Value(val))?;
                             }
-                            if let Some(ref_id) = vals.reference(array_key) {
+                            if let Some(ref_id) = vals.reference(&array_key) {
                                 self.push(Edge::Reference(ref_id))?;
                             }
                         }

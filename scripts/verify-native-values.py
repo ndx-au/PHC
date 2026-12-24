@@ -60,3 +60,39 @@ $plain = <<<END
 END;
 echo bin2hex($plain), "/", bin2hex($h), "/", bin2hex($n), "\n";
 ''')
+
+compare("packed and mixed", r'''
+function show_array($a) {
+    echo json_encode($a), "/", json_encode(array_keys($a)), "/", (int)array_is_list($a), "\n";
+}
+$a = [10, 20]; $a[0] = 9; $a[2] = 30; array_push($a, 40);
+show_array($a); echo array_pop($a), "\n"; unset($a[2]); $a[] = 50; show_array($a);
+$a = [10, 20]; unset($a[1]); $a[] = 30; show_array($a);
+$a = [10, 20, 30]; unset($a[1]); show_array($a); $a[1] = 2; show_array($a);
+$a["s"] = 1; $a[-3] = 0; $a[40] = 2; $a[] = 9; show_array($a);
+show_array(array_values($a));
+$a = ["0"=>1, "42"=>2, "-1"=>3, "01"=>4]; $a[] = 5; show_array($a);
+$a = [PHP_INT_MAX=>1];
+try { $a[] = 2; } catch (Error $e) { echo $e->getMessage(), "\n"; }
+show_array($a);
+$a = [-5=>1]; $a[] = 2; show_array($a);
+$a = [1,2]; unset($a[1]); array_pop($a); $a[] = 9; show_array($a);
+$a = [1,2,3]; $b=$a; unset($b[0]); $b["tail"]=7;
+foreach ($b as $k=>$v) { echo $k,"=",$v,";"; } show_array($a);
+''')
+
+compare("cursor", r'''
+$a = ["a","b","c"];
+echo current($a), "/", next($a), "/", key($a), "\n";
+$a["extra"]="z"; echo key($a), "/", current($a), "/", next($a), "\n";
+unset($a[0]); echo key($a), "/", current($a), "/", prev($a), "\n";
+echo end($a), "/", key($a), "/", reset($a), "/", key($a), "\n";
+end($a); next($a); $a[] = "new"; echo key($a), "/", current($a), "\n";
+$a = [10,20,30]; next($a); unset($a[1]); echo key($a), "/", current($a), "\n";
+echo array_pop($a), "/", key($a), "/", current($a);
+''')
+
+compare("references", r'''
+$x = 42; $a=[1,&$x]; $a["more"]=7; $b=array_values($a);
+$x=9; echo $a[1],"/",$b[1],"/"; $b[1]=10; echo $x,"/",$a[1];
+''')

@@ -118,7 +118,7 @@ impl Encoder {
                     self.entry_start(out, level, i);
                     if !as_list {
                         match key {
-                            ArrayKey::Str(k) => self.encode_string(k, out),
+                            ArrayKey::Str(k) => self.encode_string(&k, out),
                             ArrayKey::Int(k) => {
                                 write!(out, "\"{k}\"").expect("writing to a String");
                             }

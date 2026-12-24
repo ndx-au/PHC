@@ -115,14 +115,22 @@ fn array_keys(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
                 continue;
             }
         }
-        out.push(key_val(k));
+        out.push(key_val(&k));
     }
     Ok(arr_val(out))
 }
 
 fn array_values(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let a = arr(iso, ctx, 0, "array_values")?;
-    Ok(arr_val(PhpArray::from_vec(a.values().cloned().collect())))
+    let mut values = PhpArray::from_vec(a.values().cloned().collect());
+    if a.reference_slots().next().is_some() {
+        for (i, k) in a.keys().enumerate() {
+            if let Some(id) = a.reference(&k) {
+                values.bind_reference((i as i64).into(), id);
+            }
+        }
+    }
+    Ok(arr_val(values))
 }
 
 fn merge_into(out: &mut PhpArray, a: &PhpArray) {
@@ -130,12 +138,12 @@ fn merge_into(out: &mut PhpArray, a: &PhpArray) {
         let destination = match key {
             ArrayKey::Int(_) => ArrayKey::Int(out.next_integer_key()),
             ArrayKey::Str(_) => {
-                out.unbind_reference(key);
+                out.unbind_reference(&key);
                 key.clone()
             }
         };
         out.insert(destination.clone(), value.clone());
-        if let Some(id) = a.reference(key) {
+        if let Some(id) = a.reference(&key) {
             out.bind_reference(destination, id);
         }
     }
@@ -158,7 +166,7 @@ fn merge_recursive(out: &mut PhpArray, a: &PhpArray, depth: usize) {
         match k {
             ArrayKey::Int(_) => out.push(v.clone()),
             ArrayKey::Str(_) => {
-                if let Some(existing) = out.get(k).cloned() {
+                if let Some(existing) = out.get(&k).cloned() {
                     let mut merged = match existing {
                         PhpValue::Array(e) => (*e).clone(),
                         other => PhpArray::from_vec(vec![other]),
@@ -200,7 +208,7 @@ fn array_replace(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
 
 fn replace_recursive(base: &mut PhpArray, with: &PhpArray, depth: usize) {
     for (k, v) in with.iter() {
-        match (base.get(k).cloned(), v) {
+        match (base.get(&k).cloned(), v) {
             (Some(PhpValue::Array(b)), PhpValue::Array(w)) if depth < RECURSIVE_MERGE_DEPTH => {
                 let mut nb = (*b).clone();
                 replace_recursive(&mut nb, w, depth + 1);
@@ -242,7 +250,7 @@ fn array_flip(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     for (k, v) in a.iter() {
         match v {
             PhpValue::Int(_) | PhpValue::String(_) => {
-                out.insert(ArrayKey::from_value(v), key_val(k))
+                out.insert(ArrayKey::from_value(v), key_val(&k))
             }
             _ => {
                 iso.warn("array_flip(): Can only flip string and integer values, entry skipped")?
@@ -258,7 +266,7 @@ fn array_change_key_case(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nat
     let mut out = PhpArray::with_capacity(a.len());
     for (k, v) in a.iter() {
         let key = match k {
-            ArrayKey::Int(i) => ArrayKey::Int(*i),
+            ArrayKey::Int(i) => ArrayKey::Int(i),
             ArrayKey::Str(s) => {
                 let folded = if upper {
                     s.as_bytes().to_ascii_uppercase()
@@ -334,8 +342,8 @@ fn array_filter(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
             None => v.to_bool(),
             Some(cb) => {
                 let args = match mode {
-                    2 => vec![key_val(k)],
-                    1 => vec![v.clone(), key_val(k)],
+                    2 => vec![key_val(&k)],
+                    1 => vec![v.clone(), key_val(&k)],
                     _ => vec![v.clone()],
                 };
                 iso.call_callable(cb, args)?.to_bool()
@@ -441,10 +449,9 @@ fn walk_array(
         let Some(PhpValue::Array(current)) = iso.read_path(path) else {
             break;
         };
-        let Some((key, value)) = current.iter().find(|(key, _)| !visited.contains(*key)) else {
+        let Some((key, value)) = current.iter().find(|(key, _)| !visited.contains(key)) else {
             break;
         };
-        let key = key.clone();
         let value = value.clone();
         visited.insert(key.clone());
         let mut element = path.clone();
@@ -514,7 +521,7 @@ fn array_search(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
         } else {
             iso.loose_equals(v, &needle)
         } {
-            return Ok(key_val(k));
+            return Ok(key_val(&k));
         }
     }
     Ok(PhpValue::Bool(false))
@@ -545,12 +552,14 @@ fn array_key_exists(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRe
 
 fn array_key_first(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let a = arr(iso, ctx, 0, "array_key_first")?;
-    Ok(a.first().map(|(k, _)| key_val(k)).unwrap_or(PhpValue::Null))
+    Ok(a.first()
+        .map(|(k, _)| key_val(&k))
+        .unwrap_or(PhpValue::Null))
 }
 
 fn array_key_last(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let a = arr(iso, ctx, 0, "array_key_last")?;
-    Ok(a.last().map(|(k, _)| key_val(k)).unwrap_or(PhpValue::Null))
+    Ok(a.last().map(|(k, _)| key_val(&k)).unwrap_or(PhpValue::Null))
 }
 
 fn array_is_list(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -560,7 +569,10 @@ fn array_is_list(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
 fn array_push(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let mut a = (*arr(iso, ctx, 0, "array_push")?).clone();
     for v in ctx.args.iter().skip(1) {
-        a.push(v.clone());
+        let key = a
+            .append_key()
+            .map_err(|message| iso.throw_error("Error", message))?;
+        a.insert(key, v.clone());
     }
     let n = a.len();
     ctx.set_out_arg(0, arr_val(a));
@@ -841,7 +853,7 @@ fn array_diff_key(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResu
     let rest = others(iso, ctx, "array_diff_key")?;
     let mut out = PhpArray::new();
     for (k, v) in a.iter() {
-        if !rest.iter().any(|r| r.contains_key(k)) {
+        if !rest.iter().any(|r| r.contains_key(&k)) {
             out.insert(k.clone(), v.clone());
         }
     }
@@ -855,7 +867,7 @@ fn array_diff_assoc(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRe
     for (k, v) in a.iter() {
         let mut found = false;
         for r in &rest {
-            if let Some(rv) = r.get(k)
+            if let Some(rv) = r.get(&k)
                 && iso.to_str(rv)? == iso.to_str(v)?
             {
                 found = true;
@@ -895,7 +907,7 @@ fn array_intersect_key(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nativ
     let rest = others(iso, ctx, "array_intersect_key")?;
     let mut out = PhpArray::new();
     for (k, v) in a.iter() {
-        if rest.iter().all(|r| r.contains_key(k)) {
+        if rest.iter().all(|r| r.contains_key(&k)) {
             out.insert(k.clone(), v.clone());
         }
     }
@@ -909,7 +921,7 @@ fn array_intersect_assoc(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nat
     'entries: for (k, v) in a.iter() {
         let value = iso.to_str(v)?;
         for other in &rest {
-            match other.get(k) {
+            match other.get(&k) {
                 Some(found) if iso.to_str(found)? == value => {}
                 _ => continue 'entries,
             }
@@ -933,7 +945,7 @@ fn array_rand(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     idx.sort_unstable();
     let keys: Vec<PhpValue> = idx
         .into_iter()
-        .filter_map(|i| a.get_index(i).map(|(k, _)| key_val(k)))
+        .filter_map(|i| a.get_index(i).map(|(k, _)| key_val(&k)))
         .collect();
     Ok(if n == 1 {
         keys.into_iter().next().unwrap_or(PhpValue::Null)
@@ -950,10 +962,10 @@ fn find_impl(
     let cb = ctx.arg_or_null(1);
     for (k, v) in a.iter() {
         if iso
-            .call_callable(&cb, vec![v.clone(), key_val(k)])?
+            .call_callable(&cb, vec![v.clone(), key_val(&k)])?
             .to_bool()
         {
-            return Ok(Some((key_val(k), v.clone())));
+            return Ok(Some((key_val(&k), v.clone())));
         }
     }
     Ok(None)
@@ -980,7 +992,7 @@ fn array_all(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let cb = ctx.arg_or_null(1);
     for (k, v) in a.iter() {
         if !iso
-            .call_callable(&cb, vec![v.clone(), key_val(k)])?
+            .call_callable(&cb, vec![v.clone(), key_val(&k)])?
             .to_bool()
         {
             return Ok(PhpValue::Bool(false));
@@ -1168,7 +1180,7 @@ fn do_sort(
     keep_keys: bool,
 ) -> NativeResult {
     let a = arr(iso, ctx, 0, name)?;
-    let items: Vec<(ArrayKey, PhpValue)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let items: Vec<(ArrayKey, PhpValue)> = a.iter().map(|(k, v)| (k, v.clone())).collect();
     let sorted = merge_sort_by(items, |x, y| {
         let o = match &by {
             SortBy::Value(f) => flag_cmp(iso, &x.1, &y.1, *f)?,
@@ -1239,12 +1251,9 @@ fn array_multisort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
     let mut cols: Vec<SortColumn> = Vec::new();
     for i in 0..ctx.len() {
         match ctx.arg_or_null(i) {
-            PhpValue::Array(a) => cols.push((
-                i,
-                a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                false,
-                0,
-            )),
+            PhpValue::Array(a) => {
+                cols.push((i, a.iter().map(|(k, v)| (k, v.clone())).collect(), false, 0))
+            }
             PhpValue::Int(f) => {
                 match cols.last_mut() {
                     Some(c) if f == 3 => c.2 = true,
@@ -1340,6 +1349,6 @@ fn current(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 fn key(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let a = arr(iso, ctx, 0, "key")?;
     Ok(a.cursor_entry()
-        .map(|(k, _)| key_val(k))
+        .map(|(k, _)| key_val(&k))
         .unwrap_or(PhpValue::Null))
 }

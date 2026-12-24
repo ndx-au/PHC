@@ -577,7 +577,7 @@ fn pdo_construct(
     if let Some(o) = &options {
         for (k, v) in o.iter() {
             if let ArrayKey::Int(k) = k {
-                apply_attr(&mut handle, *k, v);
+                apply_attr(&mut handle, k, v);
             }
         }
     }
@@ -944,7 +944,7 @@ fn stmt_execute(
         Some(PhpValue::Array(a)) => {
             for (k, v) in a.iter() {
                 let key = match k {
-                    ArrayKey::Int(i) => BindKey::Pos((*i).max(0) as usize),
+                    ArrayKey::Int(i) => BindKey::Pos(i.max(0) as usize),
                     ArrayKey::Str(s) => {
                         BindKey::Name(s.to_utf8_lossy().trim_start_matches(':').to_string())
                     }

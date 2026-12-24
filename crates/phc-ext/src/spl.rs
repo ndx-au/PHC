@@ -1892,7 +1892,7 @@ fn spl_object_attach(
         _ => PhpArray::new(),
     };
     let key = if let Some(index) = spl_index(&PhpValue::from_array(arr.clone()), &obj) {
-        arr.keys().nth(index).cloned().expect("stored index")
+        arr.keys().nth(index).expect("stored index")
     } else {
         let key = ArrayKey::Int(arr.next_integer_key());
         arr.push(obj);
@@ -1922,7 +1922,7 @@ fn spl_object_detach(
         _ => return Ok(PhpValue::Null),
     };
     if let Some(i) = spl_index(&PhpValue::from_array(arr.clone()), &obj) {
-        let keys: Vec<_> = arr.keys().cloned().collect();
+        let keys: Vec<_> = arr.keys().collect();
         if let Some(k) = keys.get(i) {
             arr.remove(k);
             if let PhpValue::Array(data) = iso.get_prop(id, "info") {

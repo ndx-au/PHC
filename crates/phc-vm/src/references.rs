@@ -80,7 +80,7 @@ impl RequestIsolate {
         }
         let needs_walk = array
             .iter()
-            .any(|(k, v)| array.reference(k).is_some() || matches!(v, PhpValue::Array(_)));
+            .any(|(k, v)| array.reference(&k).is_some() || matches!(v, PhpValue::Array(_)));
         if !needs_walk {
             return value.clone();
         }
@@ -107,7 +107,7 @@ impl RequestIsolate {
             let mut result = Arc::clone(array);
             let mut changed = false;
             for (key, v) in array.iter() {
-                let updated = if let Some(id) = array.reference(key) {
+                let updated = if let Some(id) = array.reference(&key) {
                     if !seen_refs.insert(id) {
                         continue;
                     }
@@ -132,7 +132,7 @@ impl RequestIsolate {
                         _ => false,
                     };
                     if !unchanged {
-                        Arc::make_mut(&mut result).insert(key.clone(), updated);
+                        Arc::make_mut(&mut result).insert(key, updated);
                         changed = true;
                     }
                 }
@@ -426,9 +426,13 @@ impl RequestIsolate {
             return Err(self.throw_error("Error", "Reference target must be an array slot"));
         };
         let array = Arc::make_mut(array);
-        let key = last
-            .clone()
-            .unwrap_or_else(|| ArrayKey::Int(array.next_integer_key()));
+        let key = match last {
+            Some(k) => k.clone(),
+            None => match array.append_key() {
+                Ok(k) => k,
+                Err(message) => return Err(self.throw_error("Error", message)),
+            },
+        };
         array.insert(key.clone(), snapshot);
         array.bind_reference(key, id);
         self.has_container_refs = true;

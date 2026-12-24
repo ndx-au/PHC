@@ -511,7 +511,7 @@ impl RequestIsolate {
                 ))?;
                 return Ok(());
             };
-            let keys: Vec<ArrayKey> = arr.keys().cloned().collect();
+            let keys: Vec<ArrayKey> = arr.keys().collect();
             drop(arr);
             for key in keys {
                 let mut item_path: LPath = path.clone();

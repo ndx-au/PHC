@@ -237,8 +237,8 @@ impl RequestIsolate {
         {
             let mut out: PhpArray = (**x).clone();
             for (k, v) in y.iter() {
-                if !out.contains_key(k) {
-                    out.insert(k.clone(), v.clone());
+                if !out.contains_key(&k) {
+                    out.insert(k, v.clone());
                 }
             }
             return Ok(PhpValue::Array(Arc::new(out)));
@@ -353,7 +353,7 @@ impl RequestIsolate {
             (PhpValue::Array(x), PhpValue::Array(y)) => {
                 x.len() == y.len()
                     && x.iter()
-                        .all(|(k, v)| y.get(k).is_some_and(|w| self.loose_equals(v, w)))
+                        .all(|(k, v)| y.get(&k).is_some_and(|w| self.loose_equals(v, w)))
             }
             _ => a.loose_eq(b),
         }
@@ -397,7 +397,7 @@ impl RequestIsolate {
                     return x.len().cmp(&y.len());
                 }
                 for (k, v) in x.iter() {
-                    match y.get(k) {
+                    match y.get(&k) {
                         Some(w) => {
                             let c = self.compare_values(v, w);
                             if c != Ordering::Equal {

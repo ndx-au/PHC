@@ -36,7 +36,7 @@ fn parse_options(
     }
     let arr: std::sync::Arc<PhpArray> = arg_array(iso, ctx, 1, fname)?;
     for (k, v) in arr.iter() {
-        let key: &str = match k {
+        let key: &str = match &k {
             ArrayKey::Str(s) => s.as_str().unwrap_or_default(),
             ArrayKey::Int(_) => continue,
         };

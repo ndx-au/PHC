@@ -846,12 +846,14 @@ impl RequestIsolate {
                     PhpValue::Array(src) => {
                         for (k, v) in src.iter() {
                             let key = match k {
-                                ArrayKey::Int(_) => ArrayKey::Int(arr.next_integer_key()),
+                                ArrayKey::Int(_) => arr
+                                    .append_key()
+                                    .map_err(|message| self.throw_error("Error", message))?,
                                 ArrayKey::Str(_) => k.clone(),
                             };
                             arr.unbind_reference(&key);
                             arr.insert(key.clone(), v.clone());
-                            if let Some(id) = src.reference(k) {
+                            if let Some(id) = src.reference(&k) {
                                 arr.bind_reference(key, id);
                             }
                         }
@@ -859,7 +861,10 @@ impl RequestIsolate {
                     PhpValue::Object(id) => {
                         let items = self.iterate_to_vec(PhpValue::Object(id))?;
                         for (_, v) in items {
-                            arr.push(v);
+                            let k = arr
+                                .append_key()
+                                .map_err(|message| self.throw_error("Error", message))?;
+                            arr.insert(k, v);
                         }
                     }
                     _ => {
@@ -874,7 +879,9 @@ impl RequestIsolate {
                     let value = self.eval(k)?;
                     self.array_key(&value)?
                 }
-                None => ArrayKey::Int(arr.next_integer_key()),
+                None => arr
+                    .append_key()
+                    .map_err(|message| self.throw_error("Error", message))?,
             };
             if el.by_ref {
                 let path = self.resolve_lpath(&el.value)?;

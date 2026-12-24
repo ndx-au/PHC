@@ -225,7 +225,7 @@ fn curl_setopt_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeR
     let opts = crate::arg_array(iso, ctx, 1, "curl_setopt_array")?;
     for (k, v) in opts.iter() {
         if let phc_value::ArrayKey::Int(o) = k {
-            set_opt(iso, rid, *o, v)?;
+            set_opt(iso, rid, o, v)?;
         }
     }
     Ok(PhpValue::Bool(true))

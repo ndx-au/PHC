@@ -38,6 +38,7 @@ fn arguments(ctx: &CallContext, policy: &NdxPolicy, write: bool) -> Result<Call,
     let Some(operation) = operation.as_str() else {
         return Err(deny);
     };
+    let entries;
     let mut params = HashMap::new();
     if let Some(value) = ctx.arg_named(params_index, "params") {
         let PhpValue::Array(array) = value else {
@@ -46,7 +47,8 @@ fn arguments(ctx: &CallContext, policy: &NdxPolicy, write: bool) -> Result<Call,
         if array.len() > 8 {
             return Err(deny);
         }
-        for (k, v) in array.iter() {
+        entries = array.iter().collect::<Vec<_>>();
+        for (k, v) in &entries {
             let (ArrayKey::Str(k), PhpValue::String(v)) = (k, v) else {
                 return Err(deny);
             };

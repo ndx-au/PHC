@@ -136,7 +136,7 @@ fn proc_open(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let mut want_stderr = false;
     for (k, v) in spec.iter() {
         let fd = match k {
-            ArrayKey::Int(n) => *n,
+            ArrayKey::Int(n) => n,
             ArrayKey::Str(s) => s.as_str().unwrap_or_default().parse::<i64>().unwrap_or(-1),
         };
         if let PhpValue::Array(desc) = v {

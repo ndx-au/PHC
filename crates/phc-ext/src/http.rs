@@ -416,7 +416,7 @@ fn build_query(
         return Err(iso.fatal("http_build_query(): nesting level too deep"));
     }
     let entries: Vec<(ArrayKey, PhpValue)> = match data {
-        PhpValue::Array(a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        PhpValue::Array(a) => a.iter().map(|(k, v)| (k, v.clone())).collect(),
         PhpValue::Object(id) => iso
             .object_properties(*id, true)
             .into_iter()
@@ -1100,7 +1100,7 @@ fn filter_array_data(
         PhpValue::Array(defs) => {
             for (k, def) in defs.iter() {
                 let (filter, flags, opts, default, callback) = parse_filter_spec(def);
-                match data.get(k) {
+                match data.get(&k) {
                     Some(v) => {
                         let r = apply_filter_value(
                             iso,

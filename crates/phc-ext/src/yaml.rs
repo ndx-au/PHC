@@ -603,13 +603,13 @@ fn php_to_yaml(
             } else {
                 let mut map = Mapping::new();
                 for (k, item) in a.iter() {
-                    if let ArrayKey::Str(s) = k {
+                    if let ArrayKey::Str(s) = &k {
                         budget
                             .charge(s.len())
                             .map_err(|e| iso.throw_error("Error", e))?;
                     }
                     let key = match k {
-                        ArrayKey::Int(i) => Yaml::Value(Scalar::Integer(*i)),
+                        ArrayKey::Int(i) => Yaml::Value(Scalar::Integer(i)),
                         ArrayKey::Str(s) => Yaml::Value(Scalar::String(s.to_string().into())),
                     };
                     map.insert(key, php_to_yaml(iso, item, budget, depth + 1)?);

@@ -99,7 +99,7 @@ pub fn serialize_into(
             out.extend_from_slice(format!("a:{}:{{", a.len()).as_bytes());
             st.depth += 1;
             for (k, item) in a.iter() {
-                let key_bytes = match k {
+                let key_bytes = match &k {
                     ArrayKey::Str(s) => s.len().saturating_add(32),
                     _ => 32,
                 };
@@ -107,8 +107,8 @@ pub fn serialize_into(
                     st.arrays_in_progress.remove(&ptr);
                     return Err(iso.fatal("serialize(): output budget exceeded"));
                 }
-                write_key(out, k);
-                if let Some(rid) = a.reference(k) {
+                write_key(out, &k);
+                if let Some(rid) = a.reference(&k) {
                     if let Some(&first) = st.array_refs.get(&rid) {
                         out.extend_from_slice(format!("R:{first};").as_bytes());
                         continue;
@@ -136,36 +136,34 @@ pub fn serialize_into(
                     iso.throw_error("Exception", "Serialization of 'Closure' is not allowed")
                 );
             }
-            let props: Vec<(ArrayKey, PhpValue)> = if iso
-                .find_method(&class_lower, "__serialize")
-                .is_some()
-            {
-                match iso.call_method(id, "__serialize", Vec::new())? {
-                    PhpValue::Array(a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    _ => {
-                        return Err(iso.throw_error(
-                            "TypeError",
-                            &format!("{class}::__serialize() must return an array"),
-                        ));
+            let props: Vec<(ArrayKey, PhpValue)> =
+                if iso.find_method(&class_lower, "__serialize").is_some() {
+                    match iso.call_method(id, "__serialize", Vec::new())? {
+                        PhpValue::Array(a) => a.iter().map(|(k, v)| (k, v.clone())).collect(),
+                        _ => {
+                            return Err(iso.throw_error(
+                                "TypeError",
+                                &format!("{class}::__serialize() must return an array"),
+                            ));
+                        }
                     }
-                }
-            } else if iso.find_method(&class_lower, "__sleep").is_some() {
-                let names = iso.call_method(id, "__sleep", Vec::new())?;
-                let mut list = Vec::new();
-                if let PhpValue::Array(n) = names {
-                    for name in n.values() {
-                        let key = name.to_php_string();
-                        let val = iso.get_prop(id, &key);
-                        list.push((ArrayKey::Str(key.as_str().into()), val));
+                } else if iso.find_method(&class_lower, "__sleep").is_some() {
+                    let names = iso.call_method(id, "__sleep", Vec::new())?;
+                    let mut list = Vec::new();
+                    if let PhpValue::Array(n) = names {
+                        for name in n.values() {
+                            let key = name.to_php_string();
+                            let val = iso.get_prop(id, &key);
+                            list.push((ArrayKey::Str(key.as_str().into()), val));
+                        }
                     }
-                }
-                list
-            } else {
-                iso.wire_object_properties(id)
-                    .into_iter()
-                    .map(|(key, value)| (ArrayKey::from(key), value))
-                    .collect()
-            };
+                    list
+                } else {
+                    iso.wire_object_properties(id)
+                        .into_iter()
+                        .map(|(key, value)| (ArrayKey::from(key), value))
+                        .collect()
+                };
             // Hooks can grow the PHP heap; refresh the available output budget
             // at those boundaries while ordinary scalar traversal stays linear.
             if iso.find_method(&class_lower, "__serialize").is_some()

@@ -585,8 +585,7 @@ impl RequestIsolate {
                     named.clear();
                 }
                 if let Some(hint) = &p.type_hint {
-                    let entries: Vec<_> =
-                        rest.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let entries: Vec<_> = rest.iter().map(|(k, v)| (k, v.clone())).collect();
                     for (key, value) in entries {
                         let value = self.coerce_param(
                             value,
