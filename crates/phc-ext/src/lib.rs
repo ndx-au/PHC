@@ -41,7 +41,7 @@ pub mod xsl;
 pub mod yaml;
 pub mod zlib;
 
-use phc_value::{PhpArray, PhpValue, php_bytes, string_from_bytes};
+use phc_value::{PhpArray, PhpValue};
 use phc_vm::{CallContext, ExtensionRegistry, RequestIsolate, VmSignal};
 use std::sync::Arc;
 
@@ -160,8 +160,10 @@ pub(crate) fn arg_bytes(
     ctx: &CallContext,
     i: usize,
 ) -> Result<Vec<u8>, VmSignal> {
-    let s = arg_str(iso, ctx, i)?;
-    Ok(php_bytes(&s).into_owned())
+    if let Some(PhpValue::String(s)) = ctx.arg(i) {
+        return Ok(s.as_bytes().to_vec());
+    }
+    Ok(arg_str(iso, ctx, i)?.into_bytes())
 }
 
 pub(crate) fn arg_int(ctx: &CallContext, i: usize, default: i64) -> i64 {
@@ -210,11 +212,11 @@ pub(crate) fn arg_array(
 }
 
 pub(crate) fn str_val(s: impl AsRef<str>) -> PhpValue {
-    PhpValue::from_string(s)
+    PhpValue::from_string(s.as_ref())
 }
 
 pub(crate) fn bytes_val(b: &[u8]) -> PhpValue {
-    PhpValue::from_string(string_from_bytes(b))
+    PhpValue::from_string(b)
 }
 
 pub(crate) fn arr_val(a: PhpArray) -> PhpValue {

@@ -623,7 +623,9 @@ fn register_classes(reg: &mut ExtensionRegistry) {
         };
         let scope = match ctx.arg(2) {
             Some(PhpValue::Object(id)) => iso.arena.get(*id).map(|o| o.class_name.clone()),
-            Some(PhpValue::String(s)) => Some(s.trim_start_matches('\\').to_string()),
+            Some(PhpValue::String(s)) => {
+                Some(s.to_utf8_lossy().trim_start_matches('\\').to_string())
+            }
             _ => None,
         };
         Ok(iso
@@ -727,7 +729,7 @@ fn class_of_arg(iso: &mut RequestIsolate, v: &PhpValue) -> Result<Option<String>
     Ok(match v {
         PhpValue::Object(id) => Some(iso.object_class_lower(*id)),
         PhpValue::Closure(_) => Some("closure".into()),
-        PhpValue::String(s) => iso.ensure_class(s)?,
+        PhpValue::String(s) => iso.ensure_class(&s.to_utf8_lossy())?,
         _ => None,
     })
 }
@@ -1134,8 +1136,9 @@ fn extract(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let mut count = 0;
     for (k, v) in arr.iter() {
         let ArrayKey::Str(name) = k else { continue };
+        let Some(name) = name.as_str() else { continue };
         if name.is_empty()
-            || name.as_ref() == "this"
+            || name == "this"
             || !name
                 .chars()
                 .next()
@@ -1298,7 +1301,7 @@ pub fn var_dump_with(
             let _ = writeln!(out, "{pad}float({})", format_float_repr(*f));
         }
         PhpValue::String(s) => {
-            let _ = writeln!(out, "{pad}string({}) \"{s}\"", phc_value::php_strlen(s));
+            let _ = writeln!(out, "{pad}string({}) \"{s}\"", s.len());
         }
         PhpValue::Array(a) => {
             let _ = writeln!(out, "{pad}array({}) {{", a.len());
@@ -1463,7 +1466,7 @@ pub fn var_export_with(
                 out.push_str(&s);
             }
         }
-        PhpValue::String(s) => out.push_str(&export_str(s)),
+        PhpValue::String(s) => out.push_str(&export_str(&s.to_utf8_lossy())),
         PhpValue::Array(a) => {
             out.push_str("array (\n");
             for (k, item) in a.iter() {
@@ -1475,7 +1478,7 @@ pub fn var_export_with(
                         let _ = write!(out, "{pad}  {i} => ");
                     }
                     ArrayKey::Str(s) => {
-                        let _ = write!(out, "{pad}  {} => ", export_str(s));
+                        let _ = write!(out, "{pad}  {} => ", export_str(&s.to_utf8_lossy()));
                     }
                 }
                 if matches!(item, PhpValue::Array(_))

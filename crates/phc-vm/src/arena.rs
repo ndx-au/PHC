@@ -183,3 +183,6 @@ impl std::ops::DerefMut for ObjectArena {
 }
 pub type ClosureArena = SlotMap<ClosureId, PhpClosure>;
 pub type RefArena = SlotMap<RefId, PhpValue>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VarSlot>() == 16);

@@ -650,7 +650,7 @@ fn openssl_sign(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
             Some(StoredKey::EcP256Private { pkcs8_der, .. }) => Some(pkcs8_der.clone()),
             _ => None,
         },
-        Some(PhpValue::String(s)) => decode_pem(&s).map(|(_, d)| d),
+        Some(PhpValue::String(s)) => s.as_str().and_then(decode_pem).map(|(_, d)| d),
         _ => None,
     };
     let Some(pkcs8_der) = pkcs8_der else {
@@ -679,9 +679,10 @@ fn openssl_verify(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResu
             | Some(StoredKey::EcP256Public { pub_bytes }) => Some(pub_bytes.clone()),
             None => None,
         },
-        Some(PhpValue::String(s)) => {
-            decode_pem(&s).and_then(|(_, d)| extract_p256_pub_from_spki(&d))
-        }
+        Some(PhpValue::String(s)) => s
+            .as_str()
+            .and_then(decode_pem)
+            .and_then(|(_, d)| extract_p256_pub_from_spki(&d)),
         _ => None,
     };
     let Some(pub_bytes) = pub_bytes else {

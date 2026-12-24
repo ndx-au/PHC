@@ -89,6 +89,7 @@ impl RequestIsolate {
                 self.method_parameters(&self.object_class_lower(*id), "__invoke")
             }
             PhpValue::String(name) => {
+                let name = name.as_str()?;
                 if let Some((class, method)) = name.split_once("::") {
                     return self.method_parameters(&class.to_ascii_lowercase(), method);
                 }
@@ -108,7 +109,7 @@ impl RequestIsolate {
             PhpValue::Array(a) => {
                 let class = match a.get_int(0)? {
                     PhpValue::Object(id) => self.object_class_lower(*id),
-                    PhpValue::String(name) => name.to_ascii_lowercase(),
+                    PhpValue::String(name) => name.as_str()?.to_ascii_lowercase(),
                     _ => return None,
                 };
                 self.method_parameters(&class, &a.get_int(1)?.to_php_string())
@@ -288,7 +289,7 @@ impl RequestIsolate {
                     let param = params.and_then(|ps| match &key {
                         PhpValue::String(name) => ps
                             .iter()
-                            .find(|p| p.name == name.as_str())
+                            .find(|p| Some(p.name.as_str()) == name.as_str())
                             .or_else(|| ps.last().filter(|p| p.variadic)),
                         _ => ps
                             .get(positional.len())
@@ -836,6 +837,7 @@ impl RequestIsolate {
         {
             // A decimal numeric string selects float in an int|float union.
             if let PhpValue::String(text) = value
+                && let Some(text) = text.as_str()
                 && parts.iter().any(|p| p.eq_ignore_ascii_case("int"))
                 && parts.iter().any(|p| p.eq_ignore_ascii_case("float"))
                 && text.trim().parse::<i64>().is_err()
@@ -1022,6 +1024,7 @@ impl RequestIsolate {
         match callable {
             PhpValue::Closure(cid) => self.call_closure(*cid, positional, named),
             PhpValue::String(s) => {
+                let s = s.as_str().unwrap_or_default();
                 if let Some((class, method)) = s.split_once("::") {
                     let lower = self.resolve_class_name_to_lower(&format!(
                         "\\{}",
@@ -1055,6 +1058,7 @@ impl RequestIsolate {
                         self.call_closure_method(cid, &method, positional, named)
                     }
                     PhpValue::String(class) => {
+                        let class = class.as_str().unwrap_or_default();
                         let lowered = class.to_ascii_lowercase();
                         let forward = matches!(lowered.as_str(), "self" | "parent" | "static");
                         let lower = if forward {
@@ -1084,7 +1088,10 @@ impl RequestIsolate {
     /// Autoload class targets using their source spelling before checking them.
     pub fn prepare_callable(&mut self, value: &PhpValue) -> Result<bool, VmSignal> {
         let class = match value {
-            PhpValue::String(s) => s.split_once("::").map(|(c, _)| c.to_string()),
+            PhpValue::String(s) => s
+                .as_str()
+                .and_then(|s| s.split_once("::"))
+                .map(|(c, _)| c.to_string()),
             PhpValue::Array(a) if a.len() == 2 => match a.get_int(0) {
                 Some(PhpValue::String(c)) => Some(c.to_string()),
                 _ => None,
@@ -1148,11 +1155,11 @@ impl RequestIsolate {
     pub fn is_callable(&self, v: &PhpValue) -> bool {
         match v {
             PhpValue::Closure(id) => self.closures.get(*id).is_some(),
-            PhpValue::String(s) => match s.split_once("::") {
+            PhpValue::String(s) => match s.as_str().and_then(|s| s.split_once("::")) {
                 Some((c, m)) => {
                     self.callable_method(&c.trim_start_matches('\\').to_ascii_lowercase(), m, false)
                 }
-                None => self.function_exists(s),
+                None => s.as_str().is_some_and(|s| self.function_exists(s)),
             },
             PhpValue::Array(a) if a.len() == 2 => {
                 let Some(PhpValue::String(method)) = a.get_int(1) else {
@@ -1161,7 +1168,11 @@ impl RequestIsolate {
                 let (class, object) = match a.get_int(0) {
                     Some(PhpValue::Object(id)) => (self.object_class_lower(*id), true),
                     Some(PhpValue::String(c)) => {
-                        let lower = c.trim_start_matches('\\').to_ascii_lowercase();
+                        let lower = c
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim_start_matches('\\')
+                            .to_ascii_lowercase();
                         let class = match lower.as_str() {
                             "self" => self
                                 .frame()
@@ -1187,10 +1198,14 @@ impl RequestIsolate {
                         };
                         (class, false)
                     }
-                    Some(PhpValue::Closure(_)) => return method.eq_ignore_ascii_case("__invoke"),
+                    Some(PhpValue::Closure(_)) => {
+                        return method.as_bytes().eq_ignore_ascii_case(b"__invoke");
+                    }
                     _ => return false,
                 };
-                self.callable_method(&class, method, object)
+                method
+                    .as_str()
+                    .is_some_and(|m| self.callable_method(&class, m, object))
             }
             PhpValue::Object(id) => self
                 .find_method(&self.object_class_lower(*id), "__invoke")
@@ -1293,7 +1308,9 @@ impl RequestIsolate {
                 };
                 let scope = match positional.get(1) {
                     Some(PhpValue::Object(id)) => self.arena.get(*id).map(|o| o.class_name.clone()),
-                    Some(PhpValue::String(s)) => Some(s.trim_start_matches('\\').to_string()),
+                    Some(PhpValue::String(s)) => {
+                        Some(s.to_utf8_lossy().trim_start_matches('\\').to_string())
+                    }
                     _ => None,
                 };
                 let bound = self.rebind_closure(cid, new_this, scope);
@@ -1686,9 +1703,10 @@ impl RequestIsolate {
         match expr {
             Expr::Constant(name) => self.resolve_class_name_to_lower(name),
             other => match self.eval(other)? {
-                PhpValue::String(s) => {
-                    self.resolve_class_name_to_lower(&format!("\\{}", s.trim_start_matches('\\')))
-                }
+                PhpValue::String(s) => self.resolve_class_name_to_lower(&format!(
+                    "\\{}",
+                    s.to_utf8_lossy().trim_start_matches('\\')
+                )),
                 PhpValue::Object(id) => Ok(self.object_class_lower(id)),
                 PhpValue::Closure(_) => Ok("closure".into()),
                 _ => Err(self.throw_error("Error", "Cannot use value as class name")),

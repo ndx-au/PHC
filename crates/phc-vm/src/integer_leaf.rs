@@ -88,7 +88,7 @@ impl IntegerLeaf {
                     Instruction::Binary(op)
                 }
                 Op::Return if types == [false] => {
-                    let prop = class.properties.get(field?.as_str())?;
+                    let prop = class.properties.get(field?.as_str()?)?;
                     if prop.is_static
                         || prop.is_readonly
                         || prop.type_hint.as_deref() != Some("int")

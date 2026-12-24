@@ -157,16 +157,16 @@ impl RequestIsolate {
                 self.warn(msg)?;
                 v.clone()
             }
-            PhpValue::String(s) => match parse_numeric_prefix(s) {
+            PhpValue::String(s) => match parse_numeric_prefix(&s.to_utf8_lossy()) {
                 Some((n, true)) => self.increment_value(&n.to_value(), inc)?,
                 _ if inc => {
-                    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    if s.is_empty() || !s.as_bytes().iter().all(|b| b.is_ascii_alphanumeric()) {
                         self.deprecated("Increment on non-alphanumeric string is deprecated")?;
                     }
                     PhpValue::from_string(if s.is_empty() {
                         "1".into()
                     } else {
-                        crate::expr::perl_increment(s)
+                        crate::expr::perl_increment(&s.to_utf8_lossy())
                     })
                 }
                 _ if s.is_empty() => {
@@ -199,7 +199,7 @@ impl RequestIsolate {
             PhpValue::Bool(b) => Ok(Num::Int(i64::from(*b))),
             PhpValue::Int(i) => Ok(Num::Int(*i)),
             PhpValue::Float(f) => Ok(Num::Float(*f)),
-            PhpValue::String(s) => match parse_numeric_prefix(s) {
+            PhpValue::String(s) => match parse_numeric_prefix(&s.to_utf8_lossy()) {
                 Some((n, true)) => Ok(n),
                 Some((n, false)) => {
                     self.warn("A non-numeric value encountered")?;
@@ -365,13 +365,16 @@ impl RequestIsolate {
         }
         match (a, b) {
             (PhpValue::String(x), PhpValue::String(y)) => {
-                match (parse_numeric_prefix(x), parse_numeric_prefix(y)) {
+                match (
+                    x.as_str().and_then(parse_numeric_prefix),
+                    y.as_str().and_then(parse_numeric_prefix),
+                ) {
                     (Some((nx, true)), Some((ny, true))) => nx.compare(ny),
                     _ => x.as_bytes().cmp(y.as_bytes()),
                 }
             }
             (PhpValue::String(s), PhpValue::Int(_) | PhpValue::Float(_)) => {
-                match parse_numeric_prefix(s) {
+                match parse_numeric_prefix(&s.to_utf8_lossy()) {
                     Some((n, true)) => n.compare(match b {
                         PhpValue::Int(i) => Num::Int(*i),
                         _ => Num::Float(b.to_float()),
@@ -380,7 +383,7 @@ impl RequestIsolate {
                 }
             }
             (PhpValue::Int(_) | PhpValue::Float(_), PhpValue::String(s)) => {
-                match parse_numeric_prefix(s) {
+                match parse_numeric_prefix(&s.to_utf8_lossy()) {
                     Some((n, true)) => (match a {
                         PhpValue::Int(i) => Num::Int(*i),
                         _ => Num::Float(a.to_float()),

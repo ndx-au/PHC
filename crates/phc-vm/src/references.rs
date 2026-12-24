@@ -126,7 +126,7 @@ impl RequestIsolate {
                 if let Some(updated) = updated {
                     let unchanged = match (v, &updated) {
                         (PhpValue::Array(a), PhpValue::Array(b)) => Arc::ptr_eq(a, b),
-                        (PhpValue::String(a), PhpValue::String(b)) => Arc::ptr_eq(a, b),
+                        (PhpValue::String(a), PhpValue::String(b)) => a == b,
                         (PhpValue::Int(a), PhpValue::Int(b)) => a == b,
                         (PhpValue::Null, PhpValue::Null) => true,
                         _ => false,

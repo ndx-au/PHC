@@ -1221,7 +1221,7 @@ fn this(iso: &mut RequestIsolate, this: Option<ObjectId>) -> Result<ObjectId, Vm
 fn zone_from_arg(iso: &mut RequestIsolate, v: Option<&PhpValue>) -> Option<Zone> {
     match v {
         Some(PhpValue::Object(id)) => Zone::parse(&iso.get_prop(*id, P_TZ).to_php_string()),
-        Some(PhpValue::String(s)) => Zone::parse(s),
+        Some(PhpValue::String(s)) => Zone::parse(&s.to_utf8_lossy()),
         _ => None,
     }
 }

@@ -11,7 +11,7 @@ use crate::pdo_driver::{
 };
 use crate::{NativeResult, arg_int, arg_str, arr_val, bytes_val, str_val};
 use indexmap::IndexMap;
-use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, ResourceId, php_bytes};
+use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, ResourceId};
 use phc_vm::{CallContext, ClassDef, ExtensionRegistry, PhpResource, RequestIsolate, VmSignal};
 use std::any::Any;
 
@@ -850,8 +850,8 @@ fn to_param(iso: &mut RequestIsolate, v: &PhpValue, ty: i64) -> Result<ParamVal,
         PhpValue::Bool(b) => ParamVal::Bool(*b),
         PhpValue::Int(i) => ParamVal::Int(*i),
         PhpValue::Float(f) => ParamVal::Float(*f),
-        PhpValue::String(s) => ParamVal::Bytes(php_bytes(s).into_owned()),
-        other => ParamVal::Bytes(php_bytes(&iso.to_str(other)?).into_owned()),
+        PhpValue::String(s) => ParamVal::Bytes(s.as_bytes().to_vec()),
+        other => ParamVal::Bytes(iso.to_bytes_string(other)?.into_bytes()),
     })
 }
 
@@ -945,7 +945,9 @@ fn stmt_execute(
             for (k, v) in a.iter() {
                 let key = match k {
                     ArrayKey::Int(i) => BindKey::Pos((*i).max(0) as usize),
-                    ArrayKey::Str(s) => BindKey::Name(s.trim_start_matches(':').to_string()),
+                    ArrayKey::Str(s) => {
+                        BindKey::Name(s.to_utf8_lossy().trim_start_matches(':').to_string())
+                    }
                 };
                 input.insert(key, (v.clone(), PARAM_STR));
             }

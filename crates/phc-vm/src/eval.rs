@@ -751,7 +751,7 @@ impl RequestIsolate {
                 let Some(ArrayKey::Int(index)) = key else {
                     return Err(self.throw_error("TypeError", "Invalid string offset"));
                 };
-                let mut bytes = phc_value::php_bytes(&s).into_owned();
+                let mut bytes = s.into_bytes();
                 let pos = if *index < 0 {
                     bytes.len() as i64 + index
                 } else {
@@ -761,8 +761,8 @@ impl RequestIsolate {
                     self.warn(&format!("Illegal string offset {index}"))?;
                     return Ok(());
                 };
-                let replacement = value.to_php_string();
-                let replacement = phc_value::php_bytes(&replacement);
+                let replacement = self.to_bytes_string(&value)?;
+                let replacement = replacement.as_bytes();
                 let Some(&first) = replacement.first() else {
                     return Err(self
                         .throw_error("Error", "Cannot assign an empty string to a string offset"));
@@ -780,7 +780,7 @@ impl RequestIsolate {
                 bytes[pos] = first;
                 return self.write_path(
                     &parent,
-                    PhpValue::from_string(phc_value::string_from_bytes(&bytes)),
+                    PhpValue::String(phc_value::PhpString::from_vec(bytes)),
                 );
             }
         }

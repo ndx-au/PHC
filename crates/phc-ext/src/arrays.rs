@@ -261,6 +261,7 @@ fn array_change_key_case(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nat
             ArrayKey::Int(i) => ArrayKey::Int(*i),
             ArrayKey::Str(s) => {
                 let folded: String = s
+                    .to_utf8_lossy()
                     .chars()
                     .map(|c| {
                         if upper {
@@ -788,7 +789,7 @@ fn array_sum(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     for v in a.values() {
         let n = match v {
             PhpValue::Array(_) | PhpValue::Object(_) => continue,
-            PhpValue::String(s) => match phc_vm::ops::parse_numeric_prefix(s) {
+            PhpValue::String(s) => match phc_vm::ops::parse_numeric_prefix(&s.to_utf8_lossy()) {
                 Some((n, _)) => n.to_value(),
                 None => PhpValue::Int(0),
             },
@@ -804,7 +805,7 @@ fn array_product(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
     let mut acc = PhpValue::Int(1);
     for v in a.values() {
         let n = match v {
-            PhpValue::String(s) => match phc_vm::ops::parse_numeric_prefix(s) {
+            PhpValue::String(s) => match phc_vm::ops::parse_numeric_prefix(&s.to_utf8_lossy()) {
                 Some((n, _)) => n.to_value(),
                 None => PhpValue::Int(0),
             },

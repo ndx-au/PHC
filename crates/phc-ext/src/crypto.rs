@@ -391,7 +391,7 @@ fn parse_algo(iso: &mut RequestIsolate, v: &PhpValue) -> Result<Algo, VmSignal> 
         PhpValue::Int(1) => Ok(Algo::Bcrypt),
         PhpValue::Int(2) => Ok(Algo::Argon2i),
         PhpValue::Int(3) => Ok(Algo::Argon2id),
-        PhpValue::String(s) => match s.as_str() {
+        PhpValue::String(s) => match s.as_str().unwrap_or_default() {
             "2y" | "1" => Ok(Algo::Bcrypt),
             "argon2i" => Ok(Algo::Argon2i),
             "argon2id" => Ok(Algo::Argon2id),

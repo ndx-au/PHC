@@ -614,7 +614,12 @@ fn allocate(iso: &mut RequestIsolate, ctx: &CallContext, alpha: bool) -> NativeR
             && (ctx.strict_types
                 || match arg {
                     PhpValue::Bool(_) | PhpValue::Float(_) | PhpValue::Null => false,
-                    PhpValue::String(s) => !s.trim().parse::<f64>().is_ok_and(f64::is_finite),
+                    PhpValue::String(s) => !s
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(f64::is_finite),
                     _ => true,
                 })
         {

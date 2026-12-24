@@ -631,12 +631,12 @@ fn data_bytes(iso: &mut RequestIsolate, v: &PhpValue) -> Result<Vec<u8>, VmSigna
         PhpValue::Array(a) => {
             let mut out = Vec::new();
             for item in a.values() {
-                out.extend_from_slice(&php_bytes(&iso.to_str(item)?));
+                out.extend_from_slice(iso.to_bytes_string(item)?.as_bytes());
             }
             out
         }
         PhpValue::Resource(id) => read_all(iso, *id),
-        other => php_bytes(&iso.to_str(other)?).into_owned(),
+        other => iso.to_bytes_string(other)?.into_bytes(),
     })
 }
 
@@ -695,7 +695,7 @@ fn file(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let PhpValue::String(s) = content else {
         return Ok(content);
     };
-    let bytes = php_bytes(&s).into_owned();
+    let bytes = s.into_bytes();
     let mut lines = Vec::new();
     let mut start = 0;
     for (i, b) in bytes.iter().enumerate() {
@@ -727,7 +727,7 @@ fn readfile(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let mut sub = CallContext::new(vec![ctx.arg_or_null(0)], ctx.strict_types, ctx.line);
     match file_get_contents(iso, &mut sub)? {
         PhpValue::String(s) => {
-            let b = php_bytes(&s).into_owned();
+            let b = s.into_bytes();
             iso.output.write_bytes(&b);
             Ok(PhpValue::Int(b.len() as i64))
         }
@@ -785,7 +785,7 @@ pub fn open_stream(
                 return match crate::net::fetch_url_contents(iso, raw)? {
                     PhpValue::String(s) => Ok(Some(Stream {
                         kind: StreamKind::Memory {
-                            buf: php_bytes(&s).into_owned(),
+                            buf: s.into_bytes(),
                             pos: 0,
                         },
                         eof: false,
@@ -1119,7 +1119,7 @@ fn read_stream(
     if let Some(object) = user_obj {
         let n = PhpValue::Int(max as i64);
         let v = iso.call_method(object, "stream_read", vec![n]).ok()?;
-        let bytes = php_bytes(&v.to_php_string()).into_owned();
+        let bytes = iso.to_bytes_string(&v).ok()?.into_bytes();
         return Some(if line {
             match bytes.iter().position(|&b| b == b'\n') {
                 Some(i) => bytes[..=i].to_vec(),
@@ -1575,7 +1575,7 @@ fn fputcsv(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     };
     let mut cols = Vec::new();
     for v in fields.values() {
-        cols.push(php_bytes(&iso.to_str(v)?).into_owned());
+        cols.push(iso.to_bytes_string(v)?.into_bytes());
     }
     let line = csv_line(&cols, sep, enc, &eol);
     iso.check_budget(line.len().saturating_mul(2))?;

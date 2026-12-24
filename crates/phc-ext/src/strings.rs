@@ -392,8 +392,7 @@ fn replace_bytes(
 }
 
 fn to_bytes_value(iso: &mut RequestIsolate, v: &PhpValue) -> Result<Vec<u8>, VmSignal> {
-    let s = iso.to_str(v)?;
-    Ok(php_bytes(&s).into_owned())
+    Ok(iso.to_bytes_string(v)?.into_bytes())
 }
 
 fn str_replace_one(
@@ -1174,6 +1173,7 @@ fn strip_tags(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
             .map(|v| v.to_php_string().to_ascii_lowercase())
             .collect(),
         Some(PhpValue::String(t)) => t
+            .to_utf8_lossy()
             .split('>')
             .filter_map(|p| p.strip_prefix('<'))
             .map(|p| p.to_ascii_lowercase())
@@ -2072,7 +2072,7 @@ fn identity(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 
 fn ctype(ctx: &CallContext, f: fn(u8) -> bool) -> NativeResult {
     Ok(PhpValue::Bool(match ctx.arg(0) {
-        Some(PhpValue::String(s)) => !s.is_empty() && s.bytes().all(f),
+        Some(PhpValue::String(s)) => !s.is_empty() && s.as_bytes().iter().copied().all(f),
         Some(PhpValue::Int(i)) if (-128..=255).contains(i) => {
             let c = if *i < 0 { (*i + 256) as u8 } else { *i as u8 };
             f(c)
@@ -2153,7 +2153,7 @@ fn is_scalar(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 fn is_numeric(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     Ok(PhpValue::Bool(match ctx.arg(0) {
         Some(PhpValue::Int(_) | PhpValue::Float(_)) => true,
-        Some(PhpValue::String(s)) => phc_vm::ops::is_numeric_str(s),
+        Some(PhpValue::String(s)) => s.as_str().is_some_and(phc_vm::ops::is_numeric_str),
         _ => false,
     }))
 }
@@ -2169,7 +2169,7 @@ fn intval(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     if base != 10
         && let Some(PhpValue::String(s)) = ctx.arg(0)
     {
-        let t = s.trim();
+        let t = s.as_str().unwrap_or_default().trim();
         let (neg, t) = match t.strip_prefix('-') {
             Some(r) => (true, r),
             None => (false, t.strip_prefix('+').unwrap_or(t)),

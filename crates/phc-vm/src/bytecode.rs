@@ -33,6 +33,11 @@ pub enum Op {
     StoreLocal(u16),
     /// Pops top of stack and stores into local slot (statement assignment).
     StoreLocalPop(u16),
+    /// Append the evaluated RHS to the current local, optionally yielding the result.
+    ConcatLocal {
+        slot: u16,
+        keep: bool,
+    },
     /// In-place `++$x` / `$x++` when the expression result is discarded.
     IncLocal(u16),
     /// In-place `--$x` / `$x--` when the expression result is discarded.
@@ -249,7 +254,7 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
                 }
                 (0, 1, true, None)
             }
-            Op::StoreLocal(slot) => {
+            Op::StoreLocal(slot) | Op::ConcatLocal { slot, keep: true } => {
                 if usize::from(slot) >= local_count {
                     return Err(VerifyError::LocalOutOfBounds {
                         pc,
@@ -259,7 +264,7 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
                 }
                 (1, 1, true, None)
             }
-            Op::StoreLocalPop(slot) => {
+            Op::StoreLocalPop(slot) | Op::ConcatLocal { slot, keep: false } => {
                 if usize::from(slot) >= local_count {
                     return Err(VerifyError::LocalOutOfBounds {
                         pc,
@@ -719,10 +724,15 @@ impl Compiler {
                 };
                 if let Expr::Variable(name) = target.as_ref() {
                     let slot = self.intern_local(name)?;
-                    self.emit(Op::LoadLocal(slot))?;
-                    self.compile_expr(value)?;
-                    self.emit(bin_op)?;
-                    self.emit(Op::StoreLocalPop(slot))?;
+                    if *op == AssignOp::ConcatAssign {
+                        self.compile_expr(value)?;
+                        self.emit(Op::ConcatLocal { slot, keep: false })?;
+                    } else {
+                        self.emit(Op::LoadLocal(slot))?;
+                        self.compile_expr(value)?;
+                        self.emit(bin_op)?;
+                        self.emit(Op::StoreLocalPop(slot))?;
+                    }
                     return Ok(());
                 }
                 Err(CompileError::Unsupported("non-local compound assignment"))
@@ -780,7 +790,7 @@ impl Compiler {
                 Ok(())
             }
             Expr::String(s) => {
-                let idx = self.add_const(PhpValue::from_string(s))?;
+                let idx = self.add_const(PhpValue::from_string(phc_value::php_bytes(s)))?;
                 self.emit(Op::PushConst(idx))?;
                 Ok(())
             }
@@ -798,7 +808,7 @@ impl Compiler {
                     return Err(CompileError::Unsupported("dynamic property"));
                 };
                 self.compile_expr(target)?;
-                let index = self.add_const(PhpValue::from_string(name))?;
+                let index = self.add_const(PhpValue::from_string(name.as_bytes()))?;
                 self.emit(Op::GetProperty(index))?;
                 Ok(())
             }
@@ -825,7 +835,7 @@ impl Compiler {
                 }
                 let argc = u16::try_from(args.len())
                     .map_err(|_| CompileError::Unsupported("argument count"))?;
-                let name_const = self.add_const(PhpValue::from_string(name))?;
+                let name_const = self.add_const(PhpValue::from_string(name.as_bytes()))?;
                 self.emit(Op::CallMethod {
                     receiver,
                     name_const,
@@ -979,7 +989,7 @@ impl Compiler {
                 {
                     self.compile_expr(receiver)?;
                     self.compile_expr(value)?;
-                    let index = self.add_const(PhpValue::from_string(name))?;
+                    let index = self.add_const(PhpValue::from_string(name.as_bytes()))?;
                     self.emit(Op::SetProperty(index))?;
                     return Ok(());
                 }
@@ -995,10 +1005,15 @@ impl Compiler {
                 let Some(bin_op) = compound_assign_op(*op) else {
                     return Err(CompileError::Unsupported("assign op"));
                 };
-                self.emit(Op::LoadLocal(slot))?;
-                self.compile_expr(value)?;
-                self.emit(bin_op)?;
-                self.emit(Op::StoreLocal(slot))?;
+                if *op == AssignOp::ConcatAssign {
+                    self.compile_expr(value)?;
+                    self.emit(Op::ConcatLocal { slot, keep: true })?;
+                } else {
+                    self.emit(Op::LoadLocal(slot))?;
+                    self.compile_expr(value)?;
+                    self.emit(bin_op)?;
+                    self.emit(Op::StoreLocal(slot))?;
+                }
                 Ok(())
             }
             Expr::Ternary {

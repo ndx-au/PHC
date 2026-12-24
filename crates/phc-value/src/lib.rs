@@ -1,5 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod string;
+pub use string::PhpString;
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<PhpString>() == 16);
+    assert!(std::mem::size_of::<PhpValue>() == 16);
+    assert!(std::mem::size_of::<ArrayKey>() == 16);
+};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use slotmap::new_key_type;
@@ -152,7 +160,7 @@ pub enum TypeError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArrayKey {
     Int(i64),
-    Str(Arc<str>),
+    Str(PhpString),
 }
 
 impl ArrayKey {
@@ -160,28 +168,32 @@ impl ArrayKey {
         if let Some(int_key) = parse_canonical_php_int_key(s) {
             ArrayKey::Int(int_key)
         } else {
-            ArrayKey::Str(Arc::from(s))
+            ArrayKey::Str(PhpString::from(s))
         }
     }
 
     pub fn from_value(val: &PhpValue) -> Self {
         match val {
-            PhpValue::Null => ArrayKey::Str(Arc::from("")),
+            PhpValue::Null => ArrayKey::Str(PhpString::from("")),
             PhpValue::Bool(b) => ArrayKey::Int(if *b { 1 } else { 0 }),
             PhpValue::Int(i) => ArrayKey::Int(*i),
             PhpValue::Float(f) => ArrayKey::Int(*f as i64),
-            PhpValue::String(s) => Self::from_str_canonical(s),
+            PhpValue::String(s) => s
+                .as_str()
+                .and_then(parse_canonical_php_int_key)
+                .map(Self::Int)
+                .unwrap_or_else(|| Self::Str(s.clone())),
             PhpValue::Array(_)
             | PhpValue::Object(_)
             | PhpValue::Closure(_)
-            | PhpValue::Resource(_) => ArrayKey::Str(Arc::from(val.to_php_string())),
+            | PhpValue::Resource(_) => ArrayKey::Str(PhpString::from(val.to_php_string())),
         }
     }
 
     pub fn to_php_value(&self) -> PhpValue {
         match self {
             ArrayKey::Int(i) => PhpValue::Int(*i),
-            ArrayKey::Str(s) => PhpValue::from_string(s),
+            ArrayKey::Str(s) => PhpValue::String(s.clone()),
         }
     }
 }
@@ -524,7 +536,7 @@ pub enum PhpValue {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(Arc<String>),
+    String(PhpString),
     Array(Arc<PhpArray>),
     #[serde(skip)]
     Object(ObjectId),
@@ -541,8 +553,8 @@ impl PartialEq for PhpValue {
 }
 
 impl PhpValue {
-    pub fn from_string(s: impl AsRef<str>) -> Self {
-        PhpValue::String(Arc::new(s.as_ref().to_owned()))
+    pub fn from_string(s: impl AsRef<[u8]>) -> Self {
+        PhpValue::String(PhpString::from_bytes(s.as_ref()))
     }
 
     pub fn from_array(arr: PhpArray) -> Self {
@@ -590,7 +602,7 @@ impl PhpValue {
             PhpValue::Bool(b) => *b,
             PhpValue::Int(i) => *i != 0,
             PhpValue::Float(f) => *f != 0.0 && !f.is_nan(),
-            PhpValue::String(s) => !s.is_empty() && s.as_ref() != "0",
+            PhpValue::String(s) => !s.is_empty() && s.as_bytes() != b"0",
             PhpValue::Array(arr) => !arr.is_empty(),
             PhpValue::Object(_) | PhpValue::Closure(_) | PhpValue::Resource(_) => true,
         }
@@ -610,7 +622,7 @@ impl PhpValue {
             PhpValue::Bool(b) => i64::from(*b),
             PhpValue::Int(i) => *i,
             PhpValue::Float(f) => *f as i64,
-            PhpValue::String(s) => parse_leading_int(s),
+            PhpValue::String(s) => parse_leading_int(&s.to_utf8_lossy()),
             PhpValue::Array(a) => i64::from(!a.is_empty()),
             PhpValue::Object(_) | PhpValue::Closure(_) | PhpValue::Resource(_) => 1,
         }
@@ -628,7 +640,7 @@ impl PhpValue {
             }
             PhpValue::Int(i) => *i as f64,
             PhpValue::Float(f) => *f,
-            PhpValue::String(s) => parse_leading_float(s),
+            PhpValue::String(s) => parse_leading_float(&s.to_utf8_lossy()),
             PhpValue::Array(a) => {
                 if a.is_empty() {
                     0.0
@@ -707,7 +719,11 @@ impl PhpValue {
             (PhpValue::Int(a), PhpValue::Float(b)) => (*a as f64) == *b,
             (PhpValue::Float(a), PhpValue::Int(b)) => *a == (*b as f64),
             (PhpValue::String(a), PhpValue::String(b)) => {
-                if let Some(order) = numeric_string_compare(a, b) {
+                if let Some(order) = a
+                    .as_str()
+                    .zip(b.as_str())
+                    .and_then(|(a, b)| numeric_string_compare(a, b))
+                {
                     order == Ordering::Equal
                 } else {
                     a == b
@@ -715,9 +731,9 @@ impl PhpValue {
             }
             (PhpValue::Int(a), PhpValue::String(s)) | (PhpValue::String(s), PhpValue::Int(a)) => {
                 // PHP 8.0+: 0 == "foo" is FALSE; numeric string compared numerically
-                if let Ok(integer) = s.trim().parse::<i64>() {
+                if let Ok(integer) = s.as_str().unwrap_or_default().trim().parse::<i64>() {
                     *a == integer
-                } else if let Some(ns) = parse_strict_numeric(s) {
+                } else if let Some(ns) = s.as_str().and_then(parse_strict_numeric) {
                     (*a as f64) == ns
                 } else {
                     false
@@ -725,7 +741,7 @@ impl PhpValue {
             }
             (PhpValue::Float(a), PhpValue::String(s))
             | (PhpValue::String(s), PhpValue::Float(a)) => {
-                if let Some(ns) = parse_strict_numeric(s) {
+                if let Some(ns) = s.as_str().and_then(parse_strict_numeric) {
                     *a == ns
                 } else {
                     false
@@ -758,7 +774,11 @@ impl PhpValue {
             (PhpValue::Int(a), PhpValue::Float(b)) => (*a as f64).partial_cmp(b),
             (PhpValue::Float(a), PhpValue::Int(b)) => a.partial_cmp(&(*b as f64)),
             (PhpValue::String(a), PhpValue::String(b)) => {
-                if let Some(order) = numeric_string_compare(a, b) {
+                if let Some(order) = a
+                    .as_str()
+                    .zip(b.as_str())
+                    .and_then(|(a, b)| numeric_string_compare(a, b))
+                {
                     Some(order)
                 } else {
                     Some(a.cmp(b))
@@ -852,9 +872,9 @@ impl PhpValue {
                 PhpValue::Float(f) if !strict => Ok(PhpValue::Int(*f as i64)),
                 PhpValue::Bool(b) if !strict => Ok(PhpValue::Int(i64::from(*b))),
                 PhpValue::String(s) if !strict => {
-                    if let Ok(i) = s.trim().parse::<i64>() {
+                    if let Ok(i) = s.as_str().unwrap_or_default().trim().parse::<i64>() {
                         Ok(PhpValue::Int(i))
-                    } else if let Ok(f) = s.trim().parse::<f64>() {
+                    } else if let Ok(f) = s.as_str().unwrap_or_default().trim().parse::<f64>() {
                         Ok(PhpValue::Int(f as i64))
                     } else {
                         Err(TypeError::InvalidCoercion {
@@ -873,7 +893,7 @@ impl PhpValue {
                 PhpValue::Int(i) => Ok(PhpValue::Float(*i as f64)), // Int -> Float allowed even in strict_types=1!
                 PhpValue::Bool(b) if !strict => Ok(PhpValue::Float(if *b { 1.0 } else { 0.0 })),
                 PhpValue::String(s) if !strict => {
-                    if let Ok(f) = s.trim().parse::<f64>() {
+                    if let Ok(f) = s.as_str().unwrap_or_default().trim().parse::<f64>() {
                         Ok(PhpValue::Float(f))
                     } else {
                         Err(TypeError::InvalidCoercion {

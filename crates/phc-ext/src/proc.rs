@@ -137,7 +137,7 @@ fn proc_open(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     for (k, v) in spec.iter() {
         let fd = match k {
             ArrayKey::Int(n) => *n,
-            ArrayKey::Str(s) => s.parse::<i64>().unwrap_or(-1),
+            ArrayKey::Str(s) => s.as_str().unwrap_or_default().parse::<i64>().unwrap_or(-1),
         };
         if let PhpValue::Array(desc) = v {
             let kind = desc.get(&ArrayKey::Int(0)).map(PhpValue::to_php_string);
@@ -164,7 +164,10 @@ fn proc_open(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     if let Some(PhpValue::String(cwd)) = ctx.arg(3)
         && !cwd.is_empty()
     {
-        cmd.current_dir(cwd.as_ref());
+        cmd.current_dir(
+            cwd.as_str()
+                .ok_or_else(|| iso.throw_error("ValueError", "Invalid working directory"))?,
+        );
     }
     if let Some(PhpValue::Array(env)) = ctx.arg(4) {
         cmd.env_clear();

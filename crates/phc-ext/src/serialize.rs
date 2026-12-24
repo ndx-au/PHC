@@ -24,10 +24,10 @@ fn float_repr(f: f64) -> String {
     }
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
-    let b = php_bytes(s);
+fn write_str(out: &mut Vec<u8>, s: &phc_value::PhpString) {
+    let b = s.as_bytes();
     out.extend_from_slice(format!("s:{}:\"", b.len()).as_bytes());
-    out.extend_from_slice(&b);
+    out.extend_from_slice(b);
     out.extend_from_slice(b"\";");
 }
 
@@ -442,7 +442,7 @@ impl<'a> Parser<'a> {
         self.values.truncate(save);
         Ok(match k {
             Some(PhpValue::Int(i)) => Some(ArrayKey::Int(i)),
-            Some(PhpValue::String(s)) => Some(ArrayKey::from_str_canonical(&s)),
+            Some(PhpValue::String(s)) => Some(ArrayKey::from_value(&PhpValue::String(s))),
             _ => None,
         })
     }

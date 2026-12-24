@@ -79,8 +79,8 @@ impl RequestIsolate {
             Stmt::Echo(exprs) => {
                 for e in exprs {
                     let v = self.eval(e)?;
-                    let s = self.to_str(&v)?;
-                    self.echo(&s);
+                    let s = self.to_bytes_string(&v)?;
+                    self.output.write_bytes(s.as_bytes());
                 }
                 Ok(())
             }
@@ -1069,7 +1069,7 @@ fn simple_literal(expr: &Expr) -> Option<PhpValue> {
         Expr::Null => Some(PhpValue::Null),
         Expr::Bool(b) => Some(PhpValue::Bool(*b)),
         Expr::Int(i) => Some(PhpValue::Int(*i)),
-        Expr::String(s) => Some(PhpValue::from_string(s)),
+        Expr::String(s) => Some(PhpValue::from_string(phc_value::php_bytes(s))),
         Expr::Float(f) => f.parse::<f64>().ok().map(PhpValue::Float),
         Expr::ArrayLiteral(items) if items.is_empty() => Some(PhpValue::empty_array()),
         _ => None,

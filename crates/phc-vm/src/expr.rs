@@ -23,14 +23,14 @@ impl RequestIsolate {
             Expr::Bool(b) => Ok(PhpValue::Bool(*b)),
             Expr::Int(i) => Ok(PhpValue::Int(*i)),
             Expr::Float(f) => Ok(PhpValue::Float(f.parse::<f64>().unwrap_or(0.0))),
-            Expr::String(s) => Ok(PhpValue::from_string(s)),
+            Expr::String(s) => Ok(PhpValue::from_string(phc_value::php_bytes(s))),
             Expr::InterpolatedString(parts) => {
-                let mut out = String::new();
+                let mut out = phc_value::PhpString::empty();
                 for p in parts {
                     let v = self.eval(p)?;
-                    out.push_str(&self.to_str(&v)?);
+                    out.push_bytes(self.to_bytes_string(&v)?.as_bytes());
                 }
-                Ok(PhpValue::from_string(out))
+                Ok(PhpValue::String(out))
             }
             Expr::MagicConst(m) => Ok(self.magic_const(*m)),
             Expr::Constant(name) => self.lookup_constant(name),
@@ -242,8 +242,8 @@ impl RequestIsolate {
             }
             Expr::Print(inner) => {
                 let v = self.eval(inner)?;
-                let s = self.to_str(&v)?;
-                self.echo(&s);
+                let s = self.to_bytes_string(&v)?;
+                self.output.write_bytes(s.as_bytes());
                 Ok(PhpValue::Int(1))
             }
             Expr::Exit(arg) => {
@@ -253,8 +253,8 @@ impl RequestIsolate {
                 match self.eval(arg)? {
                     PhpValue::Int(code) => Err(VmSignal::Exit(code as i32)),
                     other => {
-                        let s = self.to_str(&other)?;
-                        self.echo(&s);
+                        let s = self.to_bytes_string(&other)?;
+                        self.output.write_bytes(s.as_bytes());
                         Err(VmSignal::Exit(0))
                     }
                 }
@@ -799,7 +799,7 @@ impl RequestIsolate {
             }
             PhpValue::String(s) => {
                 if let PhpValue::String(ks) = key
-                    && !crate::ops::is_numeric_str(ks)
+                    && !ks.as_str().is_some_and(crate::ops::is_numeric_str)
                 {
                     return Err(self.throw_error(
                         "TypeError",
@@ -991,7 +991,7 @@ impl RequestIsolate {
     pub fn cast(&mut self, kind: CastKind, v: PhpValue) -> Result<PhpValue, VmSignal> {
         Ok(match kind {
             CastKind::Int => PhpValue::Int(match &v {
-                PhpValue::String(s) => crate::ops::parse_numeric_prefix(s)
+                PhpValue::String(s) => crate::ops::parse_numeric_prefix(&s.to_utf8_lossy())
                     .map(|(n, _)| match n {
                         crate::ops::Num::Int(i) => i,
                         crate::ops::Num::Float(f) => f as i64,
@@ -1001,12 +1001,12 @@ impl RequestIsolate {
                 other => other.to_int(),
             }),
             CastKind::Float => PhpValue::Float(match &v {
-                PhpValue::String(s) => crate::ops::parse_numeric_prefix(s)
+                PhpValue::String(s) => crate::ops::parse_numeric_prefix(&s.to_utf8_lossy())
                     .map(|(n, _)| n.as_f64())
                     .unwrap_or(0.0),
                 other => other.to_float(),
             }),
-            CastKind::String => PhpValue::from_string(self.to_str(&v)?),
+            CastKind::String => PhpValue::String(self.to_bytes_string(&v)?),
             CastKind::Bool => PhpValue::Bool(v.is_truthy()),
             CastKind::Array => match v {
                 PhpValue::Null => PhpValue::empty_array(),
@@ -1069,7 +1069,10 @@ impl RequestIsolate {
                 let target = match right {
                     Expr::Constant(name) => self.instanceof_target(name)?,
                     other => match self.eval(other)? {
-                        PhpValue::String(s) => s.trim_start_matches('\\').to_ascii_lowercase(),
+                        PhpValue::String(s) => s
+                            .to_utf8_lossy()
+                            .trim_start_matches('\\')
+                            .to_ascii_lowercase(),
                         PhpValue::Object(id) => self.object_class_lower(id),
                         _ => {
                             return Err(self.throw_error(
@@ -1104,9 +1107,9 @@ impl RequestIsolate {
     ) -> Result<PhpValue, VmSignal> {
         Ok(match op {
             BinaryOp::Concat => {
-                let mut s = self.to_str(l)?;
-                s.push_str(&self.to_str(r)?);
-                PhpValue::from_string(s)
+                let mut s = self.to_bytes_string(l)?;
+                s.push_bytes(self.to_bytes_string(r)?.as_bytes());
+                PhpValue::String(s)
             }
             BinaryOp::Eq => PhpValue::Bool(self.loose_equals(l, r)),
             BinaryOp::NotEq => PhpValue::Bool(!self.loose_equals(l, r)),
@@ -1156,6 +1159,11 @@ impl RequestIsolate {
             }
             compound => {
                 let path = self.resolve_lpath(target)?;
+                let suffix = if matches!(compound, AssignOp::ConcatAssign) {
+                    Some(self.eval(value)?)
+                } else {
+                    None
+                };
                 let current = match self.read_path(&path) {
                     Some(v) => v,
                     None => {
@@ -1171,25 +1179,21 @@ impl RequestIsolate {
                         PhpValue::Null
                     }
                 };
-                let rhs = self.eval(value)?;
-                // RHS evaluation may have rebound the target. Only reuse the
-                // buffer if the frame still holds the original string.
+                let rhs = match suffix {
+                    Some(v) => v,
+                    None => self.eval(value)?,
+                };
                 if matches!(compound, AssignOp::ConcatAssign)
                     && path.dims.is_empty()
                     && let LBase::Var(name) = &path.base
-                    && let (PhpValue::String(old), PhpValue::String(suffix)) = (&current, &rhs)
+                    && let (PhpValue::String(_), PhpValue::String(suffix)) = (&current, &rhs)
                     && let Some(VarSlot::Value(PhpValue::String(buf))) =
                         self.frame_mut().vars.get_mut(name)
-                    && Arc::ptr_eq(old, buf)
                 {
                     drop(current);
-                    let copied = if Arc::strong_count(buf) > 1 {
-                        buf.len()
-                    } else {
-                        0
-                    };
-                    Arc::make_mut(buf).push_str(suffix);
-                    let result = PhpValue::String(Arc::clone(buf));
+                    let copied = if buf.is_shared() { buf.len() } else { 0 };
+                    buf.push_bytes(suffix.as_bytes());
+                    let result = PhpValue::String(buf.clone());
                     self.record_alloc(copied + suffix.len());
                     return Ok(result);
                 }
@@ -1235,7 +1239,12 @@ impl RequestIsolate {
             return self.eval(body);
         }
         let shown = match &s {
-            PhpValue::String(st) => format!("'{}'", st.replace('\\', "\\\\").replace('\'', "\\'")),
+            PhpValue::String(st) => format!(
+                "'{}'",
+                st.to_utf8_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'")
+            ),
             PhpValue::Object(_) | PhpValue::Closure(_) => "of type object".to_string(),
             PhpValue::Array(_) => "of type array".to_string(),
             PhpValue::Bool(b) => {
@@ -1313,7 +1322,7 @@ impl RequestIsolate {
         };
         let params = self.callable_parameters(&callable);
         let name = match &callable {
-            PhpValue::String(s) => Some(s.as_str()),
+            PhpValue::String(s) => s.as_str(),
             _ => None,
         };
         let (pos, named, paths) =
@@ -1563,13 +1572,19 @@ impl RequestIsolate {
 
     /// String conversion for echo/concatenation, invoking `__toString` on objects.
     pub fn to_str(&mut self, v: &PhpValue) -> Result<String, VmSignal> {
+        Ok(self.to_bytes_string(v)?.to_string())
+    }
+    pub fn to_bytes_string(&mut self, v: &PhpValue) -> Result<phc_value::PhpString, VmSignal> {
         match v {
-            PhpValue::String(s) => Ok(s.to_string()),
+            PhpValue::String(s) => Ok(s.clone()),
             PhpValue::Object(id) => {
                 let class = self.object_class_lower(*id);
                 if self.find_method(&class, "__tostring").is_some() {
                     let r = self.call_method(*id, "__toString", vec![])?;
-                    return Ok(r.to_php_string());
+                    return Ok(match r {
+                        PhpValue::String(s) => s,
+                        _ => r.to_php_string().into(),
+                    });
                 }
                 let cname = self.class_display_name(&class);
                 Err(self.throw_error(
@@ -1583,9 +1598,9 @@ impl RequestIsolate {
             )),
             PhpValue::Array(_) => {
                 self.warn("Array to string conversion")?;
-                Ok("Array".to_string())
+                Ok("Array".into())
             }
-            other => Ok(other.to_php_string()),
+            other => Ok(other.to_php_string().into()),
         }
     }
 
@@ -1627,21 +1642,19 @@ pub fn describe_key(k: &ArrayKey) -> String {
     }
 }
 
-fn string_offset(s: &str, key: &PhpValue) -> Option<PhpValue> {
-    let bytes = phc_value::php_bytes(s);
+fn string_offset(s: &phc_value::PhpString, key: &PhpValue) -> Option<PhpValue> {
+    let bytes = s.as_bytes();
     let len = bytes.len() as i64;
     let idx = match key {
         PhpValue::Int(i) => *i,
-        PhpValue::String(s) => s.trim().parse::<i64>().ok()?,
+        PhpValue::String(s) => s.as_str()?.trim().parse::<i64>().ok()?,
         PhpValue::Float(f) => *f as i64,
         PhpValue::Bool(b) => i64::from(*b),
         _ => return None,
     };
     let idx = if idx < 0 { len + idx } else { idx };
     let byte = bytes.get(usize::try_from(idx).ok()?)?;
-    Some(PhpValue::from_string(phc_value::string_from_bytes(
-        std::slice::from_ref(byte),
-    )))
+    Some(PhpValue::from_string([*byte]))
 }
 
 /// PHP's alphanumeric string increment: "a" -> "b", "Az" -> "Ba", "zz" -> "aaa".

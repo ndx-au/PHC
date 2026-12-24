@@ -64,7 +64,7 @@ fn num(
         PhpValue::Int(_) | PhpValue::Float(_) => v,
         PhpValue::Null => PhpValue::Int(0),
         PhpValue::Bool(b) => PhpValue::Int(b as i64),
-        PhpValue::String(ref s) => match phc_vm::ops::parse_numeric_prefix(s) {
+        PhpValue::String(ref s) => match phc_vm::ops::parse_numeric_prefix(&s.to_utf8_lossy()) {
             Some((n, true)) => n.to_value(),
             _ => {
                 return Err(iso.throw_error(

@@ -12,6 +12,7 @@ use crate::eval::{RequestIsolate, VmError, VmSignal};
 use phc_syntax::BinaryOp;
 use phc_value::PhpValue;
 use std::cmp::Ordering;
+#[cfg(test)]
 use std::sync::Arc;
 
 /// Active bytecode frame rooted in [`RequestIsolate::bytecode_frames`] for GC tracing.
@@ -93,12 +94,15 @@ impl RequestIsolate {
                         return false;
                     };
                     let reassigned = chunk.code.iter().any(|op| {
-                        matches!(op, Op::StoreLocal(i) | Op::StoreLocalPop(i) if *i == receiver)
+                        matches!(op, Op::StoreLocal(i) | Op::StoreLocalPop(i) | Op::ConcatLocal{slot:i,..} if *i == receiver)
                     });
                     if reassigned {
                         return false;
                     }
-                    self.method_parameters(&self.object_class_lower(id), name)
+                    self.method_parameters(
+                        &self.object_class_lower(id),
+                        name.as_str().unwrap_or_default(),
+                    )
                 }
                 _ => continue,
             };
@@ -350,39 +354,48 @@ impl RequestIsolate {
                     let lhs = stack.pop().unwrap_or(PhpValue::Null);
                     stack.push(self.arith(BinaryOp::Pow, &lhs, &rhs)?);
                 }
-                Op::Concat => {
-                    let rhs = stack.pop().unwrap_or(PhpValue::Null);
-                    let lhs = stack.pop().unwrap_or(PhpValue::Null);
+                Op::Concat | Op::ConcatLocal { .. } => {
+                    let rhs = stack.pop().unwrap_or_default();
+                    let lhs = if let Op::ConcatLocal { slot, .. } = op {
+                        std::mem::take(&mut locals[usize::from(slot)])
+                    } else {
+                        stack.pop().unwrap_or_default()
+                    };
                     let mut buf = match lhs {
                         PhpValue::String(s) => s,
-                        other => Arc::new(other.to_php_string()),
+                        other => other.to_php_string().into(),
                     };
                     let suffix = match rhs {
                         PhpValue::String(s) => s,
-                        other => Arc::new(other.to_php_string()),
+                        other => other.to_php_string().into(),
                     };
                     // Release only the slot about to be overwritten. Other
                     // aliases, including the RHS, still protect their copy.
-                    if let Some(Op::StoreLocal(slot) | Op::StoreLocalPop(slot)) = code.get(pc)
+                    if op == Op::Concat
+                        && let Some(Op::StoreLocal(slot) | Op::StoreLocalPop(slot)) = code.get(pc)
                         && let Some(dest) = locals.get_mut(usize::from(*slot))
                         && let PhpValue::String(s) = dest
-                        && Arc::ptr_eq(&buf, s)
+                        && buf.shares_buffer(s)
                     {
                         *dest = PhpValue::Null;
                     }
-                    let copied = if Arc::strong_count(&buf) > 1 {
-                        buf.len()
-                    } else {
-                        0
-                    };
+                    let copied = if buf.is_shared() { buf.len() } else { 0 };
                     let limit = self.limits.max_memory_bytes;
                     if limit > 0 && buf.len().saturating_add(suffix.len()) > limit {
                         self.current_line = line;
                         self.check_budget(buf.len().saturating_add(suffix.len()))?;
                     }
-                    Arc::make_mut(&mut buf).push_str(&suffix);
+                    buf.push_bytes(suffix.as_bytes());
                     self.record_alloc(copied + suffix.len());
-                    stack.push(PhpValue::String(buf));
+                    let result = PhpValue::String(buf);
+                    if let Op::ConcatLocal { slot, keep } = op {
+                        if keep {
+                            stack.push(result.clone());
+                        }
+                        locals[usize::from(slot)] = result;
+                    } else {
+                        stack.push(result);
+                    }
                 }
                 Op::BitAnd => {
                     let rhs = stack.pop().unwrap_or(PhpValue::Null);
@@ -580,7 +593,7 @@ impl RequestIsolate {
                     } else {
                         let target = stack.pop().unwrap_or_default();
                         let value = self.with_rooted_frame(locals, stack, |iso| {
-                            iso.read_property(&target, name)
+                            iso.read_property(&target, name.as_str().unwrap_or_default())
                         })?;
                         stack.push(value);
                     }
@@ -597,7 +610,7 @@ impl RequestIsolate {
                     line: call_line,
                 } => {
                     let fn_name = match constants.get(name_const as usize) {
-                        Some(PhpValue::String(s)) => Arc::clone(s),
+                        Some(PhpValue::String(s)) => s.to_utf8_lossy(),
                         _ => {
                             return Err(VmSignal::Error(VmError::RuntimeError {
                                 message: "Invalid bytecode function name constant".to_string(),
@@ -664,8 +677,8 @@ impl RequestIsolate {
                 }
                 Op::Echo => {
                     let v = stack.pop().unwrap_or(PhpValue::Null);
-                    let s = v.to_php_string();
-                    self.echo(&s);
+                    let s = self.to_bytes_string(&v)?;
+                    self.output.write_bytes(s.as_bytes());
                 }
                 Op::Return => {
                     return Ok(stack.pop());

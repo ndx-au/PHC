@@ -1,7 +1,7 @@
 //! `json_encode` / `json_decode` with PHP's escaping rules, error codes and `JsonException`.
 
-use crate::{NativeResult, arg_int, arg_str, arr_val, str_val};
-use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, php_bytes};
+use crate::{NativeResult, arg_bytes, arg_int, arr_val, str_val};
+use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue};
 use phc_vm::{CallContext, ExtensionRegistry, RequestIsolate, VmSignal};
 use std::fmt::Write;
 
@@ -105,7 +105,7 @@ impl Encoder {
             PhpValue::Float(f) => self.encode_float(*f, out),
             PhpValue::String(s) => {
                 if self.flags & NUMERIC_CHECK != 0
-                    && let Some((n, true)) = phc_vm::ops::parse_numeric_prefix(s)
+                    && let Some((n, true)) = s.as_str().and_then(phc_vm::ops::parse_numeric_prefix)
                 {
                     return self.encode(iso, &n.to_value(), level, out);
                 }
@@ -221,15 +221,15 @@ impl Encoder {
         out.push_str(&s);
     }
 
-    fn encode_string(&mut self, s: &str, out: &mut String) {
-        let bytes = php_bytes(s);
-        let text: std::borrow::Cow<'_, str> = match std::str::from_utf8(&bytes) {
+    fn encode_string(&mut self, s: &(impl AsRef<[u8]> + ?Sized), out: &mut String) {
+        let bytes = s.as_ref();
+        let text: std::borrow::Cow<'_, str> = match std::str::from_utf8(bytes) {
             Ok(t) => std::borrow::Cow::Borrowed(t),
             Err(_) => {
                 if self.flags & INVALID_UTF8_SUBSTITUTE != 0 {
-                    std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+                    std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).into_owned())
                 } else if self.flags & INVALID_UTF8_IGNORE != 0 {
-                    std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).replace('\u{FFFD}', ""))
+                    std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).replace('\u{FFFD}', ""))
                 } else {
                     self.error = 5;
                     out.push_str("null");
@@ -571,7 +571,7 @@ pub fn decode_value(
 }
 
 fn json_decode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let text = php_bytes(&arg_str(iso, ctx, 0)?).into_owned();
+    let text = arg_bytes(iso, ctx, 0)?;
     let flags = arg_int(ctx, 3, 0);
     let assoc = match ctx.arg(1) {
         None | Some(PhpValue::Null) => flags & OBJECT_AS_ARRAY != 0,
@@ -588,7 +588,7 @@ fn json_decode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult 
 }
 
 fn json_validate(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let text = php_bytes(&arg_str(iso, ctx, 0)?).into_owned();
+    let text = arg_bytes(iso, ctx, 0)?;
     let ok = !text.is_empty() && decode_value(iso, &text, true, 512, 0).is_ok();
     iso.ext_state.get_mut::<JsonState>().last_error = if ok { 0 } else { 4 };
     Ok(PhpValue::Bool(ok))
