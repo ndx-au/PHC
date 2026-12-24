@@ -128,6 +128,21 @@ impl PhpObject {
     pub(crate) fn is_plain_key(&self, key: &str) -> bool {
         self.index(key).is_some() || self.class_name.eq_ignore_ascii_case("stdClass")
     }
+    pub(crate) fn declared_int_mut(
+        &mut self,
+        slot: crate::symbols::PropertySlot,
+    ) -> Option<&mut i64> {
+        match self.fixed.get_mut(slot.0 as usize)? {
+            PropertyValue::Present(VarSlot::Value(PhpValue::Int(value))) => Some(value),
+            _ => None,
+        }
+    }
+    pub(crate) fn class_layout(&self) -> Option<&crate::layout::ClassLayout> {
+        self.layout.as_deref()
+    }
+    pub(crate) fn declared_slot(&self, slot: crate::symbols::PropertySlot) -> Option<&VarSlot> {
+        self.fixed.get(slot.0 as usize)?.present()
+    }
     fn index(&self, key: &str) -> Option<usize> {
         Some(self.layout.as_ref()?.lookup.get(key)?.0 as usize)
     }

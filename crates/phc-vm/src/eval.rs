@@ -134,6 +134,11 @@ pub struct OperatorCounts {
 /// and native resource the request created, in O(arena) time and without reference cycles.
 #[derive(Clone)]
 pub struct RequestIsolate {
+    /// Run the same verified instructions with generic operations and lookups.
+    pub disable_specialization: bool,
+    /// Differential control for CLI operator reports.
+    pub force_ast_control: bool,
+    pub(crate) inline_caches: crate::specialization::InlineCaches,
     pub arena: ObjectArena,
     pub closures: ClosureArena,
     pub refs: RefArena,
@@ -302,6 +307,10 @@ impl RequestIsolate {
             superglobals: IndexMap::new(),
             frames: vec![CallFrame::default()],
             unwinds: Vec::new(),
+            force_ast_control: false,
+            disable_specialization: std::env::var_os("PHC_DISABLE_SPECIALIZATION")
+                .is_some_and(|v| v == "1"),
+            inline_caches: Default::default(),
             parked_registers: Vec::new(),
             bytecode_frames: Vec::new(),
             operator_counts: None,
@@ -1436,13 +1445,7 @@ impl RequestIsolate {
             && self.frames.len() == 1
             && !std::mem::replace(&mut self.plain_object_gc_claimed, true);
         let result = if let Some(crate::compiled::CompiledBody::Verified(code)) = entry
-            && !main_boundary
-            && self.can_bind_chunk(code)
-            && !code
-                .chunk()
-                .local_names
-                .iter()
-                .any(|name| matches!(self.frame().vars.get(name), Some(crate::VarSlot::Ref(_))))
+            && !self.force_ast_control
         {
             self.execute_verified_stmt_chunk(code)
         } else {

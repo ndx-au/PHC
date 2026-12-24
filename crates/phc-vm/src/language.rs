@@ -32,6 +32,8 @@ pub(crate) struct Suspended {
 
 pub struct GeneratorState {
     suspended: Option<Box<Suspended>>,
+    advanced: bool,
+    finished: bool,
     pub pending: Option<(Invocation, Vec<PhpValue>, IndexMap<String, PhpValue>)>,
     pub items: Vec<(PhpValue, PhpValue)>,
     pub index: i64,
@@ -81,7 +83,13 @@ impl PhpResource for GeneratorState {
         values
     }
     fn estimated_bytes(&self) -> usize {
-        self.items.len().saturating_mul(64)
+        self.items
+            .len()
+            .saturating_mul(64)
+            .saturating_add(self.suspended.as_ref().map_or(0, |s| {
+                s.registers.capacity() * std::mem::size_of::<PhpValue>()
+                    + std::mem::size_of::<Suspended>()
+            }))
     }
     fn resource_type(&self) -> &'static str {
         "generator"
@@ -356,13 +364,7 @@ impl RequestIsolate {
         Ok(PhpValue::Null)
     }
 
-    pub fn eval_anonymous_class(
-        &mut self,
-        decl: &Stmt,
-        args: &[phc_syntax::CallArg],
-        line: u32,
-    ) -> Result<PhpValue, VmSignal> {
-        self.current_line = line;
+    pub(crate) fn declare_anonymous(&mut self, decl: &Stmt) -> Result<String, VmSignal> {
         self.anonymous_seq = self.anonymous_seq.saturating_add(1);
         let mut stmt = decl.clone();
         let name = format!("class@anonymous#{}", self.anonymous_seq);
@@ -372,6 +374,17 @@ impl RequestIsolate {
         let ctx = self.current_ctx();
         self.declare_class(&stmt, &ctx, true)?;
         let lower = crate::exec::qualify(&ctx, &name).to_ascii_lowercase();
+        Ok(lower)
+    }
+
+    pub fn eval_anonymous_class(
+        &mut self,
+        decl: &Stmt,
+        args: &[phc_syntax::CallArg],
+        line: u32,
+    ) -> Result<PhpValue, VmSignal> {
+        self.current_line = line;
+        let lower = self.declare_anonymous(decl)?;
         let params = self.method_parameters(&lower, "__construct");
         let (pos, named, paths) = self.eval_args(args, params.as_deref().map(Vec::as_slice))?;
         let id = self.with_argument_paths(paths, |iso| iso.instantiate(&lower, pos, named))?;
@@ -387,6 +400,8 @@ impl RequestIsolate {
         let id = self.create_object("generator")?;
         let state = GeneratorState {
             suspended: None,
+            advanced: false,
+            finished: false,
             pending: Some((inv, positional, named)),
             items: Vec::new(),
             index: -1,
@@ -402,6 +417,12 @@ impl RequestIsolate {
 
     pub fn generator_rewind(&mut self, id: ObjectId) -> Result<PhpValue, VmSignal> {
         self.materialize_generator(id)?;
+        if self.generator_state(id).is_some_and(|s| s.advanced) {
+            return Err(self.throw_error(
+                "Exception",
+                "Cannot rewind a generator that was already run",
+            ));
+        }
         if let Some(s) = self.generator_state_mut(id) {
             s.index = if s.items.is_empty() { -1 } else { 0 };
         }
@@ -442,6 +463,12 @@ impl RequestIsolate {
 
     pub fn generator_return(&mut self, id: ObjectId) -> Result<PhpValue, VmSignal> {
         self.materialize_generator(id)?;
+        if self.generator_state(id).is_some_and(|s| !s.finished) {
+            return Err(self.throw_error(
+                "Exception",
+                "Cannot get return value of a generator that hasn't returned",
+            ));
+        }
         Ok(self
             .generator_state(id)
             .map(|s| s.return_value.clone())
@@ -463,6 +490,10 @@ impl RequestIsolate {
         id: ObjectId,
         input: Result<PhpValue, VmSignal>,
     ) -> Result<PhpValue, VmSignal> {
+        self.check_control_budget()?;
+        if let Some(s) = self.generator_state_mut(id) {
+            s.advanced = true;
+        }
         let Some(mut suspended) = self
             .generator_state_mut(id)
             .and_then(|s| s.suspended.take())
@@ -473,7 +504,6 @@ impl RequestIsolate {
             input?;
             return self.generator_current(id);
         };
-        self.check_control_budget()?;
         let mut input = input;
         if let Some(delegate) = suspended.delegate.take() {
             let next = match delegate {
@@ -553,10 +583,10 @@ impl RequestIsolate {
                 match self.generator_valid(child) {
                     Ok(valid) if valid.is_truthy() => {
                         suspended.delegate = Some(Delegate::Generator(child));
-                        break Ok(Some((
-                            self.generator_key(child)?,
-                            self.generator_current(child)?,
-                        )));
+                        break self.generator_key(child).and_then(|key| {
+                            self.generator_current(child)
+                                .map(|value| Some((key, value)))
+                        });
                     }
                     Ok(_) => input = Some(self.generator_return(child)),
                     Err(e) => input = Some(Err(e)),
@@ -578,6 +608,7 @@ impl RequestIsolate {
         self.ctx_stack.pop();
         suspended.frame = self.frames.pop();
         if let Some(state) = self.generator_state_mut(id) {
+            state.finished = matches!(result, Ok(None));
             state.items.clear();
             state.index = -1;
             state.return_value = std::mem::take(&mut suspended.result);
@@ -609,9 +640,7 @@ impl RequestIsolate {
             self.check_user_depth()?;
             let mut named = named;
             self.begin_user(&mut inv, positional, &mut named)?;
-            if let Some(code) = &inv.bytecode
-                && self.can_bind_chunk(code)
-            {
+            if let Some(code) = &inv.bytecode {
                 let registers = code
                     .chunk()
                     .local_names
@@ -649,6 +678,7 @@ impl RequestIsolate {
             Err(e) => (PhpValue::Null, Some(e)),
         };
         if let Some(state) = self.generator_state_mut(id) {
+            state.finished = err.is_none();
             state.items = items;
             state.return_value = ret;
             state.index = if state.items.is_empty() { -1 } else { 0 };

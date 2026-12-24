@@ -28,6 +28,9 @@ fn loop_control(r: Result<(), VmSignal>) -> Result<LoopCtl, VmSignal> {
 impl RequestIsolate {
     fn statement_code(&self, stmt: &Stmt) -> Option<Arc<crate::bytecode::VerifiedChunk>> {
         let ctx = self.current_ctx();
+        if self.force_ast_control {
+            return None;
+        }
         if ctx.unit.compiled.get().is_some() {
             return ctx.unit.compiled().and_then(|unit| unit.loop_code(stmt));
         }

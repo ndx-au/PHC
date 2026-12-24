@@ -275,6 +275,90 @@ impl RequestIsolate {
         }
     }
 
+    pub(crate) fn quiet_dimension(
+        &mut self,
+        t: PhpValue,
+        k: PhpValue,
+    ) -> Result<Option<PhpValue>, VmSignal> {
+        match &t {
+            PhpValue::Array(a) => {
+                let key = match self.array_key(&k) {
+                    Ok(key) => key,
+                    Err(_) => return Ok(None),
+                };
+                Ok(a.get(&key).cloned())
+            }
+            PhpValue::String(s) => Ok(string_offset(s, &k)),
+            PhpValue::Object(id) => {
+                let class = self.object_class_lower(*id);
+                if self.instance_of(&class, "arrayaccess") {
+                    let exists = self.call_method(*id, "offsetExists", vec![k.clone()])?;
+                    if !exists.is_truthy() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(self.call_method(*id, "offsetGet", vec![k])?));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn quiet_property(
+        &mut self,
+        t: PhpValue,
+        name: String,
+    ) -> Result<Option<PhpValue>, VmSignal> {
+        if name.starts_with('\0') {
+            return Err(
+                self.throw_error("Error", "Cannot access property starting with a null byte")
+            );
+        }
+        match t {
+            PhpValue::Object(id) => {
+                let base = LBase::Prop(id, name.clone());
+                let visible = self
+                    .property_contract(&base)
+                    .is_none_or(|(owner, p, _)| self.property_visible(&owner, p.visibility));
+                if visible && let Some(value) = self.read_path(&LPath { base, dims: vec![] }) {
+                    return Ok(Some(value));
+                }
+                let class = self.object_class_lower(id);
+                // Nested isset($this->$name) inside __isset must not re-enter.
+                let in_isset = self
+                    .arena
+                    .get(id)
+                    .is_some_and(|o| o.inside_magic(crate::arena::Magic::Isset, &name));
+                if in_isset {
+                    return Ok(None);
+                }
+                if self.find_method(&class, "__isset").is_some() {
+                    let entered = self
+                        .arena
+                        .get_mut(id)
+                        .is_some_and(|o| o.enter_magic(crate::arena::Magic::Isset, name.clone()));
+                    let isset = self.call_method(id, "__isset", vec![PhpValue::from_string(&name)]);
+                    if entered && let Some(o) = self.arena.get_mut(id) {
+                        o.leave_magic(crate::arena::Magic::Isset, &name);
+                    }
+                    let isset = isset?;
+                    if !isset.is_truthy() {
+                        return Ok(None);
+                    }
+                    if self.find_method(&class, "__get").is_some() {
+                        return Ok(Some(self.call_method(
+                            id,
+                            "__get",
+                            vec![PhpValue::from_string(&name)],
+                        )?));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Evaluates without "undefined" warnings. `None` means the variable/key/property does not exist.
     /// Used by `isset`, `empty`, `??`, `??=` and by-reference arguments.
     pub fn eval_quiet(&mut self, expr: &Expr) -> Result<Option<PhpValue>, VmSignal> {
@@ -293,28 +377,7 @@ impl RequestIsolate {
                     return Ok(None);
                 };
                 let k = self.eval(index)?;
-                match &t {
-                    PhpValue::Array(a) => {
-                        let key = match self.array_key(&k) {
-                            Ok(key) => key,
-                            Err(_) => return Ok(None),
-                        };
-                        Ok(a.get(&key).cloned())
-                    }
-                    PhpValue::String(s) => Ok(string_offset(s, &k)),
-                    PhpValue::Object(id) => {
-                        let class = self.object_class_lower(*id);
-                        if self.instance_of(&class, "arrayaccess") {
-                            let exists = self.call_method(*id, "offsetExists", vec![k.clone()])?;
-                            if !exists.is_truthy() {
-                                return Ok(None);
-                            }
-                            return Ok(Some(self.call_method(*id, "offsetGet", vec![k])?));
-                        }
-                        Ok(None)
-                    }
-                    _ => Ok(None),
-                }
+                self.quiet_dimension(t, k)
             }
             Expr::PropertyFetch {
                 target, property, ..
@@ -323,55 +386,7 @@ impl RequestIsolate {
                     return Ok(None);
                 };
                 let name = self.member_name(property)?;
-                if name.starts_with('\0') {
-                    return Err(self
-                        .throw_error("Error", "Cannot access property starting with a null byte"));
-                }
-                match t {
-                    PhpValue::Object(id) => {
-                        let base = LBase::Prop(id, name.clone());
-                        let visible = self.property_contract(&base).is_none_or(|(owner, p, _)| {
-                            self.property_visible(&owner, p.visibility)
-                        });
-                        if visible
-                            && let Some(value) = self.read_path(&LPath { base, dims: vec![] })
-                        {
-                            return Ok(Some(value));
-                        }
-                        let class = self.object_class_lower(id);
-                        // Nested isset($this->$name) inside __isset must not re-enter.
-                        let in_isset = self
-                            .arena
-                            .get(id)
-                            .is_some_and(|o| o.inside_magic(crate::arena::Magic::Isset, &name));
-                        if in_isset {
-                            return Ok(None);
-                        }
-                        if self.find_method(&class, "__isset").is_some() {
-                            let entered = self.arena.get_mut(id).is_some_and(|o| {
-                                o.enter_magic(crate::arena::Magic::Isset, name.clone())
-                            });
-                            let isset =
-                                self.call_method(id, "__isset", vec![PhpValue::from_string(&name)]);
-                            if entered && let Some(o) = self.arena.get_mut(id) {
-                                o.leave_magic(crate::arena::Magic::Isset, &name);
-                            }
-                            let isset = isset?;
-                            if !isset.is_truthy() {
-                                return Ok(None);
-                            }
-                            if self.find_method(&class, "__get").is_some() {
-                                return Ok(Some(self.call_method(
-                                    id,
-                                    "__get",
-                                    vec![PhpValue::from_string(&name)],
-                                )?));
-                            }
-                        }
-                        Ok(None)
-                    }
-                    _ => Ok(None),
-                }
+                self.quiet_property(t, name)
             }
             Expr::StaticProperty { class, property } => {
                 let lower = self.resolve_class_expr(class)?;
@@ -1301,6 +1316,13 @@ impl RequestIsolate {
             }
             other => self.eval(other)?,
         };
+        self.make_first_class_callable(callable)
+    }
+
+    pub(crate) fn make_first_class_callable(
+        &mut self,
+        callable: PhpValue,
+    ) -> Result<PhpValue, VmSignal> {
         if !self.prepare_callable(&callable)? {
             return Err(self.throw_error("TypeError", "Value cannot be converted to callable"));
         }
@@ -1619,7 +1641,7 @@ impl RequestIsolate {
         }
     }
 
-    fn instanceof_target(&mut self, name: &str) -> Result<String, VmSignal> {
+    pub(crate) fn instanceof_target(&mut self, name: &str) -> Result<String, VmSignal> {
         let lower = name.to_ascii_lowercase();
         let frame = self.frame();
         Ok(match lower.as_str() {

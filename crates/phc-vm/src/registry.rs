@@ -1147,7 +1147,7 @@ mod compilation_tests {
             let unit = cache.load_script(&path, &sandbox).unwrap();
             assert_ne!(previous, Some(unit.unit_id()));
             previous = Some(unit.unit_id());
-            assert_eq!((unit.compiled_count(), unit.fallback_count()), (4, 1));
+            assert_eq!((unit.compiled_count(), unit.fallback_count()), (5, 0));
             std::thread::scope(|scope| {
                 let workers: Vec<_> = (0..4).map(|_| scope.spawn(run)).collect();
                 for worker in workers {

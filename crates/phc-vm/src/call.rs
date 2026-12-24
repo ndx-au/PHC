@@ -48,16 +48,7 @@ impl Invocation {
         };
         Invocation {
             is_generator_body: false,
-            bytecode: c
-                .ctx
-                .unit
-                .compiled()
-                .and_then(|u| u.closure_code(&c.body))
-                .filter(|_| {
-                    !c.captured
-                        .values()
-                        .any(|slot| matches!(slot, crate::VarSlot::Ref(_)))
-                }),
+            bytecode: c.ctx.unit.compiled().and_then(|u| u.closure_code(&c.body)),
             yields: c.yields,
             returns_reference: c.returns_reference,
             display_name: display,
@@ -809,8 +800,8 @@ impl RequestIsolate {
     }
 
     pub(crate) fn run_bound(&mut self, inv: &Invocation) -> Result<PhpValue, VmSignal> {
-        let returned = if let Some(bc) = &inv.bytecode
-            && self.can_bind_chunk(bc)
+        let returned = if !self.force_ast_control
+            && let Some(bc) = &inv.bytecode
         {
             self.execute_bound_chunk(bc)?
         } else {
@@ -1078,6 +1069,7 @@ impl RequestIsolate {
                     && def.return_type.is_none()
                     && def.params.iter().all(|p| p.type_hint.is_none())
                     && let Some(bc) = &def.bytecode
+                    && !self.force_ast_control
                     && bc.frame_free()
                     && positional.len() == usize::from(bc.chunk().param_count)
                 {
@@ -1087,20 +1079,30 @@ impl RequestIsolate {
                 return self.invoke_user(Invocation::function(&def), positional, named);
             }
             if let Some(f) = self.extensions.functions.get(&lower).copied() {
-                let argument_paths = self.argument_paths.take().unwrap_or_default();
-                self.check_native_budget()?;
-                let mut cctx = CallContext::new(positional, ctx.strict_types, self.current_line);
-                cctx.named_args = named;
-                cctx.argument_paths = argument_paths;
-                self.returned_reference = None;
-                let outcome = f(self, &mut cctx);
-                let v = self.drive_native(outcome)?;
-                self.returned_reference = None;
-                self.check_native_budget()?;
-                return Ok((v, cctx.ref_writebacks));
+                return self.call_native_function(f, positional, named, ctx.strict_types);
             }
         }
         Err(self.throw_error("Error", &format!("Call to undefined function {primary}()")))
+    }
+
+    pub(crate) fn call_native_function(
+        &mut self,
+        f: crate::registry::NativeFn,
+        positional: Vec<PhpValue>,
+        named: IndexMap<String, PhpValue>,
+        strict: bool,
+    ) -> CallResult {
+        let argument_paths = self.argument_paths.take().unwrap_or_default();
+        self.check_native_budget()?;
+        let mut cctx = CallContext::new(positional, strict, self.current_line);
+        cctx.named_args = named;
+        cctx.argument_paths = argument_paths;
+        self.returned_reference = None;
+        let outcome = f(self, &mut cctx);
+        let v = self.drive_native(outcome)?;
+        self.returned_reference = None;
+        self.check_native_budget()?;
+        Ok((v, cctx.ref_writebacks))
     }
 
     pub fn function_exists(&self, name: &str) -> bool {

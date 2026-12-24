@@ -4,6 +4,7 @@
 import argparse
 import difflib
 import json
+import os
 import subprocess
 import sys
 
@@ -35,7 +36,7 @@ def matrix():
 
 
 def source(body, fallback):
-    # A by-reference parameter prevents optimization of both function and loop.
+    # Keep the reference variant as an independent semantic control.
     param = "&$v" if fallback else "$v"
     src = PRELUDE + f"function probe({param}) {{ {body} return $v; }}\n"
     for value in INPUTS:
@@ -43,8 +44,9 @@ def source(body, fallback):
     return src
 
 
-def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+def run(cmd, force_ast=False):
+    env = dict(os.environ, PHC_FORCE_AST_CONTROL=str(int(force_ast)))
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
 
 
 def compare(args, label, src, path, count):
@@ -62,7 +64,8 @@ def compare(args, label, src, path, count):
         return False
     if args.values_only:
         return True
-    traced = run([args.phc, "run", "--operator-report", "-r", src])
+    traced = run([args.phc, "run", "--operator-report", "-r", src],
+                 force_ast=args.force_fallback or path == "ast")
     expected = {"event": "operator_counts", "ast": 0, "bytecode": 0}
     expected[path] = count * len(INPUTS)
     if traced.returncode or traced.stdout != candidate.stdout or json.loads(traced.stderr) != expected:

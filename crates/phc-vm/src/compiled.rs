@@ -215,6 +215,7 @@ impl CompiledUnit {
             bytes += size_of::<VerifiedChunk>()
                 + size_of_val(&*code.instructions)
                 + size_of_val(&*code.handlers)
+                + size_of_val(&*code.declarations)
                 + size_of_val(&*code.closures)
                 + chunk.code.capacity() * size_of::<bytecode::Op>()
                 + chunk.lines.capacity() * size_of::<u32>()
@@ -305,6 +306,17 @@ pub fn verify_unit(unit: &CompiledUnit) -> Result<()> {
     for code in unit.chunks() {
         code.check_window()?;
         for ins in &code.instructions {
+            if let bytecode::Op::Namespace(index) = ins.op
+                && !matches!(
+                    unit.program.statements.get(index as usize),
+                    Some(Stmt::Namespace { body: Some(_), .. })
+                )
+            {
+                return Err(VerifyError::BadReference {
+                    table: "namespace",
+                    index: index as usize,
+                });
+            }
             if let bytecode::Op::DeclareClass(index) = ins.op
                 && !matches!(
                     unit.program.statements.get(index as usize),
