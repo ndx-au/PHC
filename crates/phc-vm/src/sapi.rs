@@ -247,9 +247,7 @@ impl Default for SessionState {
 
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
-    pub(crate) fs_roots: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, crate::filesystem::PinnedRoot>>,
-    >,
+    pub(crate) fs_roots: std::sync::OnceLock<std::sync::Arc<crate::filesystem::SandboxRoots>>,
     pub(crate) upload_reads:
         std::collections::HashMap<PathBuf, (std::sync::Arc<cap_std::fs::Dir>, std::ffi::OsString)>,
     pub allowed_roots: Vec<PathBuf>,

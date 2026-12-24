@@ -10,7 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug)]
-pub(crate) struct PinnedRoot {
+pub(crate) struct SandboxRoots {
+    configured: Box<[PathBuf]>,
+    pinned: Box<[PinnedRoot]>,
+    pub(crate) id: u64,
+}
+
+#[derive(Debug)]
+struct PinnedRoot {
     canonical: PathBuf,
     dir: Arc<Dir>,
 }
@@ -34,43 +41,49 @@ impl SandboxPolicy {
 
     /// Hosts call this before running PHP, so replacing a root path cannot replace authority.
     pub fn pin_roots(&self) -> io::Result<()> {
-        let roots = if self.allowed_roots.is_empty() {
-            vec![PathBuf::from("/")]
-        } else {
-            self.allowed_roots.clone()
-        };
-        let mut pinned = crate::telemetry::Counter::RootsWaitNs
-            .timed(|| self.fs_roots.lock())
-            .map_err(|_| denied())?;
-        for root in roots {
-            let root = normalize_lexically(&root);
-            if let std::collections::hash_map::Entry::Vacant(entry) = pinned.entry(root.clone()) {
-                let canonical = root.canonicalize()?;
+        self.roots().map(|_| ())
+    }
+
+    pub(crate) fn roots(&self) -> io::Result<&SandboxRoots> {
+        if self.fs_roots.get().is_none() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let fallback = [PathBuf::from("/")];
+            let paths = if self.allowed_roots.is_empty() {
+                &fallback[..]
+            } else {
+                &self.allowed_roots
+            };
+            let mut pinned = Vec::with_capacity(paths.len());
+            for path in paths {
+                let canonical = normalize_lexically(path).canonicalize()?;
                 let dir = Dir::open_ambient_dir(&canonical, cap_std::ambient_authority())?;
-                entry.insert(PinnedRoot {
+                pinned.push(PinnedRoot {
                     canonical,
                     dir: Arc::new(dir),
                 });
             }
+            // Concurrent first use publishes exactly one complete authority.
+            let _ = self.fs_roots.set(Arc::new(SandboxRoots {
+                configured: self.allowed_roots.clone().into_boxed_slice(),
+                pinned: pinned.into_boxed_slice(),
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+            }));
         }
-        Ok(())
+        let roots = self.fs_roots.get().ok_or_else(denied)?;
+        // A changed policy must be pinned from scratch.
+        if roots.configured.as_ref() != self.allowed_roots {
+            return Err(denied());
+        }
+        Ok(roots)
     }
 
     pub(crate) fn cap_path(&self, path: &Path) -> io::Result<(Arc<Dir>, PathBuf)> {
         let path = normalize_lexically(path);
-        let roots = if self.allowed_roots.is_empty() {
-            vec![PathBuf::from("/")]
-        } else {
-            self.allowed_roots.clone()
-        };
-        self.pin_roots()?;
-        let pinned = crate::telemetry::Counter::RootsWaitNs
-            .timed(|| self.fs_roots.lock())
-            .map_err(|_| denied())?;
-        // Prefer the most specific configured capability, never the ambient process root.
-        let (root, relative) = roots
+        let (root, relative) = self
+            .roots()?
+            .pinned
             .iter()
-            .filter_map(|key| pinned.get(&normalize_lexically(key)))
             .filter_map(|root| {
                 path.strip_prefix(&root.canonical)
                     .ok()
