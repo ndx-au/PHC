@@ -1498,7 +1498,7 @@ impl RequestIsolate {
                 return Ok(v.clone());
             }
             if let Some(v) = self.extensions.constants.get(&name) {
-                return Ok(v.clone());
+                return Ok(v.to_php_value());
             }
             match name.to_ascii_lowercase().as_str() {
                 "true" => return Ok(PhpValue::Bool(true)),

@@ -443,7 +443,8 @@ fn declared_types(iso: &RequestIsolate, kind: u8) -> PhpValue {
     let mut names: Vec<PhpValue> = iso
         .extensions
         .classes
-        .values()
+        .keys()
+        .filter_map(|k| iso.class_def(k))
         .chain(iso.classes.values())
         .filter(|c| matches(c))
         .map(|c| PhpValue::from_string(&c.name))
@@ -891,12 +892,13 @@ fn constant(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
         return iso.class_constant(&lower, cname);
     }
     let name = name.trim_start_matches('\\');
-    if let Some(v) = iso
-        .constants
-        .get(name)
-        .or_else(|| iso.extensions.constants.get(name))
-    {
-        return Ok(v.clone());
+    if let Some(v) = iso.constants.get(name).cloned().or_else(|| {
+        iso.extensions
+            .constants
+            .get(name)
+            .map(phc_value::FrozenValue::to_php_value)
+    }) {
+        return Ok(v);
     }
     Err(iso.throw_error("Error", &format!("Undefined constant \"{name}\"")))
 }

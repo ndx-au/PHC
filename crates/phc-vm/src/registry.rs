@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use phc_syntax::{
     Attribute, Expr, MethodDecl, Param, Program, PropertyDecl, Stmt, parse_php_source,
 };
-use phc_value::{ObjectId, PhpValue};
+use phc_value::{FreezeError, FrozenValue, ObjectId, PhpValue};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -341,11 +341,39 @@ impl ClassDef {
     }
 }
 
+/// Native declarations contain no request state. Materialization happens on
+/// first class lookup, with a separate overlay in each isolate.
+#[derive(Clone)]
+pub struct FrozenClass {
+    template: Arc<ClassTemplate>,
+    constants: IndexMap<String, FrozenValue>,
+    statics: IndexMap<String, FrozenValue>,
+}
+
+impl FrozenClass {
+    pub(crate) fn materialize(&self) -> ClassState {
+        let thaw = |values: &IndexMap<String, FrozenValue>| {
+            values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_php_value()))
+                .collect()
+        };
+        ClassState {
+            template: self.template.clone(),
+            layout: None,
+            static_properties: thaw(&self.statics),
+            static_slots: Default::default(),
+            constants: thaw(&self.constants),
+            resolved_defaults: None,
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct ExtensionRegistry {
     pub functions: IndexMap<String, NativeFn>,
-    pub constants: IndexMap<String, PhpValue>,
-    pub classes: IndexMap<String, ClassDef>,
+    pub constants: IndexMap<String, FrozenValue>,
+    pub classes: IndexMap<String, FrozenClass>,
     pub modules: Vec<Arc<dyn PhcExtension>>,
     pub function_parameters: HashMap<String, Arc<Vec<Param>>>,
 }
@@ -399,12 +427,40 @@ impl ExtensionRegistry {
     }
 
     pub fn register_constant(&mut self, name: &str, val: PhpValue) {
-        self.constants.insert(name.to_string(), val);
+        self.try_register_constant(name, &val)
+            .expect("extension constants must be immutable");
+    }
+
+    pub fn try_register_constant(
+        &mut self,
+        name: &str,
+        value: &PhpValue,
+    ) -> Result<(), FreezeError> {
+        self.constants
+            .insert(name.to_string(), FrozenValue::try_from(value)?);
+        Ok(())
     }
 
     pub fn register_class(&mut self, class_def: ClassDef) {
-        self.classes
-            .insert(class_def.name.to_ascii_lowercase(), class_def);
+        self.try_register_class(class_def)
+            .expect("extension class defaults must be immutable");
+    }
+
+    pub fn try_register_class(&mut self, class: ClassDef) -> Result<(), FreezeError> {
+        let freeze = |values: IndexMap<String, PhpValue>| {
+            values
+                .into_iter()
+                .map(|(k, v)| Ok((k, FrozenValue::try_from(&v)?)))
+                .collect::<Result<_, FreezeError>>()
+        };
+        let name = class.name.to_ascii_lowercase();
+        let frozen = FrozenClass {
+            template: class.template,
+            constants: freeze(class.constants)?,
+            statics: freeze(class.static_properties)?,
+        };
+        self.classes.insert(name, frozen);
+        Ok(())
     }
 
     pub fn add_module(&mut self, module: Arc<dyn PhcExtension>) {
@@ -1016,5 +1072,20 @@ mod cache_regressions {
                 320.0 / start.elapsed().as_secs_f64()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod frozen_declarations {
+    use super::*;
+    #[test]
+    fn registration_rejects_handles_before_publication() {
+        let mut registry = ExtensionRegistry::new();
+        let handle = PhpValue::Object(ObjectId::default());
+        assert!(registry.try_register_constant("BAD", &handle).is_err());
+        let mut class = ClassDef::new("Bad");
+        class.add_constant("BAD", handle);
+        assert!(registry.try_register_class(class).is_err());
+        assert!(registry.constants.is_empty() && registry.classes.is_empty());
     }
 }

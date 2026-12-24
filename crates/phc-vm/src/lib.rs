@@ -21,6 +21,7 @@ pub mod heap;
 mod integer_leaf;
 pub mod language;
 pub mod layout;
+pub mod native;
 pub mod ops;
 pub mod properties;
 pub mod references;
@@ -39,6 +40,7 @@ pub use eval::{
     E_USER_WARNING, E_WARNING, ExecutionOutcome, ExtState, RequestIsolate, VmError, VmSignal,
     WarmState,
 };
+pub use native::{CallbackRequest, NativeOutcome};
 pub use registry::{
     CallContext, ClassDef, ExtensionRegistry, FileCtx, NativeFn, NativeMethodFn, PhcExtension,
     ScriptCache,

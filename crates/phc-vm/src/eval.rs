@@ -157,6 +157,7 @@ pub struct RequestIsolate {
     pub autoloading: HashSet<String>,
     pub included_files: HashSet<PathBuf>,
     pub extensions: Arc<ExtensionRegistry>,
+    native_classes: Box<[std::sync::OnceLock<Box<ClassDef>>]>,
     pub script_cache: ScriptCache,
     pub output: OutputBufferStack,
     pub response: ResponseMeta,
@@ -249,9 +250,15 @@ impl ExtState {
 
 impl RequestIsolate {
     pub fn class_def(&self, key: &str) -> Option<&ClassDef> {
-        self.classes
-            .get(key)
-            .or_else(|| self.extensions.classes.get(key))
+        self.classes.get(key).or_else(|| {
+            let (i, _, frozen) = self.extensions.classes.get_full(key)?;
+            Some(
+                self.native_classes
+                    .get(i)?
+                    .get_or_init(|| Box::new(frozen.materialize()))
+                    .as_ref(),
+            )
+        })
     }
     pub(crate) fn static_slot(&self, owner: &str, prop: &str) -> Option<&VarSlot> {
         self.classes
@@ -302,6 +309,9 @@ impl RequestIsolate {
             autoloaders: Vec::new(),
             autoloading: HashSet::new(),
             included_files: HashSet::new(),
+            native_classes: (0..extensions.classes.len())
+                .map(|_| Default::default())
+                .collect(),
             extensions,
             script_cache,
             output: OutputBufferStack::new(),

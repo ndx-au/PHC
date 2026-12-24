@@ -507,12 +507,12 @@ fn resolve_php_const(iso: &mut RequestIsolate, name: &str) -> NativeResult {
         iso.class_constant(&lower, cname)
     } else {
         let name = name.trim_start_matches('\\');
-        if let Some(v) = iso
-            .constants
-            .get(name)
-            .cloned()
-            .or_else(|| iso.extensions.constants.get(name).cloned())
-        {
+        if let Some(v) = iso.constants.get(name).cloned().or_else(|| {
+            iso.extensions
+                .constants
+                .get(name)
+                .map(phc_value::FrozenValue::to_php_value)
+        }) {
             Ok(v)
         } else {
             Err(iso.throw_error(
