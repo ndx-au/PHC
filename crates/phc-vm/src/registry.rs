@@ -199,7 +199,6 @@ pub struct FunctionTemplate {
 
 #[derive(Debug, Clone)]
 pub struct UserMethod {
-    pub(crate) integer_leaf: Option<Arc<crate::integer_leaf::IntegerLeaf>>,
     pub bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
     pub yields: bool,
     pub decl: Arc<MethodDecl>,
@@ -1147,11 +1146,11 @@ mod compilation_tests {
             )
             .unwrap();
             let expected = (6 + n).to_string().into_bytes();
-            assert_eq!(run(), (expected.clone(), [1, 3, 1]));
+            assert_eq!(run(), (expected.clone(), [1, 3, 0]));
             let unit = cache.load_script(&path, &sandbox).unwrap();
             assert_ne!(previous, Some(unit.unit_id()));
             previous = Some(unit.unit_id());
-            assert_eq!((unit.compiled_count(), unit.fallback_count()), (5, 0));
+            assert_eq!(unit.compiled_count(), 4);
             std::thread::scope(|scope| {
                 let workers: Vec<_> = (0..4).map(|_| scope.spawn(run)).collect();
                 for worker in workers {

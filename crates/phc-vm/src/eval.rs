@@ -135,8 +135,6 @@ pub struct OperatorCounts {
 pub struct RequestIsolate {
     /// Run the same verified instructions with generic operations and lookups.
     pub disable_specialization: bool,
-    /// Differential control for CLI operator reports.
-    pub force_ast_control: bool,
     pub(crate) inline_caches: crate::specialization::InlineCaches,
     pub arena: ObjectArena,
     pub closures: ClosureArena,
@@ -149,13 +147,15 @@ pub struct RequestIsolate {
     pub resources: ResourceArena,
     pub superglobals: IndexMap<String, PhpValue>,
     pub frames: Vec<CallFrame>,
-    /// Optional counts of updates actually dispatched by the AST and bytecode.
+    /// Register update counts. The historical AST counter stays zero for report compatibility.
     pub operator_counts: Option<OperatorCounts>,
     pub(crate) unwinds: Vec<crate::vm_dispatch::Transfer>,
     pub(crate) native_frames: Vec<crate::native::NativeFrame>,
     pub(crate) parked_registers: Vec<VarSlot>,
     pub(crate) bytecode_frames: Vec<crate::vm_dispatch::BytecodeFrame>,
     pub ctx_stack: Vec<Arc<FileCtx>>,
+    // Escaping declarations and closures must outlive eviction of their source.
+    generations: FxHashMap<crate::symbols::UnitId, Arc<crate::compiled::CompiledUnit>>,
     pub functions: IndexMap<String, UserFunctionDef>,
     pub classes: IndexMap<String, ClassDef>,
     pub constants: IndexMap<String, PhpValue>,
@@ -201,14 +201,10 @@ pub struct RequestIsolate {
     /// Set before extension shutdown hooks when the request ended in a fatal error
     /// (resource limit, uncaught engine failure); hooks must not persist partial state.
     pub request_failed: bool,
-    /// Set while a generator function is executing: `yield` collects into `generator_items`.
-    pub(crate) collecting_generator: bool,
-    pub(crate) generator_next_key: i64,
     pub(crate) quota: phc_value::quota::Quota,
     pub(crate) peak_heap_bytes: usize,
     pub(crate) gc_alloc_count: usize,
     pub(crate) constant_evaluations: Vec<(String, String)>,
-    pub(crate) generator_items: Option<Vec<(PhpValue, PhpValue)>>,
     /// Counter for anonymous-class unique names.
     pub(crate) anonymous_seq: usize,
     /// `class_alias` map: alias (lower) -> canonical original (lower).
@@ -216,7 +212,6 @@ pub struct RequestIsolate {
     pub(crate) in_error_handler: bool,
     pub(crate) active_fiber: Option<ObjectId>,
     pub(crate) plain_object_gc_at: Option<usize>,
-    plain_object_gc_claimed: bool,
     pub(crate) gc: crate::heap::GcState,
     pub(crate) returned_reference: Option<RefId>,
     pub(crate) native_reference_requested: bool,
@@ -301,7 +296,6 @@ impl RequestIsolate {
             superglobals: IndexMap::new(),
             frames: vec![CallFrame::default()],
             unwinds: Vec::new(),
-            force_ast_control: false,
             disable_specialization: std::env::var_os("PHC_DISABLE_SPECIALIZATION")
                 .is_some_and(|v| v == "1"),
             inline_caches: Default::default(),
@@ -309,6 +303,7 @@ impl RequestIsolate {
             parked_registers: Vec::new(),
             bytecode_frames: Vec::new(),
             operator_counts: None,
+            generations: Default::default(),
             ctx_stack: vec![Arc::new(FileCtx::default())],
             functions: IndexMap::new(),
             classes,
@@ -350,19 +345,15 @@ impl RequestIsolate {
             ext_roots: FxHashMap::default(),
             native_called_class: None,
             request_failed: false,
-            collecting_generator: false,
-            generator_next_key: 0,
             quota: phc_value::quota::Quota::new(),
             peak_heap_bytes: 0,
             gc_alloc_count: 0,
             constant_evaluations: Vec::new(),
-            generator_items: None,
             anonymous_seq: 0,
             class_aliases: IndexMap::new(),
             in_error_handler: false,
             active_fiber: None,
             plain_object_gc_at: None,
-            plain_object_gc_claimed: false,
             gc: crate::heap::GcState::default(),
             returned_reference: None,
             native_reference_requested: false,
@@ -935,7 +926,7 @@ impl RequestIsolate {
     /// `set_error_handler()`. A user handler may throw (e.g. `ErrorException`), which propagates.
     pub fn raise(&mut self, level: i64, message: &str) -> Result<(), VmSignal> {
         let mut ctx = crate::CallContext::new(vec![], false, self.current_line);
-        let result = self.raise_native(level, message, &mut ctx);
+        let result = self.raise_native(level, message, &mut ctx, PhpValue::Null);
         self.drive_native(&mut ctx, result).map(|_| ())
     }
 
@@ -944,6 +935,7 @@ impl RequestIsolate {
         level: i64,
         message: &str,
         ctx: &mut crate::CallContext,
+        success: PhpValue,
     ) -> Result<PhpValue, VmSignal> {
         let file = self.current_file();
         let line = self.current_line;
@@ -954,7 +946,7 @@ impl RequestIsolate {
             line,
         });
         if self.silence_depth > 0 {
-            return Ok(PhpValue::Bool(true));
+            return Ok(success);
         }
         if !self.in_error_handler
             && let Some(handler) = self.error_handlers.last().cloned()
@@ -975,12 +967,12 @@ impl RequestIsolate {
                     if matches!(result?.0, PhpValue::Bool(false)) {
                         iso.report_error(level, &message, &file, line)?;
                     }
-                    Ok(PhpValue::Bool(true))
+                    Ok(success)
                 },
             );
         }
         self.report_error(level, message, &file, line)?;
-        Ok(PhpValue::Bool(true))
+        Ok(success)
     }
 
     fn report_error(
@@ -1119,6 +1111,9 @@ impl RequestIsolate {
             .saturating_add(self.arena.estimated_bytes())
             .saturating_add(self.resources.estimated_bytes())
             .saturating_add(self.frames.capacity() * size_of::<CallFrame>())
+            .saturating_add(
+                self.bytecode_frames.capacity() * size_of::<crate::vm_dispatch::BytecodeFrame>(),
+            )
             .saturating_add(self.native_frames.capacity() * size_of::<crate::native::NativeFrame>())
             .saturating_add(self.parked_registers.capacity() * size_of::<VarSlot>())
             .saturating_add(self.unwinds.capacity() * size_of::<crate::vm_dispatch::Transfer>())
@@ -1322,39 +1317,30 @@ impl RequestIsolate {
                 return Err(self.throw_error("ParseError", &e.to_string()));
             }
         };
-        self.exec_with_context(
-            program.program.clone(),
-            program.ctx.clone(),
-            Some(&program.entry),
-        )
+        self.exec_with_context(program.program.clone(), program.ctx.clone(), &program.entry)
     }
 
     pub fn exec_program(&mut self, program: Arc<Program>) -> Result<PhpValue, VmSignal> {
         let unit = crate::compiled::CompiledUnit::build(program, &Arc::default(), 0)
             .map_err(|e| self.fatal(format!("Bytecode verification failed: {e}")))?;
-        self.exec_with_context(unit.program.clone(), unit.ctx.clone(), Some(&unit.entry))
+        self.exec_with_context(unit.program.clone(), unit.ctx.clone(), &unit.entry)
     }
 
     fn exec_with_context(
         &mut self,
         program: Arc<Program>,
         ctx: Arc<FileCtx>,
-        entry: Option<&crate::compiled::CompiledBody>,
+        entry: &crate::bytecode::VerifiedChunk,
     ) -> Result<PhpValue, VmSignal> {
         let _scope = self.quota.enter();
+        if let Some(unit) = ctx.unit.compiled()
+            && unit.compiled_count() > 1
+        {
+            self.generations.entry(unit.unit_id()).or_insert(unit);
+        }
         self.ctx_stack.push(ctx);
         self.hoist_declarations(&program.statements);
-        let main_boundary = self.plain_object_gc_at.is_some()
-            && self.ctx_stack.len() == 2
-            && self.frames.len() == 1
-            && !std::mem::replace(&mut self.plain_object_gc_claimed, true);
-        let result = if let Some(crate::compiled::CompiledBody::Verified(code)) = entry
-            && !self.force_ast_control
-        {
-            self.execute_verified_stmt_chunk(code)
-        } else {
-            self.exec_block_with_boundaries(&program.statements, main_boundary)
-        };
+        let result = self.execute_verified_stmt_chunk(entry);
         self.ctx_stack.pop();
         match result {
             Ok(()) => Ok(PhpValue::Int(1)),
@@ -1390,20 +1376,20 @@ impl RequestIsolate {
         crate::telemetry::Counter::Script.increment();
         let program = phc_syntax::parse_php_source(&source, Some(path))
             .map_err(|e| self.throw_error("ParseError", &e.to_string()))?;
-        let mut ctx = scan_file_ctx(
-            &program.statements,
-            program.file_path,
-            program.strict_types,
-            None,
-        );
+        let unit = crate::compiled::CompiledUnit::build(Arc::new(program), &Arc::default(), 0)
+            .map_err(|e| self.throw_error("ParseError", &e.to_string()))?;
+        if unit.compiled_count() > 1 {
+            self.generations.insert(unit.unit_id(), unit.clone());
+        }
+        let mut ctx = (*unit.ctx).clone();
         ctx.eval_source = true;
         self.ctx_stack.push(Arc::new(ctx));
         let function = self.frame_mut().function_name.take();
         let by_ref = std::mem::replace(&mut self.frame_mut().returns_reference, false);
         let returned = self.frame_mut().returned_reference.take();
         let line = self.current_line;
-        self.hoist_declarations(&program.statements);
-        let result = self.exec_block(&program.statements);
+        self.hoist_declarations(&unit.program.statements);
+        let result = self.execute_verified_stmt_chunk(&unit.entry);
         self.current_line = line;
         self.frame_mut().function_name = function;
         self.frame_mut().returns_reference = by_ref;

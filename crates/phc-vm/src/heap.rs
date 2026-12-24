@@ -145,14 +145,9 @@ impl RequestIsolate {
         trace.walk(self).expect("unbounded trace");
         if !trace.objects.contains(&id) {
             self.gc.finalized_objects.insert(id);
-            return ctx.invoke(
-                PhpValue::from_array(phc_value::PhpArray::from_vec(vec![
-                    PhpValue::Object(id),
-                    PhpValue::from_string("__destruct"),
-                ])),
-                vec![],
-                |_, _, answer| answer.map(|_| PhpValue::Null),
-            );
+            return ctx.invoke(Self::destructor(id), vec![], |_, _, answer| {
+                answer.map(|_| PhpValue::Null)
+            });
         }
         Ok(PhpValue::Null)
     }
@@ -188,16 +183,31 @@ impl RequestIsolate {
     /// Re-entrant calls (e.g. from inside `__destruct()`) return `Ok(0)` immediately without
     /// corrupting GC state or double-finalizing objects.
     pub fn collect_cycles(&mut self) -> Result<usize, crate::VmSignal> {
+        let mut ctx = crate::CallContext::new(vec![], false, self.current_line);
+        let outcome = self.collect_cycles_native(&mut ctx);
+        self.drive_native(&mut ctx, outcome)
+            .map(|value| value.to_int() as usize)
+    }
+
+    pub fn collect_cycles_native(
+        &mut self,
+        ctx: &mut crate::CallContext,
+    ) -> Result<PhpValue, crate::VmSignal> {
         if self.gc.running {
-            return Ok(0);
+            return Ok(PhpValue::Int(0));
         }
         self.gc.running = true;
-        let result = self.collect_cycles_inner();
-        self.gc.running = false;
+        let result = self.prepare_collection(ctx);
+        if ctx.pending.is_none() {
+            self.gc.running = false;
+        }
         result
     }
 
-    fn collect_cycles_inner(&mut self) -> Result<usize, crate::VmSignal> {
+    fn prepare_collection(
+        &mut self,
+        ctx: &mut crate::CallContext,
+    ) -> Result<PhpValue, crate::VmSignal> {
         let initial = self.trace_reachable(None).expect("unbounded trace");
 
         let abandoned: Vec<_> = self
@@ -230,20 +240,42 @@ impl RequestIsolate {
             })
             .collect();
 
-        // Invoke `__destruct()` once per unreachable object.
-        for id in &to_finalize {
-            self.gc.finalized_objects.insert(*id);
-            self.call_method(*id, "__destruct", Vec::new())?;
+        if to_finalize.is_empty() {
+            return Ok(self.sweep(initial));
         }
+        self.resume_finalizers(ctx, to_finalize.into_iter())
+    }
 
-        // Resurrection recheck (PEP 442): re-trace from roots if any destructors ran,
-        // retaining any object resurrected during `__destruct()` and its transitive closure.
-        let reachable = if to_finalize.is_empty() {
-            initial
-        } else {
-            self.trace_reachable(None).expect("unbounded trace")
+    fn resume_finalizers(
+        &mut self,
+        ctx: &mut crate::CallContext,
+        mut pending: std::vec::IntoIter<ObjectId>,
+    ) -> Result<PhpValue, crate::VmSignal> {
+        let Some(id) = pending.next() else {
+            // A destructor may resurrect any part of its outgoing graph.
+            let live = self.trace_reachable(None).expect("unbounded trace");
+            let count = self.sweep(live);
+            self.gc.running = false;
+            return Ok(count);
         };
+        self.gc.finalized_objects.insert(id);
+        ctx.invoke(Self::destructor(id), vec![], move |iso, ctx, answer| {
+            if let Err(error) = answer {
+                iso.gc.running = false;
+                return Err(error);
+            }
+            iso.resume_finalizers(ctx, pending)
+        })
+    }
 
+    fn destructor(id: ObjectId) -> PhpValue {
+        PhpValue::from_array(phc_value::PhpArray::from_vec(vec![
+            PhpValue::Object(id),
+            PhpValue::from_string("__destruct"),
+        ]))
+    }
+
+    fn sweep(&mut self, reachable: ReachableGraph) -> PhpValue {
         let garbage: Vec<_> = self
             .arena
             .iter()
@@ -291,7 +323,7 @@ impl RequestIsolate {
         self.gc.runs = self.gc.runs.saturating_add(1);
         self.gc.collected = self.gc.collected.saturating_add(reclaimed as u64);
         self.reconcile_memory_accounting();
-        Ok(reclaimed)
+        PhpValue::Int(reclaimed as i64)
     }
 
     fn clear_dead_weak_entries(&mut self) {
@@ -589,11 +621,6 @@ impl<'a> Trace<'a> {
                         .iter()
                         .filter_map(crate::arena::PropertyValue::present),
                 )?;
-            }
-        }
-        if let Some(items) = &iso.generator_items {
-            for (key, value) in items {
-                self.values([key, value])?;
             }
         }
         if let Some(object) = iso.active_fiber {

@@ -99,9 +99,8 @@ fn memory_reset_peak_usage(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> 
     Ok(PhpValue::Null)
 }
 
-fn gc_collect_cycles(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    let reclaimed = iso.collect_cycles()?;
-    Ok(PhpValue::Int(reclaimed as i64))
+fn gc_collect_cycles(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    iso.collect_cycles_native(ctx)
 }
 
 fn gc_enable(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {

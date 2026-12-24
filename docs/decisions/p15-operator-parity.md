@@ -18,5 +18,5 @@ Keep integer operations on the shared checked arithmetic path. Before adding a f
 
 Build with `cargo build --locked -p phc-cli`. Run `python3 scripts/verify-operators.py` with PHP 8.4 available. The matrix compares CLI output including handler severity and message, exact float bits, final operands and process status. A second execution uses `phc run --operator-report` to require exact per-path counts on stderr. Each group runs in a fresh process with one operation shape and no other increments or decrements.
 
-- Add `--force-fallback` to turn every probe into a reference-parameter function. All values must still agree, and all eight groups expecting bytecode must fail their execution checks.
+- Since P31, the script runs both reference and value parameters through verified bytecode, with specialization enabled and disabled. The eligibility rules above describe the historical P15 implementation.
 - Use `--values-only --phc PATH` with a build of 216402c to reproduce the old string conversions without requiring the new reporting option.

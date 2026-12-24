@@ -282,8 +282,6 @@ fn run(
         argv.extend(args);
         let mut iso = cli_isolate(None, argv, memory_mb, timeout);
         if operator_report {
-            iso.force_ast_control =
-                std::env::var_os("PHC_FORCE_AST_CONTROL").is_some_and(|v| v == "1");
             iso.operator_counts = Some(Default::default());
         }
         if experimental_plain_object_gc {
@@ -303,8 +301,6 @@ fn run(
         }
         let mut iso = cli_isolate(Some(&path), args.clone(), memory_mb, timeout);
         if operator_report {
-            iso.force_ast_control =
-                std::env::var_os("PHC_FORCE_AST_CONTROL").is_some_and(|v| v == "1");
             iso.operator_counts = Some(Default::default());
         }
         if experimental_plain_object_gc {

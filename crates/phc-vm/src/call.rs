@@ -4,7 +4,7 @@ use crate::arena::{PhpObject, VarSlot};
 use crate::eval::{CallFrame, RequestIsolate, VmSignal};
 use crate::registry::{CallContext, FileCtx, NativeMethodFn, UserMethod};
 use indexmap::IndexMap;
-use phc_syntax::{CallArg, Expr, Param, Stmt};
+use phc_syntax::{Expr, Param};
 use phc_value::{ArrayKey, ClosureId, ObjectId, PhpArray, PhpValue};
 use std::sync::Arc;
 
@@ -31,7 +31,6 @@ pub struct Invocation {
     pub display_name: String,
     pub func_name: String,
     pub params: Arc<Vec<Param>>,
-    pub body: Arc<Vec<Stmt>>,
     pub ctx: Arc<FileCtx>,
     pub return_type: Option<String>,
     pub this: Option<ObjectId>,
@@ -54,7 +53,6 @@ impl Invocation {
             display_name: display,
             func_name: "{closure}".into(),
             params: c.params,
-            body: c.body,
             ctx: c.ctx,
             return_type: c.return_type,
             this: c.bound_this,
@@ -73,7 +71,6 @@ impl Invocation {
             display_name: def.name.clone(),
             func_name: def.name.clone(),
             params: def.params.clone(),
-            body: def.body.clone(),
             ctx: def.ctx.clone(),
             return_type: def.return_type.clone(),
             this: None,
@@ -87,7 +84,6 @@ impl Invocation {
 impl Invocation {
     pub(crate) fn method(
         m: crate::registry::UserMethod,
-        body: Arc<Vec<Stmt>>,
         this: Option<ObjectId>,
         static_class: &str,
         display: String,
@@ -100,7 +96,6 @@ impl Invocation {
             display_name: display,
             func_name: m.decl.name.clone(),
             params: Arc::clone(&m.params),
-            body,
             ctx: Arc::clone(&m.ctx),
             return_type: m.decl.return_type.clone(),
             this: if m.decl.is_static { None } else { this },
@@ -189,230 +184,6 @@ impl RequestIsolate {
         }
     }
 
-    /// Preserve ordinary read semantics while recording locations without evaluating effects twice.
-    fn eval_argument_value(
-        &mut self,
-        expr: &Expr,
-    ) -> Result<(PhpValue, Option<crate::eval::LPath>), VmSignal> {
-        use crate::eval::{LBase, LPath};
-        match expr {
-            Expr::FunctionCall { .. } | Expr::MethodCall { .. } | Expr::StaticCall { .. } => {
-                self.returned_reference = None;
-                let value = self.eval(expr)?;
-                let path = self.returned_reference.take().map(|id| LPath {
-                    base: LBase::Reference(id),
-                    dims: vec![],
-                });
-                Ok((value, path))
-            }
-            Expr::Variable(name) => Ok((
-                self.eval(expr)?,
-                Some(LPath {
-                    base: LBase::Var(name.clone()),
-                    dims: vec![],
-                }),
-            )),
-            Expr::VariableVariable(inner) => {
-                let n = self.eval(inner)?;
-                let name = self.to_str(&n)?;
-                let value = self.eval(&Expr::Variable(name.clone()))?;
-                Ok((
-                    value,
-                    Some(LPath {
-                        base: LBase::Var(name),
-                        dims: vec![],
-                    }),
-                ))
-            }
-            Expr::ArrayDimFetch {
-                target,
-                index: Some(index),
-            } => {
-                let (container, path) = self.eval_argument_value(target)?;
-                let key = self.eval(index)?;
-                let value = self.read_dim(&container, &key)?;
-                let path = if matches!(container, PhpValue::Array(_)) {
-                    if let Some(mut path) = path {
-                        path.dims.push(Some(self.array_key(&key)?));
-                        Some(path)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                Ok((value, path))
-            }
-            Expr::PropertyFetch {
-                target,
-                property,
-                nullsafe,
-            } => {
-                let target = self.eval(target)?;
-                if *nullsafe && target.is_null() {
-                    return Ok((PhpValue::Null, None));
-                }
-                let name = self.member_name(property)?;
-                let value = self.read_property(&target, &name)?;
-                let path = match target {
-                    PhpValue::Object(id) => Some(LPath {
-                        base: LBase::Prop(id, name),
-                        dims: vec![],
-                    }),
-                    _ => None,
-                };
-                Ok((value, path))
-            }
-            Expr::StaticProperty { .. } => {
-                let path = self.resolve_lpath(expr)?;
-                self.property_access(&path.base)?;
-                let value = self.read_initialized_property(&path)?;
-                Ok((value, Some(path)))
-            }
-            _ => Ok((self.eval(expr)?, None)),
-        }
-    }
-
-    pub fn eval_args(
-        &mut self,
-        args: &[CallArg],
-        params: Option<&[Param]>,
-    ) -> Result<EvaluatedArgs, VmSignal> {
-        self.eval_call_args(args, params, None)
-    }
-
-    pub(crate) fn eval_call_args(
-        &mut self,
-        args: &[CallArg],
-        params: Option<&[Param]>,
-        callee: Option<&str>,
-    ) -> Result<EvaluatedArgs, VmSignal> {
-        let mut positional = Vec::new();
-        let mut named = IndexMap::new();
-        let mut paths = Vec::new();
-        for arg in args {
-            let parameter = params.and_then(|ps| {
-                arg.name
-                    .as_ref()
-                    .and_then(|n| ps.iter().find(|p| &p.name == n))
-                    .or_else(|| ps.get(positional.len()))
-                    .or_else(|| ps.last().filter(|p| p.variadic))
-            });
-            let (value, path) = if let Some(param) = parameter.filter(|p| p.by_ref && !arg.unpack) {
-                if let Some(name) = callee
-                    && !self.is_lvalue_expr(&arg.value)
-                    && !matches!(
-                        arg.value,
-                        Expr::MethodCall { .. }
-                            | Expr::FunctionCall { .. }
-                            | Expr::StaticCall { .. }
-                    )
-                {
-                    return Err(self.throw_error(
-                        "Error",
-                        &format!(
-                            "{name}(): Argument #{} (${}) could not be passed by reference",
-                            positional.len() + 1,
-                            param.name
-                        ),
-                    ));
-                }
-                let path = self.resolve_lpath(&arg.value)?;
-                let id = self.make_path_ref(&path)?;
-                (
-                    self.refs.get(id).cloned().unwrap_or_default(),
-                    Some(crate::eval::LPath {
-                        base: crate::eval::LBase::Reference(id),
-                        dims: vec![],
-                    }),
-                )
-            } else {
-                self.eval_argument_value(&arg.value)?
-            };
-            if arg.unpack {
-                let array = match &value {
-                    PhpValue::Array(a) => Some(a.clone()),
-                    _ => None,
-                };
-                let entries = self.iterate_to_vec(value)?;
-                for (key, value) in entries {
-                    let mut item_path = path.as_ref().map(|p| {
-                        let mut p = p.clone();
-                        p.dims.push(Some(ArrayKey::from_value(&key)));
-                        self.reference_path(&p)
-                    });
-                    if let Some(array) = &array {
-                        let key = ArrayKey::from_value(&key);
-                        if let Some(id) = array.reference(&key) {
-                            item_path = Some(crate::eval::LPath {
-                                base: crate::eval::LBase::Reference(id),
-                                dims: vec![],
-                            });
-                        } else if item_path.is_none() {
-                            // Temporary array elements are valid reference arguments too.
-                            let id = self.refs.insert(value.clone());
-                            item_path = Some(crate::eval::LPath {
-                                base: crate::eval::LBase::Reference(id),
-                                dims: vec![],
-                            });
-                        }
-                    }
-                    let param = params.and_then(|ps| match &key {
-                        PhpValue::String(name) => ps
-                            .iter()
-                            .find(|p| Some(p.name.as_str()) == name.as_str())
-                            .or_else(|| ps.last().filter(|p| p.variadic)),
-                        _ => ps
-                            .get(positional.len())
-                            .or_else(|| ps.last().filter(|p| p.variadic)),
-                    });
-                    if param.is_some_and(|p| p.by_ref)
-                        && let Some(p) = &item_path
-                    {
-                        let id = self.make_path_ref(p)?;
-                        item_path = Some(crate::eval::LPath {
-                            base: crate::eval::LBase::Reference(id),
-                            dims: vec![],
-                        });
-                    }
-                    match key {
-                        PhpValue::String(name) => {
-                            paths.push(crate::references::ArgumentPath {
-                                position: None,
-                                name: Some(name.to_string()),
-                                path: item_path,
-                            });
-                            named.insert(name.to_string(), value);
-                        }
-                        _ => {
-                            paths.push(crate::references::ArgumentPath {
-                                position: Some(positional.len()),
-                                name: None,
-                                path: item_path,
-                            });
-                            positional.push(value);
-                        }
-                    }
-                }
-            } else if let Some(name) = &arg.name {
-                paths.push(crate::references::ArgumentPath {
-                    position: None,
-                    name: Some(name.clone()),
-                    path,
-                });
-                named.insert(name.clone(), value);
-            } else {
-                paths.push(crate::references::ArgumentPath {
-                    position: Some(positional.len()),
-                    name: None,
-                    path,
-                });
-                positional.push(value);
-            }
-        }
-        Ok((positional, named, paths))
-    }
-
     pub fn apply_evaluated_writebacks(
         &mut self,
         paths: &[crate::references::ArgumentPath],
@@ -426,24 +197,6 @@ impl RequestIsolate {
             {
                 self.write_path(path, value)?;
             }
-        }
-        Ok(())
-    }
-
-    pub fn apply_writebacks(
-        &mut self,
-        args: &[CallArg],
-        writebacks: IndexMap<usize, PhpValue>,
-    ) -> Result<(), VmSignal> {
-        for (idx, value) in writebacks {
-            let Some(arg) = args.get(idx) else { continue };
-            if arg.unpack || arg.name.is_some() || !self.is_lvalue_expr(&arg.value) {
-                continue;
-            }
-            if args[..idx].iter().any(|a| a.unpack || a.name.is_some()) {
-                continue;
-            }
-            self.assign_to(&arg.value, value)?;
         }
         Ok(())
     }
@@ -734,7 +487,7 @@ impl RequestIsolate {
                 v
             } else if let Some(d) = &p.default {
                 from_default = true;
-                self.eval(d)?
+                self.initializer(d)?
             } else {
                 let qualifier = if has_variadic || required < params.len() {
                     "at least"
@@ -800,20 +553,11 @@ impl RequestIsolate {
     }
 
     pub(crate) fn run_bound(&mut self, inv: &Invocation) -> Result<PhpValue, VmSignal> {
-        let returned = if !self.force_ast_control
-            && let Some(bc) = &inv.bytecode
-        {
-            self.execute_bound_chunk(bc)?
-        } else {
-            match self.exec_block(&inv.body) {
-                Ok(()) => None,
-                Err(VmSignal::Return(v)) => Some(v),
-                Err(VmSignal::Goto(label)) => {
-                    return Err(self.fatal(format!("'goto' to undefined label '{label}'")));
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        let bc = inv
+            .bytecode
+            .as_ref()
+            .ok_or_else(|| self.fatal("Missing verified function body"))?;
+        let returned = self.execute_bound_chunk(bc)?;
         self.validate_return(inv, returned)
     }
 
@@ -1069,7 +813,6 @@ impl RequestIsolate {
                     && def.return_type.is_none()
                     && def.params.iter().all(|p| p.type_hint.is_none())
                     && let Some(bc) = &def.bytecode
-                    && !self.force_ast_control
                     && bc.frame_free()
                     && positional.len() == usize::from(bc.chunk().param_count)
                 {
@@ -1362,28 +1105,64 @@ impl RequestIsolate {
         Some(self.closures.insert(c))
     }
 
+    pub(crate) fn invoke_bound_closure(
+        &mut self,
+        ctx: &mut CallContext,
+        cid: ClosureId,
+        mut args: Vec<PhpValue>,
+        mut named: IndexMap<String, PhpValue>,
+    ) -> Result<PhpValue, VmSignal> {
+        let this = if args.is_empty() {
+            named.shift_remove("newThis").ok_or_else(|| {
+                self.throw_error(
+                    "ArgumentCountError",
+                    "Closure::call() expects at least 1 argument, 0 given",
+                )
+            })?
+        } else {
+            args.remove(0)
+        };
+        let PhpValue::Object(id) = this else {
+            return Err(self.throw_error(
+                "TypeError",
+                &format!(
+                    "Closure::call(): Argument #1 ($newThis) must be of type object, {} given",
+                    this.type_name()
+                ),
+            ));
+        };
+        let class = self.object_class_lower(id);
+        if self.extensions.classes.contains_key(&class) {
+            let message = format!(
+                "Cannot bind closure to scope of internal class {}",
+                self.class_display_name(&class)
+            );
+            return self.raise_native(crate::eval::E_WARNING, &message, ctx, PhpValue::Null);
+        }
+        let bound = self
+            .rebind_closure(cid, Some(id), None)
+            .ok_or_else(|| self.throw_error("Error", "Closure no longer exists"))?;
+        let result = ctx.invoke(PhpValue::Closure(bound), args, |_, _, answer| {
+            answer.map(|v| v.0)
+        });
+        ctx.pending.as_mut().unwrap().named = named;
+        result
+    }
+
     fn call_closure_method(
         &mut self,
         cid: ClosureId,
         method: &str,
-        mut positional: Vec<PhpValue>,
+        positional: Vec<PhpValue>,
         named: IndexMap<String, PhpValue>,
     ) -> CallResult {
         match method.to_ascii_lowercase().as_str() {
             "__invoke" => self.call_closure(cid, positional, named),
             "call" => {
-                if positional.is_empty() {
-                    return Err(self.throw_error(
-                        "ArgumentCountError",
-                        "Closure::call() expects at least 1 argument",
-                    ));
-                }
-                let new_this = match positional.remove(0) {
-                    PhpValue::Object(id) => Some(id),
-                    _ => None,
-                };
-                let bound = self.rebind_closure(cid, new_this, None).unwrap_or(cid);
-                self.call_closure(bound, positional, named)
+                let mut ctx = CallContext::new(vec![], false, self.current_line);
+                let result = self.invoke_bound_closure(&mut ctx, cid, positional, named);
+                self.drive_native(&mut ctx, result)
+                    .map(|v| (v, IndexMap::new()))
             }
             "bindto" => {
                 let new_this = match positional.first() {
@@ -1508,14 +1287,14 @@ impl RequestIsolate {
         match method {
             MethodRef::User(m) => {
                 let display = format!("{}::{}", m.owner, m.decl.name);
-                let Some(body) = m.body.clone() else {
+                if m.body.is_none() {
                     return Err(self.throw_error(
                         "Error",
                         &format!("Cannot call abstract method {display}()"),
                     ));
                 };
                 self.invoke_user(
-                    Invocation::method(m, body, this, static_class, display),
+                    Invocation::method(m, this, static_class, display),
                     positional,
                     named,
                 )
@@ -1775,21 +1554,6 @@ impl RequestIsolate {
         Err(self.throw_error("Error", &format!("Class \"{fq}\" not found")))
     }
 
-    pub fn resolve_class_expr(&mut self, expr: &Expr) -> Result<String, VmSignal> {
-        match expr {
-            Expr::Constant(name) => self.resolve_class_name_to_lower(name),
-            other => match self.eval(other)? {
-                PhpValue::String(s) => self.resolve_class_name_to_lower(&format!(
-                    "\\{}",
-                    s.to_utf8_lossy().trim_start_matches('\\')
-                )),
-                PhpValue::Object(id) => Ok(self.object_class_lower(id)),
-                PhpValue::Closure(_) => Ok("closure".into()),
-                _ => Err(self.throw_error("Error", "Cannot use value as class name")),
-            },
-        }
-    }
-
     pub fn find_class_constant(
         &mut self,
         class_lower: &str,
@@ -1882,16 +1646,19 @@ impl RequestIsolate {
 
     /// Allocate declared slots from the request's evaluated defaults.
     pub fn create_object(&mut self, class_lower: &str) -> Result<ObjectId, VmSignal> {
+        self.create_canonical_object(&self.canonical_class_key(class_lower))
+    }
+
+    fn create_canonical_object(&mut self, class: &str) -> Result<ObjectId, VmSignal> {
         use crate::arena::{PropertyValue, VarSlot};
-        let class = self.canonical_class_key(class_lower);
-        let layout = self.class_def(&class).and_then(|d| d.layout.clone());
+        let layout = self.class_def(class).and_then(|d| d.layout.clone());
         let throwable = layout
             .as_ref()
-            .map_or_else(|| self.instance_of(&class, "throwable"), |l| l.throwable);
+            .map_or_else(|| self.instance_of(class, "throwable"), |l| l.throwable);
         let mut obj = if let Some(layout) = layout {
             let fixed = if let Some(defaults) = self
                 .classes
-                .get(&class)
+                .get(class)
                 .and_then(|d| d.resolved_defaults.as_ref())
             {
                 defaults.clone()
@@ -1909,14 +1676,14 @@ impl RequestIsolate {
                     values.push(PropertyValue::Present(VarSlot::Value(v)));
                 }
                 let defaults = values.into_boxed_slice();
-                if let Some(state) = self.classes.get_mut(&class) {
+                if let Some(state) = self.classes.get_mut(class) {
                     state.resolved_defaults = Some(defaults.clone());
                 }
                 defaults
             };
             PhpObject::linked(layout, fixed)
         } else {
-            PhpObject::new(self.class_display_name(&class))
+            PhpObject::new(self.class_display_name(class))
         };
         if throwable {
             obj.initialize_property("trace".into(), self.exception_trace());
@@ -1981,7 +1748,7 @@ impl RequestIsolate {
             };
             return Err(self.throw_error("Error", &format!("Cannot instantiate {kind} {name}")));
         }
-        let id = self.create_object(&class_key)?;
+        let id = self.create_canonical_object(&class_key)?;
         Ok((id, name))
     }
 

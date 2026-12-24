@@ -1,4 +1,5 @@
-"""Check both execution engines against PHP 8.4 using a traced update as a path witness."""
+"""Check both register dispatch modes against PHP 8.4 using a traced update as a path witness."""
+import itertools
 import json
 import os
 import subprocess
@@ -6,16 +7,16 @@ import sys
 
 
 def compare(expr, body, count):
-    for path, ref in (("bytecode", ""), ("ast", "&")):
+    for disabled, ref in itertools.product(("0", "1"), ("", "&")):
         source = f"function probe({ref}$a, $k) {{ $i=0; $i++; return {expr}; }}\n" + body
         oracle = subprocess.run(["php8.4", "-r", source], capture_output=True, check=True)
         result = subprocess.run([sys.argv[1], "run", "--operator-report", "-r", source],
-                                env=dict(os.environ, PHC_FORCE_AST_CONTROL=str(int(path == "ast"))),
+                                env=dict(os.environ, PHC_DISABLE_SPECIALIZATION=disabled),
                                 capture_output=True, check=True)
         assert not oracle.stderr and oracle.stdout == result.stdout, (oracle, result)
         assert json.loads(result.stderr) == {"event": "operator_counts", "ast": 0,
-                                              "bytecode": 0, path: count}, result.stderr
-        print(path, result.stdout.decode())
+                                              "bytecode": count}, result.stderr
+        print("generic" if disabled == "1" else "specialized", result.stdout.decode())
 
 
 compare("$a[$k]", r'''

@@ -3,10 +3,10 @@
 use std::process::Command;
 
 #[test]
-fn operator_report_distinguishes_real_dispatch_and_fallback() {
-    for (control, ast, bytecode) in [("0", 0, 5), ("1", 5, 0)] {
+fn operator_report_counts_both_register_modes() {
+    for control in ["0", "1"] {
         let result = Command::new(env!("CARGO_BIN_EXE_phc"))
-            .env("PHC_FORCE_AST_CONTROL", control)
+            .env("PHC_DISABLE_SPECIALIZATION", control)
             .args([
                 "run",
                 "--operator-report",
@@ -29,7 +29,7 @@ fn operator_report_distinguishes_real_dispatch_and_fallback() {
         );
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&result.stderr).unwrap(),
-            serde_json::json!({"event":"operator_counts","ast":ast,"bytecode":bytecode})
+            serde_json::json!({"event":"operator_counts","ast":0,"bytecode":5})
         );
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run from the repository root with the CLI and check_lowering example paths."""
+"""Require verified register code for every fixture and generated differential input."""
 import argparse
 from pathlib import Path
 import runpy
@@ -47,6 +47,9 @@ def main():
                 flags = ["--php", "php8.4", "--phc", args.phc]
             with patch.object(sys, "argv", [str(script), *flags]), patch.object(subprocess, "run", capture):
                 runpy.run_path(str(script), run_name="__main__")
+        if not sources:
+            raise RuntimeError("No generated differential programs were captured")
+        print(f"Checking {len(paths)} programs including {len(sources)} generated sources", flush=True)
         raise SystemExit(run([args.checker, *paths]).returncode)
 
 

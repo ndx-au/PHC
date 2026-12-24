@@ -2,7 +2,7 @@
 
 //! Safe-Rust bytecode VM dispatch loop for [`VerifiedChunk`]s.
 //!
-//! Executes verified bytecode chunks with a flat register window, falling back seamlessly to `phc-vm`'s AST/runtime helpers for non-fast-path
+//! Executes verified bytecode chunks with a flat register window, using shared runtime helpers for non-fast-path
 //! operations and calls. Active bytecode frames are pushed onto `RequestIsolate::bytecode_frames`
 //! across any call boundary so the `P05` cycle-collecting GC traces all live roots.
 
@@ -93,7 +93,8 @@ impl Control {
     }
 }
 pub(crate) struct FiberRun {
-    inv: Invocation,
+    entry: Option<Box<crate::CallContext>>,
+    pub child: Option<(phc_value::ObjectId, crate::fiber::Action)>,
     pub locals: Vec<PhpValue>,
     stack: Vec<VmFrame>,
     paused: Option<(Control, usize, usize)>,
@@ -105,21 +106,12 @@ impl FiberRun {
         callback: &PhpValue,
         args: Vec<PhpValue>,
     ) -> Result<Self, VmSignal> {
-        let mut inv = iso.callback_target(callback).ok_or_else(|| {
-            iso.throw_error("FiberError", "Fiber callback requires a PHP function")
-        })?;
-        iso.check_user_depth()?;
-        iso.begin_user(&mut inv, args, &mut IndexMap::new())?;
-        let code = inv.bytecode.as_ref().unwrap();
-        let locals = code
-            .chunk()
-            .local_names
-            .iter()
-            .map(|name| iso.read_var(name).unwrap_or_default())
-            .collect();
+        let mut ctx = Box::new(crate::CallContext::new(vec![], false, iso.current_line));
+        ctx.invoke(callback.clone(), args, |_, _, answer| answer.map(|v| v.0))?;
         Ok(Self {
-            inv,
-            locals,
+            entry: Some(ctx),
+            child: None,
+            locals: vec![],
             stack: vec![],
             paused: None,
             closing: false,
@@ -151,19 +143,28 @@ impl FiberRun {
         iso: &mut RequestIsolate,
         input: Option<Result<PhpValue, VmSignal>>,
     ) -> Result<PhpValue, VmSignal> {
-        let code = self.inv.bytecode.clone().unwrap();
+        // A single verified return slot lets native and PHP entry callables
+        // share the exact same continuation and exception paths.
+        static ENTRY: std::sync::LazyLock<VerifiedChunk> = std::sync::LazyLock::new(|| {
+            verify_chunk(Chunk {
+                code: vec![Op::PushNull, Op::Return],
+                lines: vec![0; 2],
+                constants: vec![],
+                local_names: vec![],
+                param_count: 0,
+                max_stack_depth: 1,
+            })
+            .expect("valid fiber return slot")
+        });
         let mut locals = std::mem::take(&mut self.locals);
-        let result = iso.dispatch_resumable(&code, &mut locals, &mut [], None, input, Some(self));
+        let result = iso.dispatch_resumable(&ENTRY, &mut locals, &mut [], None, input, Some(self));
         self.locals = locals;
-        if self.suspended() || self.closing {
-            return result.map(Option::unwrap_or_default);
-        }
-        let value = result.and_then(|v| iso.validate_return(&self.inv, v));
-        iso.finish_user(&self.inv, false, value).map(|v| v.0)
+        result.map(Option::unwrap_or_default)
     }
 }
 
 enum Step {
+    Switch((phc_value::ObjectId, crate::fiber::Action), usize, usize),
     Suspend(PhpValue, usize, usize),
     Native(
         Box<crate::CallContext>,
@@ -310,6 +311,15 @@ impl RequestIsolate {
         result
     }
 
+    // Only the periodic quota check can run a collection from tick().
+    fn register_tick(&mut self, locals: &mut Vec<PhpValue>) -> Result<(), VmSignal> {
+        if (self.limits.current_ticks + 1).is_multiple_of(1024) {
+            self.with_rooted_frame(locals, Self::tick)
+        } else {
+            self.tick()
+        }
+    }
+
     fn dispatch_chunk(
         &mut self,
         verified: &VerifiedChunk,
@@ -363,10 +373,10 @@ impl RequestIsolate {
             if !self.property_visible(&owner, m.decl.visibility) {
                 return None;
             }
-            let body = m.body.clone()?;
+            m.body.as_ref()?;
             let display = format!("{}::{}", m.owner, m.decl.name);
             let this = (!m.decl.is_static).then_some(*id);
-            Some(Invocation::method(m, body, this, class, display))
+            Some(Invocation::method(m, this, class, display))
         };
         let inv = match target {
             PhpValue::Closure(id) => {
@@ -428,7 +438,10 @@ impl RequestIsolate {
             fault_pc: 0,
         };
         let mut injected = None;
-        let mut queued = None;
+        let mut queued = fiber
+            .as_mut()
+            .and_then(|f| f.entry.take())
+            .map(|ctx| Step::Native(ctx, Ok(PhpValue::Null), 1, 0));
         if let Some(run) = fiber.as_mut()
             && let Some((control, resume, dst)) = run.paused.take()
         {
@@ -436,6 +449,11 @@ impl RequestIsolate {
             state = control;
             pc = resume;
             match input {
+                Some(answer) if self.native_at(0, stack.len()) => {
+                    // The callback was Fiber::suspend itself. Feed the result
+                    // through its caller before advancing the PHP window.
+                    queued = Some(self.resume_native(locals, answer.map(|v| (v, IndexMap::new()))));
+                }
                 Some(Ok(v)) => locals[dst] = v,
                 Some(Err(e)) => injected = Some(e),
                 None => {
@@ -495,6 +513,23 @@ impl RequestIsolate {
                             resume,
                             dst,
                         });
+                        if crate::fiber::is_suspend_callback(&target) {
+                            if fiber.as_ref().is_some_and(|run| !run.closing) {
+                                step = Ok(Step::Suspend(
+                                    args.into_iter()
+                                        .next()
+                                        .or_else(|| named.get("value").cloned())
+                                        .unwrap_or_default(),
+                                    resume,
+                                    dst,
+                                ));
+                                break;
+                            }
+                            let error =
+                                self.throw_error("FiberError", "Cannot suspend outside of a fiber");
+                            step = Ok(self.resume_native(locals, Err(error)));
+                            continue;
+                        }
                         if let Some(inv) = self.callback_target(&target) {
                             self.argument_paths = (!paths.is_empty()).then_some(paths);
                             step = Ok(Step::Call(Box::new(inv), args, named, resume, dst));
@@ -569,6 +604,20 @@ impl RequestIsolate {
             }
             let mut branch = None;
             let mut result = match step {
+                Ok(Step::Switch(command, resume, dst)) => {
+                    if let Some(run) = fiber.as_mut()
+                        && !run.closing
+                    {
+                        run.stack = stack;
+                        run.paused = Some((state, resume, dst));
+                        run.child = Some(command);
+                        return Ok(None);
+                    }
+                    Err(self.throw_error(
+                        "FiberError",
+                        "Cannot switch fibers in this execution context",
+                    ))
+                }
                 Ok(Step::Suspend(value, resume, dst)) => {
                     if let Some(run) = fiber.as_mut()
                         && !run.closing
@@ -842,9 +891,9 @@ impl RequestIsolate {
                 }
                 let class = &self.arena.get(*id)?.class_name;
                 let display = format!("{}::{}", m.owner, m.decl.name);
-                let body = m.body.clone()?;
+                m.body.as_ref()?;
                 let receiver = (!m.decl.is_static).then_some(*id);
-                Invocation::method(m, body, receiver, class, display)
+                Invocation::method(m, receiver, class, display)
             }
             Some(_) => return None,
             None => {
@@ -881,8 +930,8 @@ impl RequestIsolate {
         }
         .unwrap_or_else(|| self.class_display_name(class));
         let display = format!("{}::{}", m.owner, m.decl.name);
-        let body = m.body.clone()?;
-        Some(Invocation::method(m, body, receiver, &called, display))
+        m.body.as_ref()?;
+        Some(Invocation::method(m, receiver, &called, display))
     }
 
     fn magic_arguments(
@@ -1406,7 +1455,7 @@ impl RequestIsolate {
                     use crate::bytecode::InvokeKind;
                     self.current_line = line;
                     self.check_control_budget()?;
-                    self.tick()?;
+                    self.register_tick(locals)?;
                     let target = std::mem::take(&mut locals[a]);
                     let name = self.to_str(&std::mem::take(&mut locals[b]))?;
                     self.flush_bindings(chunk, locals, bindings);
@@ -1461,22 +1510,19 @@ impl RequestIsolate {
                     }
                     if let PhpValue::Closure(id) = &target
                         && name.eq_ignore_ascii_case("call")
-                        && !args.is_empty()
                     {
-                        let mut positional = args;
-                        let this = match positional.remove(0) {
-                            PhpValue::Object(id) => Some(id),
-                            _ => None,
-                        };
-                        let bound = self.rebind_closure(*id, this, None).unwrap_or(*id);
                         let mut ctx =
                             Box::new(crate::CallContext::new(vec![], false, self.current_line));
-                        let result =
-                            ctx.invoke(PhpValue::Closure(bound), positional, |_, _, answer| {
-                                answer.map(|v| v.0)
-                            });
-                        ctx.pending.as_mut().unwrap().named = named;
+                        let result = self.with_rooted_frame(locals, |iso| {
+                            iso.invoke_bound_closure(&mut ctx, *id, args, named)
+                        });
                         return Ok(Step::Native(ctx, result, pc, dst));
+                    }
+                    let mut args = args;
+                    if let Some(command) =
+                        crate::fiber::nested_action(self, &target, &name, &mut args)?
+                    {
+                        return Ok(Step::Switch(command, pc, dst));
                     }
                     let (value,writebacks)=self.with_rooted_frame(locals,|iso|iso.with_argument_paths(paths.clone(),|iso| match kind {
                         InvokeKind::Static(forward)=>iso.call_static_method(&target.to_php_string(),&name,args,named,forward),
@@ -2027,10 +2073,12 @@ impl RequestIsolate {
                     let limit = self.limits.max_memory_bytes;
                     if limit > 0 && buf.len().saturating_add(suffix.len()) > limit {
                         self.current_line = line;
-                        self.check_budget(buf.len().saturating_add(suffix.len()))?;
+                        self.with_rooted_frame(locals, |iso| {
+                            iso.check_budget(buf.len().saturating_add(suffix.len()))
+                        })?;
                     }
                     buf.push_bytes(suffix.as_bytes());
-                    self.check_native_budget()?;
+                    self.with_rooted_frame(locals, Self::check_native_budget)?;
                     let result = PhpValue::String(buf);
                     if let Op::ConcatLocal { slot, keep } = op {
                         if keep {
@@ -2148,7 +2196,7 @@ impl RequestIsolate {
                     if !verified.handlers.is_empty() {
                         if target as usize <= ins_pc {
                             self.check_control_budget()?;
-                            self.tick()?;
+                            self.register_tick(locals)?;
                         }
                         return Ok(Step::Jump(target as usize));
                     }
@@ -2177,7 +2225,7 @@ impl RequestIsolate {
                 Op::Statement | Op::CheckLimits => {
                     self.current_line = line;
                     if matches!(op, Op::Statement) {
-                        self.tick()?;
+                        self.register_tick(locals)?;
                     }
                     if self.gc_alloc_count >= 256 {
                         self.with_rooted_frame(locals, Self::maybe_reclaim_plain_objects)?;
@@ -2230,7 +2278,7 @@ impl RequestIsolate {
                     line,
                 } => {
                     self.current_line = line;
-                    self.tick()?;
+                    self.register_tick(locals)?;
                     self.check_control_budget()?;
                     let dynamic = name_const.is_none();
                     let start = dst + usize::from(dynamic);
@@ -2340,7 +2388,7 @@ impl RequestIsolate {
                         }
                     };
                     self.current_line = call_line;
-                    self.tick()?;
+                    self.register_tick(locals)?;
                     self.check_control_budget()?;
                     let argc_usize = usize::from(argc);
                     let start = dst + usize::from(matches!(op, Op::CallMethod { .. }));
@@ -2472,22 +2520,20 @@ impl RequestIsolate {
                     }
                     if let PhpValue::Closure(id) = receiver.as_ref().unwrap_or(&PhpValue::Null)
                         && fn_name.eq_ignore_ascii_case("call")
-                        && !call_args.is_empty()
                     {
-                        let mut positional = call_args;
-                        let this = match positional.remove(0) {
-                            PhpValue::Object(id) => Some(id),
-                            _ => None,
-                        };
-                        let bound = self.rebind_closure(*id, this, None).unwrap_or(*id);
                         let mut ctx =
                             Box::new(crate::CallContext::new(vec![], false, self.current_line));
-                        let result =
-                            ctx.invoke(PhpValue::Closure(bound), positional, |_, _, answer| {
-                                answer.map(|v| v.0)
-                            });
-                        ctx.pending.as_mut().unwrap().named = IndexMap::new();
+                        let result = self.with_rooted_frame(locals, |iso| {
+                            iso.invoke_bound_closure(&mut ctx, *id, call_args, IndexMap::new())
+                        });
                         return Ok(Step::Native(ctx, result, pc, dst));
+                    }
+                    let mut call_args = call_args;
+                    if let Some(target) = &receiver
+                        && let Some(command) =
+                            crate::fiber::nested_action(self, target, &fn_name, &mut call_args)?
+                    {
+                        return Ok(Step::Switch(command, pc, dst));
                     }
                     let (value, _) = self.with_rooted_frame(locals, |iso| match receiver {
                         Some(target) => iso.call_method_on_value(
@@ -2535,7 +2581,7 @@ impl RequestIsolate {
             }
             if matches!(op, Op::Jump(_) | Op::JumpIfTrue(_) | Op::JumpIfFalse(_)) && pc <= ins_pc {
                 self.check_control_budget()?;
-                self.tick()?;
+                self.register_tick(locals)?;
             }
             let written = match op {
                 Op::StoreLocal(slot)
@@ -2630,7 +2676,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_leaf_falls_back_without_replaying_a_write() {
+    fn failed_shift_preserves_the_previous_write() {
         let mut iso = RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
         let outcome = iso.execute_source(
             r#"<?php
@@ -2651,11 +2697,6 @@ mod tests {
             None,
         );
         assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
-        assert!(
-            iso.classes["counter"].methods["step"]
-                .integer_leaf
-                .is_some()
-        );
         assert_eq!(iso.take_output(), b"45");
     }
 
@@ -2688,7 +2729,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_method_dispatch_matches_forced_ast() {
+    fn typed_method_dispatch_matches_generic_registers() {
         let source = r#"<?php
             interface Item {}
             class Counter implements Item {
@@ -2707,7 +2748,7 @@ mod tests {
         "#;
         for fallback in [false, true] {
             let mut iso = RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
-            iso.force_ast_control = fallback;
+            iso.disable_specialization = fallback;
             let outcome = iso.execute_source(source, None);
             assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
             for name in ["step", "run"] {

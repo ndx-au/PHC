@@ -21,7 +21,6 @@ pub mod fast_hash;
 pub mod fiber;
 pub mod filesystem;
 pub mod heap;
-mod integer_leaf;
 pub mod language;
 pub mod layout;
 pub mod native;

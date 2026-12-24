@@ -1092,7 +1092,7 @@ fn trigger_error(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
             "trigger_error(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED",
         ));
     }
-    let value = iso.raise_native(level, &msg, ctx)?;
+    let value = iso.raise_native(level, &msg, ctx, PhpValue::Bool(true))?;
     if level == E_USER_ERROR && ctx.pending.is_none() {
         return Err(VmSignal::Exit(255));
     }

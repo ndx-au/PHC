@@ -19,37 +19,19 @@ fn address<T>(value: &T) -> usize {
 }
 
 #[derive(Debug)]
-pub enum CompiledBody {
-    Verified(Code),
-    // The owner retains the AST, including the original statement addresses.
-    Fallback,
-}
-impl CompiledBody {
-    fn from_code(code: Option<Code>) -> Self {
-        code.map_or(Self::Fallback, Self::Verified)
-    }
-    fn code(&self) -> Option<Code> {
-        match self {
-            Self::Verified(code) => Some(code.clone()),
-            Self::Fallback => None,
-        }
-    }
-}
-
-#[derive(Debug)]
 struct CompiledFunction {
     template: Arc<FunctionTemplate>,
-    body: CompiledBody,
+    body: Code,
 }
 #[derive(Debug)]
 struct CompiledClass {
     template: Arc<ClassTemplate>,
-    bodies: Box<[CompiledBody]>,
+    bodies: Box<[Code]>,
 }
 #[derive(Debug)]
 struct CompiledClosure {
     capture: Arc<Capture>,
-    body: CompiledBody,
+    body: Code,
 }
 
 #[derive(Default, Debug)]
@@ -59,7 +41,6 @@ struct Sites {
     methods: HashMap<usize, (usize, usize)>,
     closures: HashMap<usize, usize>,
     namespaces: HashMap<usize, Arc<FileCtx>>,
-    loops: HashMap<usize, Code>,
 }
 
 #[derive(Debug)]
@@ -70,13 +51,12 @@ pub struct CompiledUnit {
     symbols: SymbolTable,
     constants: Box<[FrozenValue]>,
     offsets: HashMap<usize, usize>,
-    pub(crate) entry: CompiledBody,
+    pub(crate) entry: Code,
     functions: Box<[CompiledFunction]>,
     classes: Box<[CompiledClass]>,
     closures: Box<[CompiledClosure]>,
     sites: Sites,
     compiled_count: usize,
-    fallback_count: usize,
     retained_bytes: u64,
 }
 const _: () = {
@@ -84,15 +64,15 @@ const _: () = {
     share::<CompiledUnit>();
 };
 
-fn checked(result: std::result::Result<VerifiedChunk, CompileError>) -> Result<Option<Code>> {
+fn checked(result: std::result::Result<VerifiedChunk, CompileError>) -> Result<Code> {
     match result {
-        Ok(code) => Ok(Some(Arc::new(code))),
+        Ok(code) => Ok(Arc::new(code)),
         Err(CompileError::Verification(e)) => Err(e),
-        Err(_) => Ok(None),
+        Err(e) => Err(VerifyError::Lowering(e.to_string())),
     }
 }
 
-fn lower(params: &[Param], body: &[Stmt], by_ref: bool) -> Result<Option<Code>> {
+fn lower(params: &[Param], body: &[Stmt], by_ref: bool) -> Result<Code> {
     checked(bytecode::compile_function(params, body, by_ref))
 }
 
@@ -108,9 +88,6 @@ impl CompiledUnit {
     }
     pub fn compiled_count(&self) -> usize {
         self.compiled_count
-    }
-    pub fn fallback_count(&self) -> usize {
-        self.fallback_count
     }
     pub fn retained_bytes(&self) -> u64 {
         self.retained_bytes
@@ -144,12 +121,8 @@ impl CompiledUnit {
         Some(self.closure(body)?.capture.clone())
     }
     pub(crate) fn closure_code(&self, body: &Arc<Vec<Stmt>>) -> Option<Code> {
-        self.closure(body)?.body.code()
+        Some(self.closure(body)?.body.clone())
     }
-    pub(crate) fn loop_code(&self, stmt: &Stmt) -> Option<Code> {
-        self.sites.loops.get(&address(stmt)).cloned()
-    }
-
     pub(crate) fn build(
         program: Arc<Program>,
         links: &Arc<Links>,
@@ -164,13 +137,9 @@ impl CompiledUnit {
         );
         ctx.links = Arc::downgrade(links);
         let ctx = Arc::new(ctx);
-        let entry = CompiledBody::from_code(checked(bytecode::compile_entry(&program.statements))?);
+        let entry = checked(bytecode::compile_entry(&program.statements))?;
         let mut builder = Builder::default();
-        builder.block(
-            &ctx,
-            &program.statements,
-            matches!(entry, CompiledBody::Fallback),
-        )?;
+        builder.block(&ctx, &program.statements)?;
         let mut unit = Self {
             unit_id: ctx.unit.id,
             symbols: ctx.unit.snapshot(),
@@ -184,23 +153,16 @@ impl CompiledUnit {
             constants: Box::default(),
             offsets: HashMap::new(),
             compiled_count: 0,
-            fallback_count: 0,
             retained_bytes: 0,
         };
         let mut pool = Vec::new();
         let mut offsets = HashMap::new();
         let mut compiled = 0;
-        let mut fallback = 0;
         let mut bytes = size_of::<Self>()
             + builder.ast_bytes
             + size_of_val(&*unit.functions)
             + size_of_val(&*unit.classes)
             + size_of_val(&*unit.closures);
-        for body in unit.bodies() {
-            if matches!(body, CompiledBody::Fallback) {
-                fallback += 1;
-            }
-        }
         for code in unit.chunks() {
             compiled += 1;
             let chunk = code.chunk();
@@ -235,11 +197,9 @@ impl CompiledUnit {
             + map_bytes(&unit.sites.classes)
             + map_bytes(&unit.sites.methods)
             + map_bytes(&unit.sites.closures)
-            + map_bytes(&unit.sites.loops)
             + map_bytes(&unit.sites.namespaces)
             + size_of::<FileCtx>() * (1 + unit.sites.namespaces.len());
         unit.compiled_count = compiled;
-        unit.fallback_count = fallback;
         // Charge a source allowance for variable strings and the recent-source
         // guard in addition to syntax nodes, templates and actual code storage.
         unit.retained_bytes = source_bytes * 2
@@ -255,19 +215,11 @@ impl CompiledUnit {
         unit.ctx.unit.compiled.set(Arc::downgrade(&unit)).unwrap();
         Ok(unit)
     }
-    fn bodies(&self) -> impl Iterator<Item = &CompiledBody> {
+    fn chunks(&self) -> impl Iterator<Item = &Code> {
         std::iter::once(&self.entry)
             .chain(self.functions.iter().map(|f| &f.body))
             .chain(self.classes.iter().flat_map(|c| c.bodies.iter()))
             .chain(self.closures.iter().map(|c| &c.body))
-    }
-    fn chunks(&self) -> impl Iterator<Item = &Code> {
-        self.bodies()
-            .filter_map(|body| match body {
-                CompiledBody::Verified(code) => Some(code),
-                _ => None,
-            })
-            .chain(self.sites.loops.values())
     }
 }
 
@@ -376,18 +328,17 @@ impl Builder {
             self.defaults(ctx, params)?;
             let capture = ctx.unit.capture(params, body, *is_arrow, uses);
             let code = checked(bytecode::compile_function(params, body, *returns_reference))?;
-            let fallback = code.is_none();
             self.sites
                 .closures
                 .insert(address(&**body), self.closures.len());
             self.closures.push(CompiledClosure {
                 capture,
-                body: CompiledBody::from_code(code),
+                body: code,
             });
-            self.block(ctx, body, fallback)?;
+            self.block(ctx, body)?;
         }
         if let Expr::AnonymousClass { decl, .. } = expr {
-            self.block(ctx, std::slice::from_ref(decl), true)?;
+            self.block(ctx, std::slice::from_ref(decl))?;
         }
         let mut result = Ok(());
         crate::language::any_child(expr, |child| {
@@ -396,18 +347,9 @@ impl Builder {
         });
         result
     }
-    fn block(&mut self, ctx: &Arc<FileCtx>, stmts: &[Stmt], loops: bool) -> Result<()> {
+    fn block(&mut self, ctx: &Arc<FileCtx>, stmts: &[Stmt]) -> Result<()> {
         self.ast_bytes += size_of_val(stmts);
         for stmt in stmts {
-            if loops
-                && matches!(
-                    stmt,
-                    Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. }
-                )
-                && let Some(code) = checked(bytecode::compile_stmt(stmt))?
-            {
-                self.sites.loops.insert(address(stmt), code);
-            }
             match stmt {
                 Stmt::Namespace {
                     name,
@@ -424,7 +366,7 @@ impl Builder {
                     ns.unit = ctx.unit.clone();
                     ns.links = ctx.links.clone();
                     let ns = Arc::new(ns);
-                    self.block(&ns, body, true)?;
+                    self.block(&ns, body)?;
                     self.sites.namespaces.insert(address(stmt), ns);
                 }
                 Stmt::FunctionDecl {
@@ -444,17 +386,17 @@ impl Builder {
                         body,
                         *returns_reference,
                         return_type,
-                        code.clone(),
+                        Some(code.clone()),
                     );
                     self.sites
                         .functions
                         .insert(address(&**body), self.functions.len());
                     self.functions.push(CompiledFunction {
                         template,
-                        body: CompiledBody::from_code(code.clone()),
+                        body: code,
                     });
                     self.ast_bytes += size_of::<FunctionTemplate>();
-                    self.block(ctx, body, code.is_none())?;
+                    self.block(ctx, body)?;
                 }
                 Stmt::ClassDecl {
                     name,
@@ -508,13 +450,14 @@ impl Builder {
                     self.sites.classes.insert(address(stmt), index);
                     for m in methods {
                         let code = match &m.body {
-                            Some(body) => lower(&m.params, body, m.returns_reference)?,
+                            Some(body) => {
+                                let code = lower(&m.params, body, m.returns_reference)?;
+                                bodies.push(code.clone());
+                                Some(code)
+                            }
                             None => None,
                         };
                         let method = compile_method(&def, m, ctx, code);
-                        if m.body.is_some() {
-                            bodies.push(CompiledBody::from_code(method.bytecode.clone()));
-                        }
                         let (slot, _) =
                             def.methods.insert_full(m.name.to_ascii_lowercase(), method);
                         self.sites
@@ -532,7 +475,7 @@ impl Builder {
                     for m in methods {
                         self.defaults(ctx, &m.params)?;
                         if let Some(body) = &m.body {
-                            self.block(ctx, body, self.method_fallback(m))?;
+                            self.block(ctx, body)?;
                         }
                     }
                 }
@@ -546,9 +489,7 @@ impl Builder {
                 | Stmt::Return(Some(expr))
                 | Stmt::Break(Some(expr))
                 | Stmt::Continue(Some(expr)) => self.expr(ctx, expr)?,
-                Stmt::Block(b) | Stmt::Declare { body: Some(b), .. } => {
-                    self.block(ctx, b, loops)?
-                }
+                Stmt::Block(b) | Stmt::Declare { body: Some(b), .. } => self.block(ctx, b)?,
                 Stmt::If {
                     condition,
                     then_branch,
@@ -556,18 +497,18 @@ impl Builder {
                     else_branch,
                 } => {
                     self.expr(ctx, condition)?;
-                    self.block(ctx, then_branch, loops)?;
+                    self.block(ctx, then_branch)?;
                     for (c, b) in elseif_branches {
                         self.expr(ctx, c)?;
-                        self.block(ctx, b, loops)?;
+                        self.block(ctx, b)?;
                     }
                     if let Some(b) = else_branch {
-                        self.block(ctx, b, loops)?;
+                        self.block(ctx, b)?;
                     }
                 }
                 Stmt::While { condition, body } | Stmt::DoWhile { condition, body } => {
                     self.expr(ctx, condition)?;
-                    self.block(ctx, body, loops)?;
+                    self.block(ctx, body)?;
                 }
                 Stmt::For {
                     init,
@@ -578,7 +519,7 @@ impl Builder {
                     for e in init.iter().chain(condition).chain(update) {
                         self.expr(ctx, e)?;
                     }
-                    self.block(ctx, body, loops)?;
+                    self.block(ctx, body)?;
                 }
                 Stmt::Foreach {
                     iterable,
@@ -592,7 +533,7 @@ impl Builder {
                         self.expr(ctx, e)?;
                     }
                     self.expr(ctx, value_var)?;
-                    self.block(ctx, body, loops)?;
+                    self.block(ctx, body)?;
                 }
                 Stmt::Switch { expr, cases } => {
                     self.expr(ctx, expr)?;
@@ -600,7 +541,7 @@ impl Builder {
                         if let Some(e) = &c.condition {
                             self.expr(ctx, e)?;
                         }
-                        self.block(ctx, &c.body, loops)?;
+                        self.block(ctx, &c.body)?;
                     }
                 }
                 Stmt::Try {
@@ -608,12 +549,12 @@ impl Builder {
                     catches,
                     finally_body,
                 } => {
-                    self.block(ctx, body, loops)?;
+                    self.block(ctx, body)?;
                     for c in catches {
-                        self.block(ctx, &c.body, loops)?;
+                        self.block(ctx, &c.body)?;
                     }
                     if let Some(b) = finally_body {
-                        self.block(ctx, b, loops)?;
+                        self.block(ctx, b)?;
                     }
                 }
                 Stmt::StaticVar { vars } => {
@@ -633,12 +574,6 @@ impl Builder {
         }
         Ok(())
     }
-    fn method_fallback(&self, m: &MethodDecl) -> bool {
-        let (class, slot) = self.sites.methods[&address(&*m.params)];
-        self.classes[class].template.methods[slot]
-            .bytecode
-            .is_none()
-    }
 }
 
 #[cfg(test)]
@@ -648,7 +583,7 @@ mod tests {
     use phc_value::PhpValue;
 
     #[test]
-    fn phpt_files_lower_without_fallback() {
+    fn phpt_files_lower_to_verified_code() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/phpt");
         let mut count = 0;
         for dir in std::fs::read_dir(root)
@@ -668,7 +603,7 @@ mod tests {
                 let unit =
                     CompiledUnit::build(Arc::new(program), &Arc::default(), source.len() as u64)
                         .unwrap();
-                assert_eq!(unit.fallback_count(), 0, "{path:?}");
+                assert!(unit.compiled_count() > 0, "{path:?}");
                 count += 1;
             }
         }
@@ -751,7 +686,7 @@ mod tests {
         let cache = ScriptCache::new();
         let mut iso = RequestIsolate::new(Arc::new(core_registry()), cache.clone());
         let unit = cache.load_script(&file, &iso.sandbox).unwrap();
-        assert_eq!((unit.compiled_count(), unit.fallback_count()), (1, 0));
+        assert_eq!(unit.compiled_count(), 1);
         let before = attempts();
         for _ in 0..2 {
             let result = iso
@@ -762,5 +697,28 @@ mod tests {
             assert_eq!(iso.take_output(), b"value=5");
         }
         assert_eq!(attempts(), before);
+    }
+    #[test]
+    fn unsupported_unused_body_rejects_the_whole_unit() {
+        let mut iso = RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
+        let result = iso.execute_source("<?php echo 'before';function invalid(){break;}", None);
+        assert!(
+            result
+                .fatal
+                .as_deref()
+                .is_some_and(|e| e.contains("lowering failed")),
+            "{result:?}"
+        );
+        assert!(!iso.function_exists("invalid"));
+        assert!(!String::from_utf8_lossy(&iso.take_output()).starts_with("before"));
+    }
+
+    #[test]
+    fn closures_keep_verified_code_after_eval_returns() {
+        let mut iso = RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
+        let result =
+            iso.execute_source(r#"<?php $f=eval('return fn($n)=>$n+1;');echo $f(2);"#, None);
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(iso.take_output(), b"3");
     }
 }

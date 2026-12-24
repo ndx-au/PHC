@@ -78,8 +78,8 @@ to check the syntax fixture, compatibility scripts, PHPT file sections and
 generated PHP programs. Each unit must report zero fallback bodies.
 Run `python3 scripts/verify-p30-vm.py PHC` for the three-way PHP 8.4.29,
 specialized and unspecialized stdout, stderr and exit status comparisons.
-The AST witness in the operator and offset suites is explicitly selected
-with `PHC_FORCE_AST_CONTROL=1` and `--operator-report`.
+P31 replaces the historical AST witness with a generic register run and
+retains the operator count report.
 
 The release comparison passed all 20 differential groups and 15 PHPTs in
 both modes. The checker reported zero fallback bodies for all 170 inputs

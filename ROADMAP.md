@@ -36,7 +36,7 @@ This roadmap tracks public product milestones, the pre-1.0 architectural redesig
 - Run a bounded 1-slice prototype comparing register vs. streamlined stack VM on M13 types before locking instruction encoding.
 - Compile 100% of supported PHP ASTs once into immutable `CompiledUnit`s executed by a single iterative dispatcher with explicit heap-allocated `VmFrame`s and worker-local guarded inline caches.
 - Move PHP fibers off OS threads onto VM frame stacks + resumable native callbacks, enabling **`php_stack_mb = 4 MiB`** default worker stacks (down from 64 MiB).
-- Retire runtime AST evaluation, `IntegerLeaf`, and `mode = "worker"` (`WarmState` bootstrap snapshots), replacing worker mode with compiled `[code] preload` (`checked` and explicit `immutable` application generations).
+- Retire `mode = "worker"` (`WarmState` bootstrap snapshots), replacing worker mode with compiled `[code] preload` (`checked` and explicit `immutable` application generations).
 - Run an evidence-gated `Arc` vs `Rc` evaluation for request-local values.
 
 ### M15 — 1.0 Config Consolidation & Operational Polish

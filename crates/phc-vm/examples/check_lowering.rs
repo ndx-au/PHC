@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Compile each fixture without executing it. A fallback or a compilation
+//! Compile each fixture without executing it. A compilation
 //! error fails the gate after the complete corpus has been inspected.
 use phc_vm::{SandboxPolicy, ScriptCache};
 use std::{path::PathBuf, process::ExitCode};
@@ -17,18 +17,13 @@ fn main() -> ExitCode {
             .map_err(|e| e.to_string())
             .and_then(|p| cache.load_script(&p, &policy).map_err(|e| e.to_string()));
         match result {
-            Ok(unit) if unit.fallback_count() == 0 => continue,
-            Ok(unit) => eprintln!(
-                "{} has {} fallback bodies",
-                path.display(),
-                unit.fallback_count()
-            ),
+            Ok(_) => continue,
             Err(error) => eprintln!("{} failed to compile ({error})", path.display()),
         }
         failed += 1;
     }
     println!(
-        "{} of {total} programs compiled without fallback",
+        "{} of {total} programs compiled to verified register code",
         total - failed
     );
     if total > 0 && failed == 0 {

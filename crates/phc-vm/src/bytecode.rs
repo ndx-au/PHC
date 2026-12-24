@@ -370,7 +370,7 @@ impl VerifiedChunk {
 }
 
 /// Reasons a PHP AST function or statement block cannot yet be lowered to bytecode.
-/// Callers fall back seamlessly to AST evaluation on `CompileError::Unsupported`.
+/// Unsupported syntax prevents publication of the unit.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CompileError {
     #[error("unsupported construct for bytecode lowering: {0}")]
@@ -388,6 +388,8 @@ pub enum CompileError {
 /// Static bytecode verification failures. Every check fails closed without panic or UB.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VerifyError {
+    #[error("lowering failed: {0}")]
+    Lowering(String),
     #[error("invalid frame size")]
     InvalidFrame,
     #[error("invalid register {slot} at {pc}")]
@@ -3014,7 +3016,7 @@ fn compound_assign_op(op: AssignOp) -> Option<Op> {
 }
 
 /// Compile and verify a user-defined PHP function body into a [`VerifiedChunk`].
-/// Returns `Err(CompileError::Unsupported(_))` for functions that should remain on AST evaluation.
+/// Unsupported functions return a lowering error.
 pub fn compile_function(
     params: &[Param],
     body: &[Stmt],

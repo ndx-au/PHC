@@ -70,7 +70,7 @@ struct PropertyCache {
 struct MethodCache {
     class: ClassId,
     target: MethodRef,
-    field: Option<PropertySlot>,
+    update: Option<FieldUpdate>,
 }
 #[derive(Clone)]
 pub(crate) enum FunctionTarget {
@@ -149,15 +149,17 @@ impl RequestIsolate {
             self.method_target(site, id, name)?;
         }
         let hit = self.inline_caches.methods.get(site, name)?;
-        let MethodRef::User(method) = &hit.target else {
+        let update = hit.update.as_ref()?;
+        let [PhpValue::Int(arg)] = args else {
             return None;
         };
-        method.integer_leaf.as_ref()?.execute(
-            method.bytecode.as_ref()?,
-            self.arena.get_mut(id)?,
-            hit.field?,
-            args,
-        )
+        let field = self.arena.get_mut(id)?.declared_int_mut(update.slot)?;
+        let mut value = integer_binary(update.op, *field, *arg)?;
+        if let Some((op, n)) = update.tail {
+            value = integer_binary(op, value, n)?;
+        }
+        *field = value;
+        Some(value)
     }
 
     pub(crate) fn method_target(
@@ -181,14 +183,9 @@ impl RequestIsolate {
         if !self.disable_specialization
             && let Some(class) = identity
         {
-            let field = match &method {
-                MethodRef::User(m)
-                    if m.owner == receiver.class_name
-                        && receiver.class_layout()?.template.traits.is_empty() =>
-                {
-                    m.integer_leaf
-                        .as_ref()
-                        .and_then(|leaf| receiver.class_layout()?.lookup.get(&leaf.key).copied())
+            let update = match &method {
+                MethodRef::User(m) if m.owner == receiver.class_name => {
+                    FieldUpdate::recognize(m, receiver.class_layout()?)
                 }
                 _ => None,
             };
@@ -196,7 +193,7 @@ impl RequestIsolate {
                 site,
                 name,
                 MethodCache {
-                    field,
+                    update,
                     class,
                     target: method.clone(),
                 },
@@ -280,6 +277,94 @@ pub(crate) fn offset(value: &PhpValue, key: &PhpValue) -> Option<PhpValue> {
     }
 }
 
+/// Fuse a read, integer update and return of the same declared slot.
+/// Recognition happens only on a method cache miss. All guards, including
+/// overflow of either operation, precede the single observable write.
+struct FieldUpdate {
+    slot: PropertySlot,
+    op: crate::bytecode::Op,
+    tail: Option<(crate::bytecode::Op, i64)>,
+}
+impl FieldUpdate {
+    fn recognize(
+        m: &crate::registry::UserMethod,
+        layout: &crate::layout::ClassLayout,
+    ) -> Option<Self> {
+        use crate::bytecode::Op;
+        use phc_syntax::Visibility;
+        let [param] = m.params.as_slice() else {
+            return None;
+        };
+        if m.decl.is_static
+            || m.decl.visibility != Visibility::Public
+            || m.decl.returns_reference
+            || m.decl.return_type.as_deref() != Some("int")
+            || param.type_hint.as_deref() != Some("int")
+            || param.by_ref
+            || param.variadic
+            || param.promoted_visibility.is_some()
+            || !layout.template.traits.is_empty()
+        {
+            return None;
+        }
+        let code = m.bytecode.as_ref()?;
+        let chunk = code.chunk();
+        let [
+            Op::LoadLocal(a),
+            Op::LoadLocal(b),
+            Op::GetProperty(read),
+            Op::LoadLocal(0),
+            op,
+            tail @ ..,
+            Op::SetProperty(write),
+            Op::Pop,
+            Op::LoadLocal(c),
+            Op::GetProperty(result),
+            Op::Return,
+            Op::Halt,
+        ] = chunk.code.as_slice()
+        else {
+            return None;
+        };
+        if a != b
+            || a != c
+            || chunk.local_names.get(*a as usize)? != "this"
+            || !code.handlers.is_empty()
+        {
+            return None;
+        }
+        let tail = match tail {
+            [] => None,
+            [Op::PushInt(n), second] => Some((*second, *n)),
+            _ => return None,
+        };
+        let name = |i: &u32| match chunk.constants.get(*i as usize)? {
+            PhpValue::String(s) => s.as_str(),
+            _ => None,
+        };
+        let key = name(read)?;
+        if key != name(write)? || key != name(result)? {
+            return None;
+        }
+        let prop = layout.template.properties.get(key)?;
+        if prop.is_static || prop.is_readonly || prop.type_hint.as_deref() != Some("int") {
+            return None;
+        }
+        let private;
+        let key = if prop.visibility == Visibility::Private {
+            private = format!("\0{}\0{}", m.owner, key);
+            &private
+        } else {
+            key
+        };
+        Some(Self {
+            slot: *layout.lookup.get(key)?,
+            op: *op,
+            tail,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn guarded_write_waits_for_every_operation() {
+    fn multiple_writes_use_general_dispatch() {
         let source = r#"<?php
             class Counter {
                 private int $n=1;
@@ -342,9 +427,42 @@ mod tests {
                         .0
                         .iter()
                         .flatten()
-                        .any(|hit| hit.target.field.is_some())
+                        .all(|hit| hit.target.update.is_none())
                 );
             }
         }
+    }
+    #[test]
+    fn guarded_field_update_has_a_single_commit_point() {
+        let mut iso = RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
+        iso.disable_specialization = false;
+        let outcome = iso.execute_source(
+            r#"<?php
+        class Counter{
+          private int $x=4;
+          function step(int $i):int{$this->x=($this->x+$i)&31;return $this->x;}
+          function run(int $i):int{return $this->step($i);}
+        }
+        $c=new Counter; echo $c->run(30);
+      "#,
+            None,
+        );
+        assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+        assert_eq!(iso.take_output(), b"2");
+        assert!(
+            iso.inline_caches
+                .methods
+                .0
+                .iter()
+                .flatten()
+                .any(|e| e.target.update.is_some()),
+            "{:?}",
+            iso.classes["counter"].methods["step"]
+                .bytecode
+                .as_ref()
+                .unwrap()
+                .chunk()
+                .code
+        );
     }
 }

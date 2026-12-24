@@ -317,54 +317,6 @@ impl RequestIsolate {
         cur
     }
 
-    pub fn eval_yield(
-        &mut self,
-        key: Option<&Expr>,
-        value: Option<&Expr>,
-        from: bool,
-    ) -> Result<PhpValue, VmSignal> {
-        if !self.collecting_generator || self.generator_items.is_none() {
-            return Err(self.throw_error("Error", "Cannot yield from outside a generator"));
-        }
-        if from {
-            let iterable = match value {
-                Some(e) => self.eval(e)?,
-                None => PhpValue::Null,
-            };
-            let delegated_generator = match &iterable {
-                PhpValue::Object(id)
-                    if self.instance_of(&self.object_class_lower(*id), "generator") =>
-                {
-                    Some(*id)
-                }
-                _ => None,
-            };
-            let pairs = self.materialize_iterable(iterable)?;
-            if let Some(sink) = &mut self.generator_items {
-                sink.extend(pairs);
-            }
-            return match delegated_generator {
-                Some(id) => self.generator_return(id),
-                None => Ok(PhpValue::Null),
-            };
-        }
-        let v = match value {
-            Some(e) => self.eval(e)?,
-            None => PhpValue::Null,
-        };
-        let k = match key {
-            Some(e) => self.eval(e)?,
-            None => PhpValue::Int(self.generator_next_key),
-        };
-        if let PhpValue::Int(index) = &k {
-            self.generator_next_key = self.generator_next_key.max(index.saturating_add(1));
-        }
-        if let Some(sink) = &mut self.generator_items {
-            sink.push((k, v));
-        }
-        Ok(PhpValue::Null)
-    }
-
     pub(crate) fn declare_anonymous(&mut self, decl: &Stmt) -> Result<String, VmSignal> {
         self.anonymous_seq = self.anonymous_seq.saturating_add(1);
         let mut stmt = decl.clone();
@@ -376,20 +328,6 @@ impl RequestIsolate {
         self.declare_class(&stmt, &ctx, true)?;
         let lower = crate::exec::qualify(&ctx, &name).to_ascii_lowercase();
         Ok(lower)
-    }
-
-    pub fn eval_anonymous_class(
-        &mut self,
-        decl: &Stmt,
-        args: &[phc_syntax::CallArg],
-        line: u32,
-    ) -> Result<PhpValue, VmSignal> {
-        self.current_line = line;
-        let lower = self.declare_anonymous(decl)?;
-        let params = self.method_parameters(&lower, "__construct");
-        let (pos, named, paths) = self.eval_args(args, params.as_deref().map(Vec::as_slice))?;
-        let id = self.with_argument_paths(paths, |iso| iso.instantiate(&lower, pos, named))?;
-        Ok(PhpValue::Object(id))
     }
 
     pub fn make_generator(
@@ -668,62 +606,7 @@ impl RequestIsolate {
             self.ctx_stack.pop();
             return Err(self.fatal("Unsupported generator argument binding"));
         }
-        let parent_collecting = std::mem::replace(&mut self.collecting_generator, true);
-        let parent_items = self.generator_items.replace(Vec::new());
-        let parent_key = std::mem::replace(&mut self.generator_next_key, 0);
-        let run = self.invoke_user(inv, positional, named);
-        self.collecting_generator = parent_collecting;
-        self.generator_next_key = parent_key;
-        let items = std::mem::replace(&mut self.generator_items, parent_items).unwrap_or_default();
-        let (ret, err) = match run {
-            Ok((v, _)) => (v, None),
-            Err(e) => (PhpValue::Null, Some(e)),
-        };
-        if let Some(state) = self.generator_state_mut(id) {
-            state.finished = err.is_none();
-            state.items = items;
-            state.return_value = ret;
-            state.index = if state.items.is_empty() { -1 } else { 0 };
-        }
-        match err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-
-    fn materialize_iterable(
-        &mut self,
-        value: PhpValue,
-    ) -> Result<Vec<(PhpValue, PhpValue)>, VmSignal> {
-        match value {
-            PhpValue::Array(a) => Ok(a
-                .iter()
-                .map(|(k, v)| (k.to_php_value(), v.clone()))
-                .collect()),
-            PhpValue::Object(id) => {
-                let class = self.object_class_lower(id);
-                if self.instance_of(&class, "generator") {
-                    return self.iterate_to_vec(PhpValue::Object(id));
-                }
-                if self.instance_of(&class, "iteratoraggregate") {
-                    let inner = self.call_method(id, "getIterator", vec![])?;
-                    return self.materialize_iterable(inner);
-                }
-                if self.instance_of(&class, "iterator") {
-                    let mut out = Vec::new();
-                    self.call_method(id, "rewind", vec![])?;
-                    while self.call_method(id, "valid", vec![])?.is_truthy() {
-                        let v = self.call_method(id, "current", vec![])?;
-                        let k = self.call_method(id, "key", vec![])?;
-                        out.push((k, v));
-                        self.call_method(id, "next", vec![])?;
-                    }
-                    return Ok(out);
-                }
-                Ok(Vec::new())
-            }
-            _ => Ok(Vec::new()),
-        }
+        Err(self.fatal("Missing verified generator body"))
     }
 
     pub fn finish_enum_class(

@@ -1944,25 +1944,31 @@ fn gd_colors_and_resampled_png() {
 
 #[test]
 fn nested_native_frames_fit_four_mib() {
-    std::thread::Builder::new().stack_size(4 * 1024 * 1024).spawn(|| {
-        let mut iso=isolate();
-        iso.limits.max_call_depth=8192;
-        let result=iso.execute_source(r#"<?php
-        function descend($n) {
-            if (!$n) return 42;
-            return array_map("descend", [$n-1])[0];
-        }
-        function fail_nested($n) {
-            if (!$n) throw new Exception("caught");
-            return call_user_func("fail_nested", $n-1);
-        }
-        echo descend(1100);
-        try { fail_nested(1100); } catch (Exception $e) { echo $e->getMessage(); } finally { echo "!"; }
-        echo preg_replace_callback_array(["/a/"=>fn($m)=>"b","/b/"=>fn($m)=>"c"],"aa");
-        "#,None);
-        assert!(result.fatal.is_none() && result.uncaught.is_none(),"{result:?}");
-        assert_eq!(iso.take_output(),b"42caught!cc");
-    }).unwrap().join().unwrap();
+    std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(|| {
+            let mut iso = isolate();
+            iso.limits.max_call_depth = 8192;
+            let source = r#"<?php
+            function descend($n) {
+                if (!$n) return 42;
+                return array_map("descend", [$n-1])[0];
+            }
+            function fail_nested($n) {
+                if (!$n) throw new Exception("caught");
+                return call_user_func("fail_nested", $n-1);
+            }
+            echo descend(1100);
+            try { fail_nested(1100); } catch (Exception $e) { echo $e->getMessage(); } finally { echo "!"; }
+            echo preg_replace_callback_array(["/a/"=>fn($m)=>"b","/b/"=>fn($m)=>"c"],"aa");
+            "#;
+            let result = iso.execute_source(source, None);
+            assert!(result.fatal.is_none() && result.uncaught.is_none(), "{result:?}");
+            assert_eq!(iso.take_output(), b"42caught!cc");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -2044,17 +2050,41 @@ fn suspended_execution_roots_are_released_on_completion() {
 
 #[test]
 fn capacity_quota_stops_retained_growth() {
-    for source in [
-        "$s='';while(true){$s.=str_repeat('x',65536);}",
-        "$a=[];while(true){$a[]=str_repeat('x',8192);}",
-        "$a=[];for($i=0;;$i++){$a['k'.$i]=str_repeat('x',8192);}",
-        "class N{public $self;public $s;} $a=[];while(true){$o=new N;$o->self=$o;$o->s=str_repeat('x',8192);$a[]=$o;}",
-        "$a=[];while(true){$f=new Fiber(function(){ $s=str_repeat('x',32768);Fiber::suspend(); });$f->start();$a[]=$f;}",
-        "function g(){ $s=str_repeat('x',32768);yield 1;} $a=[];while(true){$g=g();$g->current();$a[]=$g;}",
+    for (mib, source) in [
+        (8, "$s='';while(true){$s.=str_repeat('x',65536);}"),
+        (8, "$a=[];while(true){$a[]=str_repeat('x',8192);}"),
+        (8, "$a=[];for($i=0;;$i++){$a['k'.$i]=str_repeat('x',8192);}"),
+        (
+            8,
+            "class N{public $self;public $s;} $a=[];while(true){$o=new N;$o->self=$o;$o->s=str_repeat('x',8192);$a[]=$o;}",
+        ),
+        (
+            8,
+            "$a=[];while(true){$f=new Fiber(function(){ $s=str_repeat('x',32768);Fiber::suspend(); });$f->start();$a[]=$f;}",
+        ),
+        (
+            8,
+            "function g(){ $s=str_repeat('x',32768);yield 1;} $a=[];while(true){$g=g();$g->current();$a[]=$g;}",
+        ),
+        // Isolate container growth from string backing allocations.
+        (1, "$a=[];while(true){$a[]=1;}"),
+        (1, "$a=[];for($i=0;;$i++){$a['k'.$i]=1;}"),
+        (
+            1,
+            "class N{public $self;} $a=[];while(true){$o=new N;$o->self=$o;$a[]=$o;}",
+        ),
+        (
+            1,
+            "$a=[];while(true){$f=new Fiber(function(){Fiber::suspend();});$f->start();$a[]=$f;}",
+        ),
+        (
+            1,
+            "function g(){yield 1;} $a=[];while(true){$g=g();$g->current();$a[]=$g;}",
+        ),
     ] {
         let mut iso = isolate();
-        iso.limits.max_memory_bytes = 8 * 1024 * 1024;
-        iso.limits.max_ticks = 100_000;
+        iso.limits.max_memory_bytes = mib * 1024 * 1024;
+        iso.limits.max_ticks = 500_000;
         let result = iso.execute_source(&format!("<?php {source}"), None);
         assert!(
             result
@@ -2064,4 +2094,61 @@ fn capacity_quota_stops_retained_growth() {
             "{source}: {result:?}"
         );
     }
+}
+
+#[test]
+fn fibers_can_start_with_native_functions_and_switch_deeply() {
+    std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(|| {
+            let mut iso = isolate();
+            iso.limits.max_call_depth = 4096;
+            let result = iso.execute_source(
+                r#"<?php
+ $f=new Fiber("array_map");
+ echo $f->start(fn($x)=>Fiber::suspend($x), [7]);
+ $f->resume(4);echo $f->getReturn()[0];
+ function child($n){
+    if(!$n)return 0;
+    $f=new Fiber("child");
+    $f->start($n-1);
+    return $f->getReturn()+1;
+ }
+ echo child(550);
+ $f=new Fiber(fn()=>array_map(["Fiber","suspend"], [1,2]));
+ echo $f->start(),$f->resume(3);
+ $f->resume(4);echo implode("",$f->getReturn());
+ $f=new Fiber(fn()=>call_user_func("Fiber::suspend",5));
+ echo $f->start(); $f->resume(6);echo $f->getReturn();
+ "#,
+                None,
+            );
+            assert_eq!(result.exit_code, 0, "{result:?}");
+            assert_eq!(iso.take_output(), b"74550123456");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn resumable_callbacks_preserve_paths_and_exceptions() {
+    assert_eq!(
+        run(r#"<?php
+ $a=[3,2,1];usort($a,fn($x,$y)=>$x<=>$y);
+ $b=array_filter($a,fn($v)=>$v>1);
+ echo array_reduce($b,fn($sum,$v)=>$sum+$v,0);
+ $a=[1,[2]];array_walk_recursive($a,function(&$v){$v*=2;});
+ echo $a[0],$a[1][0];
+ class Receiver {private int $n=2;}
+ $o=new Receiver;
+ $f=function($v){return $this->n+$v;};echo $f->call($o,4);
+ set_error_handler(function($n,$message){echo $message;return true;});
+ echo (int)($f->call(new stdClass,4)===null);
+ restore_error_handler();
+ try{preg_replace_callback("/./",function($m){throw new Exception("caught");},"abc");}
+ catch(Exception $e){echo $e->getMessage();}finally{echo "!";}
+ "#),
+        "5246Cannot bind closure to scope of internal class stdClass1caught!"
+    );
 }

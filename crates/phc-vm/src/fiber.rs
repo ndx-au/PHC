@@ -15,7 +15,8 @@ enum Status {
     Suspended,
     Terminated,
 }
-enum Action {
+pub(crate) enum Action {
+    Child(R),
     Start(Vec<PhpValue>),
     Resume(PhpValue),
     Throw(ObjectId),
@@ -27,9 +28,6 @@ struct Scalars {
     native_class: Option<String>,
     reference: Option<RefId>,
     in_handler: bool,
-    collecting: bool,
-    generator_next_key: i64,
-    generator_items: Option<Vec<(PhpValue, PhpValue)>>,
     paths: Option<Vec<crate::references::ArgumentPath>>,
 }
 impl Scalars {
@@ -40,9 +38,6 @@ impl Scalars {
             native_class: iso.native_called_class.take(),
             reference: iso.returned_reference.take(),
             in_handler: std::mem::take(&mut iso.in_error_handler),
-            collecting: std::mem::take(&mut iso.collecting_generator),
-            generator_next_key: std::mem::take(&mut iso.generator_next_key),
-            generator_items: iso.generator_items.take(),
             paths: iso.argument_paths.take(),
         }
     }
@@ -52,9 +47,6 @@ impl Scalars {
         iso.native_called_class = self.native_class;
         iso.returned_reference = self.reference;
         iso.in_error_handler = self.in_handler;
-        iso.collecting_generator = self.collecting;
-        iso.generator_next_key = self.generator_next_key;
-        iso.generator_items = self.generator_items;
         iso.argument_paths = self.paths;
     }
 }
@@ -106,6 +98,7 @@ impl PhpResource for FiberState {
     }
     fn estimated_bytes(&self) -> usize {
         size_of::<Self>()
+            + self.registers.frames.capacity() * size_of::<crate::vm_dispatch::BytecodeFrame>()
             + self.registers.windows.capacity() * size_of::<VarSlot>()
             + self.registers.native.capacity() * size_of::<crate::native::NativeFrame>()
             + self.registers.unwinds.capacity() * size_of::<crate::vm_dispatch::Transfer>()
@@ -255,13 +248,95 @@ pub(crate) fn close(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSign
     Ok(())
 }
 
-fn transfer(iso: &mut RequestIsolate, id: ObjectId, action: Action) -> R {
+// Nested switches return to this scheduler before the next fiber runs.
+// Waiting parents remain running and traceable until the child yields.
+fn transfer(iso: &mut RequestIsolate, mut id: ObjectId, mut action: Action) -> R {
+    let mut parents = Vec::new();
+    loop {
+        let mut next = None;
+        let result = transfer_once(iso, id, action, &mut next);
+        if let Some((child, command)) = next {
+            parents.push(id);
+            id = child;
+            action = command;
+        } else if let Some(parent) = parents.pop() {
+            id = parent;
+            action = Action::Child(result);
+        } else {
+            return result;
+        }
+    }
+}
+
+pub(crate) fn is_suspend_callback(target: &PhpValue) -> bool {
+    match target {
+        PhpValue::String(name) => name.as_str().is_some_and(|s| {
+            s.trim_start_matches('\\')
+                .eq_ignore_ascii_case("Fiber::suspend")
+        }),
+        PhpValue::Array(a) if a.len() == 2 => matches!((a.get_int(0),a.get_int(1)),
+            (Some(PhpValue::String(class)),Some(PhpValue::String(method)))
+            if class.as_str().is_some_and(|s| s.trim_start_matches('\\').eq_ignore_ascii_case("Fiber"))
+            && method.as_str().is_some_and(|s| s.eq_ignore_ascii_case("suspend"))),
+        _ => false,
+    }
+}
+
+pub(crate) fn nested_action(
+    iso: &mut RequestIsolate,
+    target: &PhpValue,
+    name: &str,
+    args: &mut Vec<PhpValue>,
+) -> Result<Option<(ObjectId, Action)>, VmSignal> {
+    let PhpValue::Object(id) = target else {
+        return Ok(None);
+    };
+    if iso.active_fiber.is_none() || state(iso, *id).is_none() {
+        return Ok(None);
+    }
+    let action = if name.eq_ignore_ascii_case("start") {
+        if state(iso, *id).is_some_and(|s| s.status != Status::New) {
+            return Err(iso.throw_error(
+                "FiberError",
+                "Cannot start a fiber that has already been started",
+            ));
+        }
+        Action::Start(std::mem::take(args))
+    } else if name.eq_ignore_ascii_case("resume") {
+        Action::Resume(args.first().cloned().unwrap_or_default())
+    } else if name.eq_ignore_ascii_case("throw") {
+        let Some(PhpValue::Object(error)) = args.first() else {
+            return Err(iso.throw_error(
+                "TypeError",
+                "Fiber::throw(): Argument #1 must implement Throwable",
+            ));
+        };
+        if !iso.instance_of(&iso.object_class_lower(*error), "throwable") {
+            return Err(iso.throw_error(
+                "TypeError",
+                "Fiber::throw(): Argument #1 must implement Throwable",
+            ));
+        }
+        Action::Throw(*error)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((*id, action)))
+}
+
+fn transfer_once(
+    iso: &mut RequestIsolate,
+    id: ObjectId,
+    action: Action,
+    next: &mut Option<(ObjectId, Action)>,
+) -> R {
     let Some(s) = state(iso, id) else {
         return Err(iso.throw_error("FiberError", "Fiber is not initialized"));
     };
     let allowed = matches!(
         (&action, s.status),
-        (Action::Start(_), Status::New)
+        (Action::Child(_), Status::Running)
+            | (Action::Start(_), Status::New)
             | (
                 Action::Resume(_) | Action::Throw(_) | Action::Close,
                 Status::Suspended
@@ -286,6 +361,7 @@ fn transfer(iso: &mut RequestIsolate, id: ObjectId, action: Action) -> R {
         iso.ctx_stack.extend(saved.contexts);
         saved.scalars.restore(iso);
         let input = match action {
+            Action::Child(answer) => Some(answer),
             Action::Resume(v) => Some(Ok(v)),
             Action::Throw(id) => Some(Err(VmSignal::Throw(id))),
             Action::Close => None,
@@ -302,6 +378,9 @@ fn transfer(iso: &mut RequestIsolate, id: ObjectId, action: Action) -> R {
         Ok(run) => run.drive(iso, input),
         Err(e) => Err(e.clone()),
     };
+    if let Ok(run) = &mut run {
+        *next = run.child.take();
+    }
     let suspended = run.ok().filter(|run| run.suspended());
     let child = Scalars::take(iso);
     let saved = suspended.map(|run| Saved {
@@ -318,7 +397,11 @@ fn transfer(iso: &mut RequestIsolate, id: ObjectId, action: Action) -> R {
     let state = state_mut(iso, id).unwrap();
     if saved.is_some() {
         state.saved = saved;
-        state.status = Status::Suspended;
+        state.status = if next.is_some() {
+            Status::Running
+        } else {
+            Status::Suspended
+        };
         result
     } else {
         state.status = Status::Terminated;
