@@ -8,11 +8,37 @@
 
 use crate::bytecode::{Chunk, Op, VerifiedChunk, verify_chunk};
 use crate::eval::{RequestIsolate, VmError, VmSignal};
+use crate::{
+    VarSlot,
+    call::{Invocation, MethodRef},
+};
+use indexmap::IndexMap;
 use phc_syntax::BinaryOp;
 use phc_value::PhpValue;
 use std::cmp::Ordering;
-#[cfg(test)]
 use std::sync::Arc;
+
+// Receiver, scope and file context live in the matching CallFrame and
+// Invocation. The suspended caller occupies parked_registers[base..].
+struct VmFrame {
+    code: Arc<VerifiedChunk>,
+    inv: Invocation,
+    base: usize,
+    return_slot: usize,
+    resume: usize,
+    direct: bool,
+}
+
+enum Step {
+    Call(
+        Box<Invocation>,
+        Vec<PhpValue>,
+        IndexMap<String, PhpValue>,
+        usize,
+        usize,
+    ),
+    Return(Option<PhpValue>),
+}
 
 /// Active bytecode frame rooted in [`RequestIsolate::bytecode_frames`] for GC tracing.
 #[derive(Debug, Clone, Default)]
@@ -26,8 +52,6 @@ enum Binding {
     Clean,
     Written,
 }
-
-const MAX_BYTECODE_CALL_DEPTH: usize = 64;
 
 impl RequestIsolate {
     /// Entry point that validates an unverified [`Chunk`] before execution.
@@ -50,7 +74,7 @@ impl RequestIsolate {
         verified: &VerifiedChunk,
         args: &[PhpValue],
     ) -> Result<PhpValue, VmSignal> {
-        let max_depth = self.limits.max_call_depth.min(MAX_BYTECODE_CALL_DEPTH);
+        let max_depth = self.limits.max_call_depth;
         if self.frames.len() + self.bytecode_frames.len() >= max_depth {
             return Err(VmSignal::Error(VmError::RuntimeError {
                 message: "Maximum call stack depth exceeded".to_string(),
@@ -78,7 +102,11 @@ impl RequestIsolate {
         }
         for op in &chunk.code {
             let params = match *op {
-                Op::CallNamed { name_const, .. } => chunk
+                Op::CallNamed { name_const, .. }
+                | Op::CallArgs {
+                    name_const: Some(name_const),
+                    ..
+                } => chunk
                     .constants
                     .get(name_const as usize)
                     .and_then(|name| self.callable_parameters(name)),
@@ -207,6 +235,140 @@ impl RequestIsolate {
         locals: &mut Vec<PhpValue>,
         bindings: &mut [Binding],
     ) -> Result<Option<PhpValue>, VmSignal> {
+        locals.resize(verified.frame_slots, PhpValue::Null);
+        let mut stack = Vec::<VmFrame>::new();
+        let mut pc = 0;
+        loop {
+            let code = stack.last().map_or(verified, |frame| frame.code.as_ref());
+            let active = if stack.is_empty() {
+                &mut *bindings
+            } else {
+                &mut []
+            };
+            let step = self.run_registers(code, locals, active, pc);
+            let mut result = match step {
+                Ok(Step::Call(inv, args, mut named, resume, dst)) => {
+                    let mut inv = *inv;
+                    let base = self.parked_registers.len();
+                    self.parked_registers
+                        .extend(locals.drain(..).map(VarSlot::Value));
+                    let binding = self
+                        .check_user_depth()
+                        .and_then(|()| self.begin_user(&mut inv, args, &mut named));
+                    let outcome = match binding {
+                        Ok(direct) => {
+                            if let Some(code) = inv.bytecode.clone()
+                                && self.can_bind_chunk(&code)
+                            {
+                                locals.extend(
+                                    code.chunk()
+                                        .local_names
+                                        .iter()
+                                        .map(|name| self.read_var(name).unwrap_or_default()),
+                                );
+                                locals.resize(code.frame_slots, PhpValue::Null);
+                                stack.push(VmFrame {
+                                    code,
+                                    inv,
+                                    base,
+                                    return_slot: dst,
+                                    resume,
+                                    direct,
+                                });
+                                pc = 0;
+                                continue;
+                            }
+                            let value = self.run_bound(&inv);
+                            self.finish_user(&inv, direct, value).map(|(v, _)| v)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    self.restore_window(locals, base);
+                    match outcome {
+                        Ok(value) => {
+                            self.reload_bindings(code.chunk(), locals, active);
+                            locals[dst] = value;
+                            pc = resume;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(Step::Return(value)) => Ok(value),
+                Err(error) => Err(error),
+            };
+            // Unwind every pending PHP call on failure, including failures
+            // during binding or return coercion. Leave the entry window intact.
+            loop {
+                let Some(frame) = stack.pop() else {
+                    return result;
+                };
+                let value = result.and_then(|v| self.validate_return(&frame.inv, v));
+                let outcome = self.finish_user(&frame.inv, frame.direct, value);
+                self.restore_window(locals, frame.base);
+                match outcome {
+                    Ok((value, _)) => {
+                        if stack.is_empty() {
+                            self.reload_bindings(verified.chunk(), locals, bindings);
+                        }
+                        locals[frame.return_slot] = value;
+                        pc = frame.resume;
+                        break;
+                    }
+                    Err(error) => result = Err(error),
+                }
+            }
+        }
+    }
+
+    fn restore_window(&mut self, locals: &mut Vec<PhpValue>, base: usize) {
+        locals.clear();
+        locals.extend(self.parked_registers.drain(base..).map(|slot| match slot {
+            VarSlot::Value(v) => v,
+            VarSlot::Ref(id) => self.refs.get(id).cloned().unwrap_or_default(),
+        }));
+    }
+
+    fn register_target(&self, receiver: Option<&PhpValue>, name: &str) -> Option<Invocation> {
+        let inv = match receiver {
+            Some(PhpValue::Object(id)) => {
+                let class = &self.arena.get(*id)?.class_name;
+                let (MethodRef::User(m), _) =
+                    self.find_method(&class.to_ascii_lowercase(), &name.to_ascii_lowercase())?
+                else {
+                    return None;
+                };
+                let display = format!("{}::{}", m.owner, m.decl.name);
+                let body = m.body.clone()?;
+                Invocation::method(m, body, Some(*id), class, display)
+            }
+            Some(_) => return None,
+            None => {
+                let (primary, fallback) = self.current_ctx().resolve_function(name);
+                let mut function = None;
+                for candidate in std::iter::once(primary).chain(fallback) {
+                    let lower = candidate.to_ascii_lowercase();
+                    if let Some(def) = self.functions.get(&lower) {
+                        function = Some(Invocation::function(def));
+                        break;
+                    }
+                    if self.extensions.functions.contains_key(&lower) {
+                        return None;
+                    }
+                }
+                function?
+            }
+        };
+        (inv.bytecode.is_some() && !inv.yields).then_some(inv)
+    }
+
+    fn run_registers(
+        &mut self,
+        verified: &VerifiedChunk,
+        locals: &mut Vec<PhpValue>,
+        bindings: &mut [Binding],
+        mut pc: usize,
+    ) -> Result<Step, VmSignal> {
         let chunk = verified.chunk();
         locals.resize(verified.frame_slots, PhpValue::Null);
         let code = &verified.instructions;
@@ -228,11 +390,12 @@ impl RequestIsolate {
                 _ => None,
             },
         };
-        let mut pc: usize = 0;
+
         let mut tick: u32 = 0;
         let mut leaf_cache = crate::integer_leaf::LeafCache::default();
 
         while pc < code.len() {
+            let ins_pc = pc;
             let ins = code[pc];
             let op = ins.op;
             let (dst, a, b) = (ins.dst as usize, ins.a as usize, ins.b as usize);
@@ -637,6 +800,68 @@ impl RequestIsolate {
                         locals[dst] = value;
                     }
                 }
+                Op::CallArgs {
+                    name_const,
+                    labels,
+                    argc,
+                    line,
+                } => {
+                    self.current_line = line;
+                    self.tick()?;
+                    self.check_control_budget()?;
+                    let dynamic = name_const.is_none();
+                    let start = dst + usize::from(dynamic);
+                    let mut args = Vec::new();
+                    let mut named = IndexMap::new();
+                    for i in 0..usize::from(argc) {
+                        let value = std::mem::take(&mut locals[start + i]);
+                        match &chunk.constants[labels as usize + i] {
+                            PhpValue::String(name) => {
+                                named.insert(name.to_string(), value);
+                            }
+                            PhpValue::Bool(true) => {
+                                for (key, v) in self.iterate_to_vec(value)? {
+                                    if let PhpValue::String(name) = key {
+                                        named.insert(name.to_string(), v);
+                                    } else {
+                                        args.push(v);
+                                    }
+                                }
+                            }
+                            _ => args.push(value),
+                        }
+                    }
+                    self.flush_bindings(chunk, locals, bindings);
+                    let target = if let Some(index) = name_const {
+                        chunk.constants[index as usize].clone()
+                    } else {
+                        std::mem::take(&mut locals[dst])
+                    };
+                    let inv = match &target {
+                        PhpValue::Closure(id) => self
+                            .closures
+                            .get(*id)
+                            .filter(|c| c.target.is_none())
+                            .cloned()
+                            .map(Invocation::closure),
+                        PhpValue::String(name) if !dynamic => {
+                            self.register_target(None, name.as_str().unwrap_or_default())
+                        }
+                        _ => None,
+                    };
+                    if let Some(inv) = inv.filter(|inv| inv.bytecode.is_some() && !inv.yields) {
+                        return Ok(Step::Call(Box::new(inv), args, named, pc, dst));
+                    }
+                    let (value, _) = self.with_rooted_frame(locals, |iso| {
+                        if dynamic {
+                            iso.call_value(&target, args, named)
+                        } else {
+                            iso.call_function_named(&target.to_php_string(), args, named)
+                        }
+                    })?;
+                    self.reload_bindings(chunk, locals, bindings);
+                    locals[dst] = value;
+                }
                 Op::CallMethod {
                     receiver: _,
                     name_const,
@@ -657,6 +882,9 @@ impl RequestIsolate {
                             }));
                         }
                     };
+                    self.current_line = call_line;
+                    self.tick()?;
+                    self.check_control_budget()?;
                     let argc_usize = usize::from(argc);
                     let start = dst + usize::from(matches!(op, Op::CallMethod { .. }));
                     let end = start + argc_usize;
@@ -695,6 +923,15 @@ impl RequestIsolate {
                     };
                     self.current_line = call_line;
                     self.flush_bindings(chunk, locals, bindings);
+                    if let Some(inv) = self.register_target(receiver.as_ref(), &fn_name) {
+                        return Ok(Step::Call(
+                            Box::new(inv),
+                            call_args,
+                            IndexMap::new(),
+                            pc,
+                            dst,
+                        ));
+                    }
                     let (value, _) = self.with_rooted_frame(locals, |iso| match receiver {
                         Some(target) => iso.call_method_on_value(
                             &target,
@@ -721,10 +958,10 @@ impl RequestIsolate {
                     self.output.write_bytes(s.as_bytes());
                 }
                 Op::Return => {
-                    return Ok(Some(std::mem::take(&mut locals[a])));
+                    return Ok(Step::Return(Some(std::mem::take(&mut locals[a]))));
                 }
                 Op::Halt => {
-                    return Ok(None);
+                    return Ok(Step::Return(None));
                 }
                 Op::InvalidOpcode(raw) => {
                     return Err(VmSignal::Error(VmError::RuntimeError {
@@ -732,6 +969,9 @@ impl RequestIsolate {
                         line,
                     }));
                 }
+            }
+            if matches!(op, Op::Jump(_) | Op::JumpIfTrue(_) | Op::JumpIfFalse(_)) && pc <= ins_pc {
+                self.check_control_budget()?;
             }
             if !bindings.is_empty() {
                 match op {
@@ -754,7 +994,7 @@ impl RequestIsolate {
             }
         }
 
-        Ok(None)
+        Ok(Step::Return(None))
     }
 }
 
@@ -762,6 +1002,42 @@ impl RequestIsolate {
 mod tests {
     use super::*;
     use crate::{ScriptCache, core_registry, run_source_for_test};
+
+    #[test]
+    fn iterative_calls_fit_small_host_stack() {
+        std::thread::Builder::new()
+            .stack_size(4 * 1024 * 1024)
+            .spawn(|| {
+                for depth in [2600, 128] {
+                    let mut iso =
+                        RequestIsolate::new(Arc::new(core_registry()), ScriptCache::new());
+                    iso.limits.max_call_depth = depth;
+                    let outcome = iso.execute_source(
+                        r#"<?php
+                    function down(int $n, int $step = 1): int {
+                        if ($n <= 0) return 0;
+                        return $step + down(n: $n - 1);
+                    }
+                    echo down(2500);
+                "#,
+                        None,
+                    );
+                    if depth == 2600 {
+                        assert!(
+                            outcome.fatal.is_none() && outcome.uncaught.is_none(),
+                            "{outcome:?}"
+                        );
+                        assert_eq!(iso.take_output(), b"2500");
+                    } else {
+                        assert!(format!("{outcome:?}").contains("Maximum function nesting"));
+                    }
+                    assert!(iso.parked_registers.is_empty());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn integer_leaf_falls_back_without_replaying_a_write() {

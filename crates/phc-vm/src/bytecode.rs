@@ -96,6 +96,14 @@ pub enum Op {
         argc: u16,
         line: u32,
     },
+    /// Null labels are positional, true marks unpack, strings are argument names.
+    /// A dynamic callable occupies the register before the arguments.
+    CallArgs {
+        name_const: Option<u32>,
+        labels: u32,
+        argc: u16,
+        line: u32,
+    },
     ArrayDimFetch,
     Echo,
     Return,
@@ -160,9 +168,19 @@ impl VerifiedChunk {
                     return Err(VerifyError::BadRegister { pc, slot });
                 }
             }
-            if let Op::CallMethod { argc, .. } | Op::CallNamed { argc, .. } = ins.op {
-                let count =
-                    usize::from(argc) + usize::from(matches!(ins.op, Op::CallMethod { .. }));
+            if let Op::CallMethod { argc, .. }
+            | Op::CallNamed { argc, .. }
+            | Op::CallArgs { argc, .. } = ins.op
+            {
+                let count = usize::from(argc)
+                    + usize::from(matches!(
+                        ins.op,
+                        Op::CallMethod { .. }
+                            | Op::CallArgs {
+                                name_const: None,
+                                ..
+                            }
+                    ));
                 if ins.a != ins.dst || ins.a as usize + count > self.frame_slots {
                     return Err(VerifyError::BadRegister { pc, slot: ins.a });
                 }
@@ -440,6 +458,35 @@ pub fn verify_with_handlers(
                     None,
                 )
             }
+            Op::CallArgs {
+                name_const,
+                labels,
+                argc,
+                ..
+            } => {
+                let start = labels as usize;
+                let count = usize::from(argc);
+                if name_const.is_some_and(|idx| {
+                    !matches!(chunk.constants.get(idx as usize), Some(PhpValue::String(_)))
+                }) || chunk
+                    .constants
+                    .get(start..start.saturating_add(count))
+                    .is_none_or(|tags| {
+                        tags.iter().any(|tag| {
+                            !matches!(
+                                tag,
+                                PhpValue::Null | PhpValue::Bool(true) | PhpValue::String(_)
+                            )
+                        })
+                    })
+                {
+                    return Err(VerifyError::BadReference {
+                        table: "call descriptor",
+                        index: pc,
+                    });
+                }
+                (count + usize::from(name_const.is_none()), 1, true, None)
+            }
             Op::Echo => (1, 0, true, None),
             Op::Return => (1, 0, false, None),
             Op::Halt => (0, 0, false, None),
@@ -495,7 +542,7 @@ pub fn verify_with_handlers(
         instructions[pc] = Instruction {
             op,
             line: chunk.lines[pc],
-            a: if pops > 0 || matches!(op, Op::CallNamed { .. }) {
+            a: if pops > 0 || matches!(op, Op::CallNamed { .. } | Op::CallArgs { .. }) {
                 first
             } else {
                 0
@@ -555,6 +602,7 @@ pub fn verify_with_handlers(
                     | Op::GetProperty(_)
                     | Op::SetProperty(_)
                     | Op::CallNamed { .. }
+                    | Op::CallArgs { .. }
             )
         });
     if handlers.is_empty() {
@@ -1215,37 +1263,62 @@ impl Compiler {
                 Ok(())
             }
             Expr::FunctionCall { callee, args, line } => {
-                let Expr::Constant(fn_name) = callee.as_ref() else {
-                    return Err(CompileError::Unsupported("dynamic callee"));
+                let fn_name = match callee.as_ref() {
+                    Expr::Constant(name) => Some(name),
+                    Expr::Variable(_) if self.bound => None,
+                    _ => return Err(CompileError::Unsupported("dynamic callee")),
                 };
-                if matches!(
-                    fn_name
-                        .trim_start_matches('\\')
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "eval"
-                        | "extract"
-                        | "compact"
-                        | "get_defined_vars"
-                        | "func_get_args"
-                        | "func_get_arg"
-                        | "func_num_args"
-                        | "debug_backtrace"
-                ) {
+                if let Some(fn_name) = fn_name
+                    && matches!(
+                        fn_name
+                            .trim_start_matches('\\')
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "eval"
+                            | "extract"
+                            | "compact"
+                            | "get_defined_vars"
+                            | "func_get_args"
+                            | "func_get_arg"
+                            | "func_num_args"
+                            | "debug_backtrace"
+                    )
+                {
                     return Err(CompileError::Unsupported("frame inspection"));
-                }
-                for arg in args {
-                    if arg.name.is_some() || arg.unpack {
-                        return Err(CompileError::Unsupported("named or unpacked call arg"));
-                    }
                 }
                 let argc = u16::try_from(args.len())
                     .map_err(|_| CompileError::Unsupported("too many call args"))?;
+                if fn_name.is_none() {
+                    self.compile_expr(callee)?;
+                }
                 for arg in args {
                     self.compile_expr(&arg.value)?;
                 }
-                let name_const = self.add_const(PhpValue::from_string(fn_name))?;
                 self.current_line = *line;
+                let name_const = fn_name
+                    .map(|n| self.add_const(PhpValue::from_string(n)))
+                    .transpose()?;
+                if name_const.is_none() || args.iter().any(|arg| arg.name.is_some() || arg.unpack) {
+                    let labels = u32::try_from(self.constants.len())
+                        .map_err(|_| CompileError::TooManyConstants)?;
+                    for arg in args {
+                        self.add_const(if arg.unpack {
+                            PhpValue::Bool(true)
+                        } else if let Some(name) = &arg.name {
+                            PhpValue::from_string(name)
+                        } else {
+                            PhpValue::Null
+                        })?;
+                    }
+                    self.emit(Op::CallArgs {
+                        name_const,
+                        labels,
+                        argc,
+                        line: *line,
+                    })?;
+                    return Ok(());
+                }
+                let name_const = name_const.ok_or(CompileError::Unsupported("missing name"))?;
                 self.emit(Op::CallNamed {
                     name_const,
                     argc,
@@ -1302,7 +1375,7 @@ pub fn compile_function(
     let mut compiler = Compiler::new();
     compiler.bound = true;
     for p in params {
-        if p.by_ref || p.variadic {
+        if p.by_ref {
             return Err(CompileError::Unsupported("complex parameter"));
         }
         compiler.intern_local(&p.name)?;

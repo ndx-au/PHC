@@ -40,6 +40,86 @@ pub struct Invocation {
     pub captured: Option<IndexMap<String, VarSlot>>,
 }
 
+impl Invocation {
+    pub(crate) fn closure(c: crate::PhpClosure) -> Self {
+        let display = match &c.bound_class {
+            Some(cls) => format!("{cls}::{{closure}}"),
+            None => "{closure}".to_string(),
+        };
+        Invocation {
+            is_generator_body: false,
+            bytecode: c
+                .ctx
+                .unit
+                .compiled()
+                .and_then(|u| u.closure_code(&c.body))
+                .filter(|_| {
+                    !c.captured
+                        .values()
+                        .any(|slot| matches!(slot, crate::VarSlot::Ref(_)))
+                }),
+            yields: c.yields,
+            returns_reference: c.returns_reference,
+            display_name: display,
+            func_name: "{closure}".into(),
+            params: c.params,
+            body: c.body,
+            ctx: c.ctx,
+            return_type: c.return_type,
+            this: c.bound_this,
+            class: c.bound_class.clone(),
+            static_class: c.static_class.or(c.bound_class),
+            captured: Some(c.captured),
+        }
+    }
+
+    pub(crate) fn function(def: &crate::registry::UserFunctionDef) -> Self {
+        Invocation {
+            is_generator_body: false,
+            bytecode: def.bytecode.clone(),
+            yields: def.yields,
+            returns_reference: def.returns_reference,
+            display_name: def.name.clone(),
+            func_name: def.name.clone(),
+            params: def.params.clone(),
+            body: def.body.clone(),
+            ctx: def.ctx.clone(),
+            return_type: def.return_type.clone(),
+            this: None,
+            class: None,
+            static_class: None,
+            captured: None,
+        }
+    }
+}
+
+impl Invocation {
+    pub(crate) fn method(
+        m: crate::registry::UserMethod,
+        body: Arc<Vec<Stmt>>,
+        this: Option<ObjectId>,
+        static_class: &str,
+        display: String,
+    ) -> Self {
+        Invocation {
+            is_generator_body: false,
+            bytecode: m.bytecode,
+            yields: m.yields,
+            returns_reference: m.decl.returns_reference,
+            display_name: display,
+            func_name: m.decl.name.clone(),
+            params: Arc::clone(&m.params),
+            body,
+            ctx: Arc::clone(&m.ctx),
+            return_type: m.decl.return_type.clone(),
+            this: if m.decl.is_static { None } else { this },
+            class: Some(m.owner.clone()),
+            static_class: Some(static_class.to_string()),
+            captured: None,
+        }
+    }
+}
+
 const SCALAR_TYPES: &[&str] = &[
     "null", "int", "float", "string", "bool", "array", "false", "true", "void", "never",
 ];
@@ -379,12 +459,7 @@ impl RequestIsolate {
 
     // ----- user code invocation -----
 
-    pub fn invoke_user(
-        &mut self,
-        mut inv: Invocation,
-        positional: Vec<PhpValue>,
-        mut named: IndexMap<String, PhpValue>,
-    ) -> CallResult {
+    pub(crate) fn check_user_depth(&mut self) -> Result<(), VmSignal> {
         self.returned_reference = None;
         if self.frames.len() >= self.limits.max_call_depth {
             return Err(self.fatal(format!(
@@ -399,6 +474,16 @@ impl RequestIsolate {
                 self.frames.len()
             )));
         }
+        Ok(())
+    }
+
+    pub fn invoke_user(
+        &mut self,
+        mut inv: Invocation,
+        positional: Vec<PhpValue>,
+        mut named: IndexMap<String, PhpValue>,
+    ) -> CallResult {
+        self.check_user_depth()?;
         if inv.yields && !inv.is_generator_body {
             // `: \Generator` describes the object returned to the caller, not the
             // implicit null / `return` inside the generator body (that's getReturn()).
@@ -412,6 +497,17 @@ impl RequestIsolate {
             };
             return Ok((generator, IndexMap::new()));
         }
+        let direct_refs = self.begin_user(&mut inv, positional, &mut named)?;
+        let result = self.run_bound(&inv);
+        self.finish_user(&inv, direct_refs, result)
+    }
+
+    pub(crate) fn begin_user(
+        &mut self,
+        inv: &mut Invocation,
+        positional: Vec<PhpValue>,
+        named: &mut IndexMap<String, PhpValue>,
+    ) -> Result<bool, VmSignal> {
         let incoming = self.argument_paths.take();
         let direct_refs = incoming.is_some();
         // Build the final variable table directly, while paths still refer to the caller.
@@ -481,14 +577,30 @@ impl RequestIsolate {
         });
         self.ctx_stack.push(Arc::clone(&inv.ctx));
         let caller_file = caller.display_file();
-        let mut result = self.bind_and_run(
-            &inv,
+        let result = self.bind_parameters(
+            inv,
             positional_count,
-            &mut named,
+            named,
             caller.strict_types,
             caller_line,
             &caller_file,
         );
+        if let Err(error) = result {
+            self.ctx_stack.pop();
+            self.frames.pop();
+            self.current_line = caller_line;
+            return Err(error);
+        }
+        Ok(direct_refs)
+    }
+
+    pub(crate) fn finish_user(
+        &mut self,
+        inv: &Invocation,
+        direct_refs: bool,
+        mut result: Result<PhpValue, VmSignal>,
+    ) -> CallResult {
+        let caller_line = self.frame().caller_line;
         let reference = self.frame().returned_reference;
         if let (Some(id), Ok(value)) = (reference, &result)
             && let Err(e) = self.write_path(
@@ -519,7 +631,7 @@ impl RequestIsolate {
         result.map(|v| (v, out))
     }
 
-    fn bind_and_run(
+    fn bind_parameters(
         &mut self,
         inv: &Invocation,
         positional_count: usize,
@@ -527,7 +639,7 @@ impl RequestIsolate {
         caller_strict: bool,
         caller_line: u32,
         caller_file: &str,
-    ) -> Result<PhpValue, VmSignal> {
+    ) -> Result<(), VmSignal> {
         let params = Arc::clone(&inv.params);
         let required = params
             .iter()
@@ -693,6 +805,10 @@ impl RequestIsolate {
             }
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn run_bound(&mut self, inv: &Invocation) -> Result<PhpValue, VmSignal> {
         let returned = if let Some(bc) = &inv.bytecode
             && self.can_bind_chunk(bc)
         {
@@ -707,6 +823,14 @@ impl RequestIsolate {
                 Err(e) => return Err(e),
             }
         };
+        self.validate_return(inv, returned)
+    }
+
+    pub(crate) fn validate_return(
+        &mut self,
+        inv: &Invocation,
+        returned: Option<PhpValue>,
+    ) -> Result<PhpValue, VmSignal> {
         if !inv.is_generator_body
             && returned.is_none()
             && let Some(rt) = &inv.return_type
@@ -960,26 +1084,7 @@ impl RequestIsolate {
                     let v = self.execute_verified_chunk(bc, &positional)?;
                     return Ok((v, IndexMap::new()));
                 }
-                return self.invoke_user(
-                    Invocation {
-                        is_generator_body: false,
-                        bytecode: def.bytecode.clone(),
-                        yields: def.yields,
-                        returns_reference: def.returns_reference,
-                        display_name: def.name.clone(),
-                        func_name: def.name.clone(),
-                        params: def.params.clone(),
-                        body: def.body.clone(),
-                        ctx: def.ctx.clone(),
-                        return_type: def.return_type.clone(),
-                        this: None,
-                        class: None,
-                        static_class: None,
-                        captured: None,
-                    },
-                    positional,
-                    named,
-                );
+                return self.invoke_user(Invocation::function(&def), positional, named);
             }
             if let Some(f) = self.extensions.functions.get(&lower).copied() {
                 let argument_paths = self.argument_paths.take().unwrap_or_default();
@@ -1231,39 +1336,7 @@ impl RequestIsolate {
         if let Some(target) = &c.target {
             return self.call_value(target, positional, named);
         }
-        let display = match &c.bound_class {
-            Some(cls) => format!("{cls}::{{closure}}"),
-            None => "{closure}".to_string(),
-        };
-        self.invoke_user(
-            Invocation {
-                is_generator_body: false,
-                bytecode: c
-                    .ctx
-                    .unit
-                    .compiled()
-                    .and_then(|u| u.closure_code(&c.body))
-                    .filter(|_| {
-                        !c.captured
-                            .values()
-                            .any(|slot| matches!(slot, crate::VarSlot::Ref(_)))
-                    }),
-                yields: c.yields,
-                returns_reference: c.returns_reference,
-                display_name: display,
-                func_name: "{closure}".into(),
-                params: c.params,
-                body: c.body,
-                ctx: c.ctx,
-                return_type: c.return_type,
-                this: c.bound_this,
-                class: c.bound_class.clone(),
-                static_class: c.static_class.or(c.bound_class),
-                captured: Some(c.captured),
-            },
-            positional,
-            named,
-        )
+        self.invoke_user(Invocation::closure(c), positional, named)
     }
 
     pub fn rebind_closure(
@@ -1440,22 +1513,7 @@ impl RequestIsolate {
                     ));
                 };
                 self.invoke_user(
-                    Invocation {
-                        is_generator_body: false,
-                        bytecode: m.bytecode,
-                        yields: m.yields,
-                        returns_reference: m.decl.returns_reference,
-                        display_name: display,
-                        func_name: m.decl.name.clone(),
-                        params: Arc::clone(&m.params),
-                        body,
-                        ctx: Arc::clone(&m.ctx),
-                        return_type: m.decl.return_type.clone(),
-                        this: if m.decl.is_static { None } else { this },
-                        class: Some(m.owner.clone()),
-                        static_class: Some(static_class.to_string()),
-                        captured: None,
-                    },
+                    Invocation::method(m, body, this, static_class, display),
                     positional,
                     named,
                 )

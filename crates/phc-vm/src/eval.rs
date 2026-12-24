@@ -147,6 +147,7 @@ pub struct RequestIsolate {
     pub frames: Vec<CallFrame>,
     /// Optional counts of updates actually dispatched by the AST and bytecode.
     pub operator_counts: Option<OperatorCounts>,
+    pub(crate) parked_registers: Vec<VarSlot>,
     pub(crate) bytecode_frames: Vec<crate::vm_dispatch::BytecodeFrame>,
     pub ctx_stack: Vec<Arc<FileCtx>>,
     pub functions: IndexMap<String, UserFunctionDef>,
@@ -299,6 +300,7 @@ impl RequestIsolate {
             resources: ResourceArena::new(),
             superglobals: IndexMap::new(),
             frames: vec![CallFrame::default()],
+            parked_registers: Vec::new(),
             bytecode_frames: Vec::new(),
             operator_counts: None,
             ctx_stack: vec![Arc::new(FileCtx::default())],
@@ -1187,7 +1189,7 @@ impl RequestIsolate {
         Ok(())
     }
 
-    fn check_control_budget(&self) -> Result<(), VmSignal> {
+    pub(crate) fn check_control_budget(&self) -> Result<(), VmSignal> {
         if self.output.exhausted {
             return Err(VmError::MemoryLimitExceeded {
                 line: self.current_line,

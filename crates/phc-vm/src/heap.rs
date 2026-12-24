@@ -438,6 +438,7 @@ impl<'a> Trace<'a> {
                 self.push(Edge::Object(object))?;
             }
         }
+        self.slots(iso.parked_registers.iter())?;
         for bc_frame in &iso.bytecode_frames {
             self.charge()?;
             self.values(&bc_frame.locals)?;
