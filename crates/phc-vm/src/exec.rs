@@ -698,23 +698,40 @@ impl RequestIsolate {
         if self.functions.contains_key(&key) {
             return;
         }
-        let yields = crate::language::contains_yield_stmts(body);
-        let bytecode = if yields {
-            None
-        } else {
-            crate::bytecode::compile_function(params, body, *returns_reference)
-                .ok()
-                .map(Arc::new)
-        };
+        let address = Arc::as_ptr(body) as usize;
+        let cached = ctx.unit.functions.read().unwrap().get(&address).cloned();
+        let template = cached.unwrap_or_else(|| {
+            let yields = crate::language::contains_yield_stmts(body);
+            let bytecode = if yields {
+                None
+            } else {
+                crate::bytecode::compile_function(params, body, *returns_reference)
+                    .ok()
+                    .map(Arc::new)
+            };
+            let template = Arc::new(crate::registry::FunctionTemplate {
+                identity: crate::symbols::FunctionId::fresh(),
+                unit: ctx.unit.id,
+                symbol: ctx.unit.symbol(&key),
+                yields,
+                returns_reference: *returns_reference,
+                name: fq,
+                params: Arc::clone(params),
+                return_type: return_type.clone(),
+                body: Arc::clone(body),
+
+                bytecode,
+            });
+            let mut functions = ctx.unit.functions.write().unwrap();
+            if functions.len() < 4096 {
+                functions.entry(address).or_insert(template).clone()
+            } else {
+                template
+            }
+        });
         let def = UserFunctionDef {
-            yields,
-            returns_reference: *returns_reference,
-            name: fq,
-            params: Arc::clone(params),
-            return_type: return_type.clone(),
-            body: Arc::clone(body),
-            ctx: Arc::clone(ctx),
-            bytecode,
+            template,
+            ctx: ctx.clone(),
         };
         self.declared_functions.push(def.clone());
         self.functions.insert(key, def);
@@ -769,6 +786,7 @@ impl RequestIsolate {
         };
 
         let mut def = ClassDef::new(fq.clone());
+        def.symbol = ctx.unit.symbol(&lower);
         def.is_abstract = *is_abstract;
         def.is_final = *is_final;
         def.is_interface = *is_interface;

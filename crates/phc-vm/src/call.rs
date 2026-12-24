@@ -963,15 +963,15 @@ impl RequestIsolate {
                 return self.invoke_user(
                     Invocation {
                         is_generator_body: false,
-                        bytecode: def.bytecode,
+                        bytecode: def.bytecode.clone(),
                         yields: def.yields,
                         returns_reference: def.returns_reference,
                         display_name: def.name.clone(),
                         func_name: def.name.clone(),
-                        params: def.params,
-                        body: def.body,
-                        ctx: def.ctx,
-                        return_type: def.return_type,
+                        params: def.params.clone(),
+                        body: def.body.clone(),
+                        ctx: def.ctx.clone(),
+                        return_type: def.return_type.clone(),
                         this: None,
                         class: None,
                         static_class: None,
@@ -1781,7 +1781,6 @@ impl RequestIsolate {
                 self.constant_evaluations.pop();
                 let v = evaluated?;
                 if let Some(d) = self.classes.get_mut(&c) {
-                    d.pending_constants.shift_remove(name);
                     d.constants.insert(name.to_string(), v.clone());
                 }
                 return Ok(Some(v));

@@ -1679,6 +1679,7 @@ pub fn scan_file_ctx(
     namespace: Option<String>,
 ) -> FileCtx {
     let mut ctx = FileCtx {
+        unit: Default::default(),
         eval_source: false,
         file_path,
         namespace,

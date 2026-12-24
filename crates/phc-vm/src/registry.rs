@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock};
 /// Name-resolution context of a PHP source file (or braced namespace block).
 #[derive(Debug, Clone, Default)]
 pub struct FileCtx {
+    pub(crate) unit: Arc<crate::symbols::Unit>,
     pub eval_source: bool,
     pub file_path: Option<PathBuf>,
     pub namespace: Option<String>,
@@ -167,13 +168,26 @@ pub type NativeMethodFn =
 
 #[derive(Debug, Clone)]
 pub struct UserFunctionDef {
+    pub template: Arc<FunctionTemplate>,
+    pub ctx: Arc<FileCtx>,
+}
+impl std::ops::Deref for UserFunctionDef {
+    type Target = FunctionTemplate;
+    fn deref(&self) -> &Self::Target {
+        &self.template
+    }
+}
+#[derive(Debug, Clone)]
+pub struct FunctionTemplate {
+    pub identity: crate::symbols::FunctionId,
+    pub unit: crate::symbols::UnitId,
+    pub symbol: Option<crate::symbols::SymbolId>,
     pub yields: bool,
     pub returns_reference: bool,
     pub name: String,
     pub params: Arc<Vec<Param>>,
     pub return_type: Option<String>,
     pub body: Arc<Vec<Stmt>>,
-    pub ctx: Arc<FileCtx>,
     pub bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
 }
 
@@ -201,6 +215,28 @@ pub struct ClassConstantMetadata {
 
 #[derive(Clone)]
 pub struct ClassDef {
+    pub(crate) template: Arc<ClassTemplate>,
+    pub constants: IndexMap<String, PhpValue>,
+    pub static_properties: IndexMap<String, PhpValue>,
+    pub(crate) defaults_throwable: bool,
+    pub resolved_defaults: Option<IndexMap<String, PhpValue>>,
+}
+impl std::ops::Deref for ClassDef {
+    type Target = ClassTemplate;
+    fn deref(&self) -> &Self::Target {
+        &self.template
+    }
+}
+impl std::ops::DerefMut for ClassDef {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.template)
+    }
+}
+#[derive(Clone, Debug)]
+pub struct ClassTemplate {
+    pub identity: crate::symbols::ClassId,
+    pub symbol: Option<crate::symbols::SymbolId>,
+    pub lower_name: String,
     pub name: String,
     pub is_abstract: bool,
     pub is_final: bool,
@@ -209,19 +245,15 @@ pub struct ClassDef {
     pub parent: Option<String>,
     pub interfaces: Vec<String>,
     pub traits: Vec<String>,
-    pub constants: IndexMap<String, PhpValue>,
     pub constant_visibilities: IndexMap<String, phc_syntax::Visibility>,
     pub constant_metadata: IndexMap<String, ClassConstantMetadata>,
     pub pending_constants: IndexMap<String, Expr>,
     pub properties: IndexMap<String, PropertyDecl>,
     pub property_contexts: IndexMap<String, Arc<FileCtx>>,
-    pub static_properties: IndexMap<String, PhpValue>,
     pub methods: IndexMap<String, UserMethod>,
     pub native_methods: IndexMap<String, NativeMethodFn>,
     pub static_native_methods: Vec<String>,
     pub ctx: Arc<FileCtx>,
-    pub(crate) defaults_throwable: bool,
-    pub resolved_defaults: Option<IndexMap<String, PhpValue>>,
     pub is_enum: bool,
     pub enum_backing: Option<String>,
     pub attributes: Vec<Attribute>,
@@ -238,31 +270,38 @@ impl std::fmt::Debug for ClassDef {
 
 impl ClassDef {
     pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
-            is_abstract: false,
-            is_final: false,
-            is_interface: false,
-            is_trait: false,
-            parent: None,
-            interfaces: Vec::new(),
-            traits: Vec::new(),
             constants: IndexMap::new(),
-            constant_visibilities: IndexMap::new(),
-            constant_metadata: IndexMap::new(),
-            pending_constants: IndexMap::new(),
-            properties: IndexMap::new(),
-            property_contexts: IndexMap::new(),
             static_properties: IndexMap::new(),
-            methods: IndexMap::new(),
-            native_methods: IndexMap::new(),
-            static_native_methods: Vec::new(),
-            ctx: Arc::new(FileCtx::default()),
             defaults_throwable: false,
             resolved_defaults: None,
-            is_enum: false,
-            enum_backing: None,
-            attributes: Vec::new(),
+            template: Arc::new(ClassTemplate {
+                identity: crate::symbols::ClassId::fresh(),
+                lower_name: name.to_ascii_lowercase(),
+                symbol: None,
+
+                name,
+                is_abstract: false,
+                is_final: false,
+                is_interface: false,
+                is_trait: false,
+                parent: None,
+                interfaces: Vec::new(),
+                traits: Vec::new(),
+                constant_visibilities: IndexMap::new(),
+                constant_metadata: IndexMap::new(),
+                pending_constants: IndexMap::new(),
+                properties: IndexMap::new(),
+                property_contexts: IndexMap::new(),
+                methods: IndexMap::new(),
+                native_methods: IndexMap::new(),
+                static_native_methods: Vec::new(),
+                ctx: Arc::new(FileCtx::default()),
+                is_enum: false,
+                enum_backing: None,
+                attributes: Vec::new(),
+            }),
         }
     }
 

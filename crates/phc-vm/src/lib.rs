@@ -26,6 +26,7 @@ pub mod references;
 pub mod reflection;
 pub mod registry;
 pub mod sapi;
+pub mod symbols;
 pub mod telemetry;
 pub mod vm_dispatch;
 pub mod weak;

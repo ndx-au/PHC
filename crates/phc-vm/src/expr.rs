@@ -1390,6 +1390,11 @@ impl RequestIsolate {
         body: &Arc<Vec<Stmt>>,
         is_arrow: bool,
     ) -> Result<PhpValue, VmSignal> {
+        use crate::symbols::ClosureCaptureSpec;
+        let capture_spec = self
+            .current_ctx()
+            .unit
+            .capture(params, body, is_arrow, uses);
         let mut captured = IndexMap::with_capacity(uses.len());
         if is_arrow {
             let mut capture = |name: &String| {
@@ -1401,9 +1406,10 @@ impl RequestIsolate {
                     captured.insert(name.clone(), VarSlot::Value(value));
                 }
             };
-            match crate::language::arrow_captures(params, body) {
-                Some(names) => names.iter().for_each(capture),
-                None => {
+            match &capture_spec.spec {
+                ClosureCaptureSpec::Named(names) => names.iter().for_each(capture),
+                ClosureCaptureSpec::Explicit(_) => unreachable!(),
+                ClosureCaptureSpec::Dynamic => {
                     for name in self.frame().vars.keys() {
                         if name != "this"
                             && !crate::eval::is_superglobal_name(name)
@@ -1415,24 +1421,26 @@ impl RequestIsolate {
                 }
             }
         }
-        for u in uses {
-            if u.by_ref {
-                let id = self.make_var_ref(&u.name);
-                captured.insert(u.name.clone(), VarSlot::Ref(id));
-            } else {
-                let v = match self.read_var(&u.name) {
-                    Some(v) => v,
-                    None => {
-                        self.warn(&format!("Undefined variable ${}", u.name))?;
-                        PhpValue::Null
-                    }
-                };
-                captured.insert(u.name.clone(), VarSlot::Value(v));
+        if let ClosureCaptureSpec::Explicit(uses) = &capture_spec.spec {
+            for u in uses {
+                if u.by_ref {
+                    let id = self.make_var_ref(&u.name);
+                    captured.insert(u.name.clone(), VarSlot::Ref(id));
+                } else {
+                    let v = match self.read_var(&u.name) {
+                        Some(v) => v,
+                        None => {
+                            self.warn(&format!("Undefined variable ${}", u.name))?;
+                            PhpValue::Null
+                        }
+                    };
+                    captured.insert(u.name.clone(), VarSlot::Value(v));
+                }
             }
         }
         let frame = self.frame();
         let closure = PhpClosure {
-            yields: crate::language::contains_yield_stmts(body),
+            yields: capture_spec.yields,
             returns_reference,
             params: Arc::clone(params),
             captured,
