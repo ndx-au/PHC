@@ -117,6 +117,29 @@ impl RequestIsolate {
         })
     }
 
+    pub(crate) fn finalize_unset_object(&mut self, id: ObjectId) -> Result<(), crate::VmSignal> {
+        if self.gc.finalized_objects.contains(&id)
+            || self
+                .find_method(&self.object_class_lower(id), "__destruct")
+                .is_none()
+        {
+            return Ok(());
+        }
+        // Trace the object's outgoing edges too. Cycles belong to the collector.
+        let mut trace = Trace::new(None);
+        if let Some(object) = self.arena.get(id) {
+            trace
+                .values(object.properties.values())
+                .expect("unbounded trace");
+        }
+        trace.walk(self).expect("unbounded trace");
+        if !trace.objects.contains(&id) {
+            self.gc.finalized_objects.insert(id);
+            self.call_method(id, "__destruct", Vec::new())?;
+        }
+        Ok(())
+    }
+
     pub fn gc_enable(&mut self) {
         self.gc.enabled = true;
     }
@@ -616,6 +639,48 @@ mod tests {
         assert_eq!(outcome.exit_code, 0, "{outcome:?}");
         assert_eq!(isolate.take_output(), b"kept");
         assert_eq!(isolate.arena.len(), 1202);
+    }
+
+    #[test]
+    fn dynamic_arrow_uses_snapshot_of_named_variable() {
+        let mut iso =
+            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
+        let result = iso.execute_source(
+            "<?php $x=42; $name='x'; $f=fn()=>$$name; $x=1; echo $f();",
+            None,
+        );
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(iso.take_output(), b"42");
+    }
+
+    #[test]
+    fn arrow_leaves_unrelated_array_unique() {
+        let mut iso =
+            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
+        let outcome = iso.execute_source(
+            "<?php
+            $large = [];
+            for ($i=0; $i<4096; $i+=1) { $large[] = $i; }
+            $f = fn($x) => $x+1;
+            $g = fn() => fn($large) => $large;
+            ",
+            None,
+        );
+        assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+        let Some(VarSlot::Value(PhpValue::Array(a))) = iso.frame().vars.get("large") else {
+            panic!()
+        };
+        assert_eq!(Arc::strong_count(a), 1);
+        let before = Arc::as_ptr(a);
+        assert_eq!(
+            iso.execute_source("<?php $large[0] = 42;", None).exit_code,
+            0
+        );
+        let Some(VarSlot::Value(PhpValue::Array(a))) = iso.frame().vars.get("large") else {
+            panic!()
+        };
+        assert_eq!(before, Arc::as_ptr(a));
+        assert!(iso.closures.values().all(|c| c.captured.is_empty()));
     }
 
     #[test]

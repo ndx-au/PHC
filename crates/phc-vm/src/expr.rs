@@ -1380,19 +1380,30 @@ impl RequestIsolate {
         body: &Arc<Vec<Stmt>>,
         is_arrow: bool,
     ) -> Result<PhpValue, VmSignal> {
-        let mut captured: IndexMap<String, VarSlot> = IndexMap::with_capacity(if is_arrow {
-            self.frame().vars.len()
-        } else {
-            uses.len()
-        });
+        let mut captured = IndexMap::with_capacity(uses.len());
         if is_arrow {
-            captured.extend(self.frame().vars.iter().map(|(k, slot)| {
-                let v = match slot {
-                    VarSlot::Value(v) => v.clone(),
-                    VarSlot::Ref(id) => self.refs.get(*id).cloned().unwrap_or_default(),
-                };
-                (k.clone(), VarSlot::Value(v))
-            }));
+            let mut capture = |name: &String| {
+                if let Some(slot) = self.frame().vars.get(name) {
+                    let value = match slot {
+                        VarSlot::Value(v) => v.clone(),
+                        VarSlot::Ref(id) => self.refs.get(*id).cloned().unwrap_or_default(),
+                    };
+                    captured.insert(name.clone(), VarSlot::Value(value));
+                }
+            };
+            match crate::language::arrow_captures(params, body) {
+                Some(names) => names.iter().for_each(capture),
+                None => {
+                    for name in self.frame().vars.keys() {
+                        if name != "this"
+                            && !crate::eval::is_superglobal_name(name)
+                            && !params.iter().any(|p| p.name == *name)
+                        {
+                            capture(name);
+                        }
+                    }
+                }
+            }
         }
         for u in uses {
             if u.by_ref {

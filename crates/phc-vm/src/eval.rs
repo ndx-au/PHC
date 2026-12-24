@@ -864,7 +864,13 @@ impl RequestIsolate {
                 LBase::Reference(_) => {
                     return Err(self.throw_error("Error", "Cannot unset a reference cell directly"));
                 }
-                LBase::Var(name) => self.unset_var(name),
+                LBase::Var(name) => {
+                    let previous = self.read_var(name);
+                    self.unset_var(name);
+                    if let Some(PhpValue::Object(id)) = previous {
+                        self.finalize_unset_object(id)?;
+                    }
+                }
                 LBase::Prop(id, prop) => {
                     self.detach_property_constraint(&path.base);
                     self.property_refs.remove(&(*id, prop.clone()));

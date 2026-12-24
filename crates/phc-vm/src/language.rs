@@ -139,9 +139,16 @@ fn contains_yield_stmt(stmt: &Stmt) -> bool {
 }
 
 pub fn contains_yield_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Yield { .. }) || any_child(expr, contains_yield_expr)
+}
+
+/// Visit direct expression children without crossing function boundaries.
+fn any_child(expr: &Expr, mut visit: impl FnMut(&Expr) -> bool) -> bool {
     match expr {
-        Expr::Yield { .. } => true,
-        Expr::AnonymousClass { args, .. } => args.iter().any(|a| contains_yield_expr(&a.value)),
+        Expr::Yield { key, value, .. } => {
+            key.as_deref().is_some_and(&mut visit) || value.as_deref().is_some_and(&mut visit)
+        }
+        Expr::AnonymousClass { args, .. } => args.iter().any(|a| visit(&a.value)),
         Expr::Unary { expr, .. }
         | Expr::Eval(expr)
         | Expr::Cast { expr, .. }
@@ -149,83 +156,102 @@ pub fn contains_yield_expr(expr: &Expr) -> bool {
         | Expr::Empty(expr)
         | Expr::Print(expr)
         | Expr::Throw(expr)
-        | Expr::VariableVariable(expr) => contains_yield_expr(expr),
+        | Expr::VariableVariable(expr) => visit(expr),
         Expr::Binary { left, right, .. }
         | Expr::Assign {
             target: left,
             value: right,
             ..
-        } => contains_yield_expr(left) || contains_yield_expr(right),
+        } => visit(left) || visit(right),
         Expr::Ternary {
             condition,
             then_expr,
             else_expr,
-        } => {
-            contains_yield_expr(condition)
-                || then_expr.as_ref().is_some_and(|e| contains_yield_expr(e))
-                || contains_yield_expr(else_expr)
-        }
+        } => visit(condition) || then_expr.as_ref().is_some_and(|e| visit(e)) || visit(else_expr),
         Expr::Match { subject, arms } => {
-            contains_yield_expr(subject)
-                || arms.iter().any(|a| {
-                    a.conditions.iter().flatten().any(contains_yield_expr)
-                        || contains_yield_expr(&a.body)
-                })
+            visit(subject)
+                || arms
+                    .iter()
+                    .any(|a| a.conditions.iter().flatten().any(&mut visit) || visit(&a.body))
         }
         Expr::FunctionCall { callee, args, .. } => {
-            contains_yield_expr(callee) || args.iter().any(|a| contains_yield_expr(&a.value))
+            visit(callee) || args.iter().any(|a| visit(&a.value))
         }
-        Expr::FirstClassCallable { target, .. } => contains_yield_expr(target),
+        Expr::FirstClassCallable { target, .. } => visit(target),
         Expr::MethodCall {
             target,
             method,
             args,
             ..
-        } => {
-            contains_yield_expr(target)
-                || contains_yield_expr(method)
-                || args.iter().any(|a| contains_yield_expr(&a.value))
-        }
+        } => visit(target) || visit(method) || args.iter().any(|a| visit(&a.value)),
         Expr::StaticCall {
             class,
             method,
             args,
             ..
-        } => {
-            contains_yield_expr(class)
-                || contains_yield_expr(method)
-                || args.iter().any(|a| contains_yield_expr(&a.value))
-        }
-        Expr::New { class, args, .. } => {
-            contains_yield_expr(class) || args.iter().any(|a| contains_yield_expr(&a.value))
-        }
+        } => visit(class) || visit(method) || args.iter().any(|a| visit(&a.value)),
+        Expr::New { class, args, .. } => visit(class) || args.iter().any(|a| visit(&a.value)),
         Expr::PropertyFetch {
             target, property, ..
-        } => contains_yield_expr(target) || contains_yield_expr(property),
+        } => visit(target) || visit(property),
         Expr::ArrayDimFetch { target, index } => {
-            contains_yield_expr(target) || index.as_ref().is_some_and(|i| contains_yield_expr(i))
+            visit(target) || index.as_ref().is_some_and(|i| visit(i))
         }
-        Expr::ArrayLiteral(els) => els.iter().any(|e| {
-            e.key.as_ref().is_some_and(contains_yield_expr) || contains_yield_expr(&e.value)
-        }),
+        Expr::ArrayLiteral(els) => els
+            .iter()
+            .any(|e| e.key.as_ref().is_some_and(&mut visit) || visit(&e.value)),
         Expr::ListDestructure(items) => items
             .iter()
             .flatten()
-            .any(|(k, v)| k.as_ref().is_some_and(contains_yield_expr) || contains_yield_expr(v)),
-        Expr::InterpolatedString(parts) | Expr::Isset(parts) => {
-            parts.iter().any(contains_yield_expr)
-        }
+            .any(|(k, v)| k.as_ref().is_some_and(&mut visit) || visit(v)),
+        Expr::InterpolatedString(parts) | Expr::Isset(parts) => parts.iter().any(&mut visit),
         Expr::Closure { .. } => false,
-        Expr::Include { path, .. } => contains_yield_expr(path),
-        Expr::Exit(e) => e.as_ref().is_some_and(|e| contains_yield_expr(e)),
-        Expr::DynamicClassConstant { class, name } => {
-            contains_yield_expr(class) || contains_yield_expr(name)
-        }
-        Expr::ClassConstant { class, .. } | Expr::StaticProperty { class, .. } => {
-            contains_yield_expr(class)
-        }
+        Expr::Include { path, .. } => visit(path),
+        Expr::Exit(e) => e.as_ref().is_some_and(|e| visit(e)),
+        Expr::DynamicClassConstant { class, name } => visit(class) || visit(name),
+        Expr::ClassConstant { class, .. } | Expr::StaticProperty { class, .. } => visit(class),
         _ => false,
     }
+}
+
+/// None means a variable-variable requires dynamic lookup.
+pub(crate) fn arrow_captures(
+    params: &[phc_syntax::Param],
+    body: &[Stmt],
+) -> Option<indexmap::IndexSet<String>> {
+    fn dynamic(expr: &Expr, names: &mut indexmap::IndexSet<String>) -> bool {
+        match expr {
+            Expr::VariableVariable(_) => return true,
+            Expr::Variable(name) => {
+                names.insert(name.clone());
+            }
+            Expr::Closure {
+                is_arrow: true,
+                params,
+                body,
+                ..
+            } => {
+                let Some(inner) = arrow_captures(params, body) else {
+                    return true;
+                };
+                names.extend(inner);
+            }
+            Expr::Closure { uses, .. } => names.extend(uses.iter().map(|u| u.name.clone())),
+            _ => return any_child(expr, |child| dynamic(child, names)),
+        }
+        false
+    }
+    let [Stmt::Return(Some(expr))] = body else {
+        return None;
+    };
+    let mut names = indexmap::IndexSet::new();
+    if dynamic(expr, &mut names) {
+        return None;
+    }
+    names.retain(|n| {
+        n != "this" && !crate::eval::is_superglobal_name(n) && !params.iter().any(|p| p.name == *n)
+    });
+    Some(names)
 }
 
 impl RequestIsolate {

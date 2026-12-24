@@ -37,3 +37,34 @@ $s[-1] = hex2bin("ff");
 $s[4] = hex2bin("00");
 echo bin2hex($s);
 ''', 18)
+
+arrow = r'''
+class Lifetime {
+    public function __destruct() { echo "destroyed "; }
+
+}
+$obj = new Lifetime();
+$plus = fn($x) => $x + 1;
+unset($obj);
+echo "after ", $plus(2), "\n";
+$x = 4;
+$r =& $x;
+$f = fn($y) => fn($x) => function() use ($x,$y,$r) { return $x+$y+$r; };
+$x = 20;
+echo $f(2)(3)(), "\n";
+$_GET["k"] = 1;
+$g = fn() => $_GET["k"];
+$_GET["k"] = 2;
+echo $g();
+class Binding {
+    public function bind() { return fn() => $this; }
+}
+$b = new Binding();
+$bound = $b->bind();
+var_dump($bound() === $b);
+'''
+oracle = subprocess.run(["php8.4", "-r", arrow], capture_output=True, check=True)
+result = subprocess.run([sys.argv[1], "-r", arrow], capture_output=True, check=True)
+assert oracle.stdout.startswith(b"destroyed after 3")
+assert not result.stderr and not oracle.stderr and oracle.stdout == result.stdout, (oracle, result)
+print("arrow", result.stdout.decode())
