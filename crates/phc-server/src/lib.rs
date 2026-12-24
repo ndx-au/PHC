@@ -6,6 +6,7 @@ pub mod app;
 pub mod config;
 pub mod engine;
 pub mod fastcgi;
+mod generation;
 pub mod http;
 #[cfg(feature = "ndx-ingress")]
 pub mod ingress;
@@ -58,17 +59,12 @@ pub async fn run(cfg: AppConfig) -> Result<(), String> {
             .await
             .map_err(|e| format!("cannot listen on {}: {e}", app.cfg.server.listen))?;
         eprintln!(
-            "phc: serving {} on http://{} ({} mode, {} PHP threads)",
+            "phc: serving {} on http://{} ({} PHP threads)",
             app.cfg.server.document_root.display(),
             listener
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
-            if app.cfg.server.mode == config::ExecMode::Worker {
-                "worker"
-            } else {
-                "isolate"
-            },
             app.pool.size()
         );
         Some(listener)

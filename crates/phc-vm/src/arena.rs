@@ -307,7 +307,7 @@ pub struct ResourceArena {
 
 impl Clone for ResourceArena {
     fn clone(&self) -> Self {
-        // Native handles are never shared between requests, including warm worker snapshots.
+        // Native handles are never shared between requests.
         Self {
             inner: SlotMap::with_key(),
             settled: 0,

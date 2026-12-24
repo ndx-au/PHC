@@ -69,7 +69,11 @@ impl Ingress {
 
 // The URL never enters the filesystem router. Recheck the binding for every
 // request and again in supervised children before installing peer authority.
-pub(crate) fn handler(cfg: &AppConfig, head: &RequestHead) -> Option<(PathBuf, String)> {
+pub(crate) fn handler(
+    cfg: &AppConfig,
+    head: &RequestHead,
+    generation: &crate::generation::ApplicationGeneration,
+) -> Option<(PathBuf, String)> {
     let RequestOrigin::Ndx { verified } = &head.origin else {
         return None;
     };
@@ -83,7 +87,12 @@ pub(crate) fn handler(cfg: &AppConfig, head: &RequestHead) -> Option<(PathBuf, S
             && b.method == head.method
             && b.path == head.path
     })?;
-    let script = crate::router::fixed_handler(cfg, &binding.handler)?;
+    let script = if generation.code.closed {
+        let path = cfg.server.document_root.join(&binding.handler);
+        generation.code.units.contains_key(&path).then_some(path)?
+    } else {
+        crate::router::fixed_handler(cfg, &binding.handler)?
+    };
     Some((script, format!("/{}", binding.handler)))
 }
 
@@ -293,6 +302,15 @@ mod tests {
 
     #[tokio::test]
     async fn eight_held_c1_exchanges_fit_default_body_budget() {
+        held_exchanges(false).await;
+    }
+
+    #[tokio::test]
+    async fn immutable_handler_survives_removal_and_failed_reload() {
+        held_exchanges(true).await;
+    }
+
+    async fn held_exchanges(immutable: bool) {
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -307,6 +325,8 @@ mod tests {
 http_enabled=false
 workers=1
 max_in_flight=8
+[sandbox]
+allowed_roots=["."]
 [ndx.ingress]
 enabled=true
 socket="{}"
@@ -324,13 +344,20 @@ handler="index.php"
             ),
         )
         .unwrap();
-        let cfg = AppConfig::load(&file).unwrap();
+        let mut cfg = AppConfig::load(&file).unwrap();
+        if immutable {
+            cfg.code.validation = crate::config::Validation::Immutable;
+        }
         assert_eq!(
             (cfg.server.max_body_mb, cfg.server.max_buffered_body_mb),
             (32, 64)
         );
         let listener = bind(&cfg).unwrap().unwrap();
         let app = App::new(cfg).unwrap();
+        if immutable {
+            fs::remove_file(dir.path().join("index.php")).unwrap();
+            assert!(app.engine.reload_generation().is_err());
+        }
         let (stop, wait) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(serve(app.clone(), listener, async { wait.await.unwrap() }));
         let meta = serde_json::to_vec(&serde_json::json!({

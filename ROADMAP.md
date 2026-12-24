@@ -7,7 +7,7 @@ This roadmap tracks public product milestones, the pre-1.0 architectural redesig
 
 - **Core PHP 8 Runtime & Bytecode VM**: Lexer, parser, safe-Rust bytecode VM with AST fallback, shared parsed-script cache, request-local cycle-collecting GC, and incremental memory metering.
 - **Native Standard Library**: Strings, arrays, PCRE, JSON, OpenSSL, date/time, sandboxed filesystem, cURL, GD, DOM/SimpleXML/XPath 3.1, PDO (SQLite, PostgreSQL), `mysqli` (MariaDB, MySQL), sessions, XSLT 3.0 (`xsl3`), and CommonMark XML (`markdown-xml`).
-- **Application Server & Platform Supervision**: HTTP (Hyper) and optional FastCGI server, upload guards, isolate and worker modes, Linux cgroup v2, OpenBSD 8.0 amd64 `RLIMIT_DATA`, macOS arm64 sampled RSS supervision, and WSL2 parity.
+- **Application Server & Platform Supervision**: HTTP (Hyper) and optional FastCGI server, upload guards, request isolates, Linux cgroup v2, OpenBSD 8.0 amd64 `RLIMIT_DATA`, macOS arm64 sampled RSS supervision, and WSL2 parity.
 - **Application Acceptance Baselines**: Documented acceptance runners for stock Drupal 11 (SQLite and PostgreSQL) and stock WordPress (MariaDB 11.4 and MySQL 8.4), plus offline smoke suites for Composer, PHPUnit, Symfony, and Laravel.
 - **Standalone `ndx-ip` Integration**: Opt-in `phc_ndx_call()`, `phc_ndx_invoke()`, and `phc_ndx_peer()` over local Unix sockets to `ndx-netd` for hybrid post-quantum service-to-service communication without enabling PHP network access.
 - **M11 — Runtime & Performance Hardening**: Server admission and FastCGI latency reductions ([P21](docs/decisions/p21-linux-qualification.md)), `2,922×` DOM `loadXML` / `2,746×` repeat XPath / `65×` string append / `46×` CoW array speedups ([P22](docs/performance/p22-linux.md)), and `53.5×` typed OOP bytecode VM dispatch ([P23](docs/performance/p23-linux.md)).
@@ -36,7 +36,7 @@ This roadmap tracks public product milestones, the pre-1.0 architectural redesig
 - Run a bounded 1-slice prototype comparing register vs. streamlined stack VM on M13 types before locking instruction encoding.
 - Compile 100% of supported PHP ASTs once into immutable `CompiledUnit`s executed by a single iterative dispatcher with explicit heap-allocated `VmFrame`s and worker-local guarded inline caches.
 - Move PHP fibers off OS threads onto VM frame stacks + resumable native callbacks, enabling **`php_stack_mb = 4 MiB`** default worker stacks (down from 64 MiB).
-- Retire `mode = "worker"` (`WarmState` bootstrap snapshots), replacing worker mode with compiled `[code] preload` (`checked` and explicit `immutable` application generations).
+- Use compiled `[code] preload` with checked validation or explicit immutable application generations.
 - Run an evidence-gated `Arc` vs `Rc` evaluation for request-local values.
 
 ### M15 — 1.0 Config Consolidation & Operational Polish

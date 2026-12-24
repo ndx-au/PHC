@@ -103,13 +103,38 @@ pub struct ExecutionOutcome {
     pub fatal: Option<String>,
 }
 
-/// Declaration tables captured from a booted worker; cloned into each fresh request.
-#[derive(Debug, Clone, Default)]
-pub struct WarmState {
-    pub constants: IndexMap<String, PhpValue>,
-    pub autoloaders: Vec<PhpValue>,
-    pub functions: IndexMap<String, UserFunctionDef>,
-    pub classes: IndexMap<String, ClassDef>,
+/// Fully verified code pinned for one request. A closed set has no disk fallback.
+#[derive(Default)]
+pub struct FixedCode {
+    pub units: std::collections::HashMap<PathBuf, Arc<crate::compiled::CompiledUnit>>,
+    pub preload: Vec<(PathBuf, Arc<crate::compiled::CompiledUnit>)>,
+    pub closed: bool,
+    links: Arc<crate::layout::Links>,
+}
+
+impl FixedCode {
+    pub fn new(closed: bool) -> Self {
+        Self {
+            closed,
+            ..Self::default()
+        }
+    }
+
+    pub fn compile(&mut self, path: PathBuf, source: &str) -> Result<(), String> {
+        use crate::telemetry::Counter;
+        Counter::Script.increment();
+        let program = phc_syntax::parse_php_source(source, Some(path.clone()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let unit = crate::compiled::CompiledUnit::build(
+            Arc::new(program),
+            &self.links,
+            source.len() as u64,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        Counter::Unit.increment();
+        self.units.insert(path, unit);
+        Ok(())
+    }
 }
 
 const SUPERGLOBAL_NAMES: &[&str] = &[
@@ -186,11 +211,7 @@ pub struct RequestIsolate {
     pub is_cli: bool,
     pub argv: Vec<String>,
     pub services: FxHashMap<TypeId, Arc<dyn Any + Send + Sync>>,
-    /// Classes declared during this request, as they were at declaration (for worker warm-up).
-    /// Capture immutable class snapshots only during worker bootstrap.
-    pub capturing_declarations: bool,
-    pub declared_classes: Vec<ClassDef>,
-    pub declared_functions: Vec<UserFunctionDef>,
+    fixed: Arc<FixedCode>,
     pub started_at: Instant,
     /// Per-request mutable state owned by extensions (json/preg last error, timezone, ...).
     pub ext_state: ExtState,
@@ -337,9 +358,7 @@ impl RequestIsolate {
             is_cli: true,
             argv: Vec::new(),
             services: FxHashMap::default(),
-            capturing_declarations: false,
-            declared_classes: Vec::new(),
-            declared_functions: Vec::new(),
+            fixed: Arc::default(),
             started_at: Instant::now(),
             ext_state: ExtState::default(),
             ext_roots: FxHashMap::default(),
@@ -377,16 +396,8 @@ impl RequestIsolate {
         }
     }
 
-    pub fn with_warm_state(mut self, warm: &WarmState) -> Self {
-        self.constants.extend(warm.constants.clone());
-        self.autoloaders = warm.autoloaders.clone();
-        for (k, v) in &warm.functions {
-            self.functions.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-        for (k, v) in &warm.classes {
-            self.classes.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-        self
+    pub fn bind_code(&mut self, code: Arc<FixedCode>) {
+        self.fixed = code;
     }
 
     // ----- host services -----
@@ -1284,7 +1295,22 @@ impl RequestIsolate {
             IncludeKind::IncludeOnce => "include_once",
         };
         let is_require = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
-        let resolved = self.script_cache.resolve_code(self, raw_path);
+        let fixed = &self.fixed;
+        let lookup = |p: PathBuf| {
+            let p = crate::sapi::normalize_lexically(&p);
+            fixed.units.contains_key(&p).then_some(p)
+        };
+        let pinned = if fixed.units.is_empty() {
+            None
+        } else {
+            lookup(self.cwd.join(raw_path))
+                .or_else(|| lookup(self.current_ctx().dir()?.join(raw_path)))
+        };
+        let resolved = if pinned.is_some() || fixed.closed {
+            Ok(pinned)
+        } else {
+            self.script_cache.resolve_code(self, raw_path)
+        };
         let Some(canon) = (match resolved {
             Ok(path) => path,
             Err(msg) => {
@@ -1311,6 +1337,9 @@ impl RequestIsolate {
             return Ok(PhpValue::Bool(true));
         }
         self.included_files.insert(canon.clone());
+        if let Some(unit) = self.fixed.units.get(&canon).cloned() {
+            return self.exec_with_context(unit.program.clone(), unit.ctx.clone(), &unit.entry);
+        }
         let program = match self.script_cache.load_script(&canon, &self.sandbox) {
             Ok(p) => p,
             Err(e) => {
@@ -1431,13 +1460,26 @@ impl RequestIsolate {
 
     pub fn execute_main(&mut self, path: &Path) -> ExecutionOutcome {
         let path_str = path.display().to_string();
-        if let Ok(canon) = path.canonicalize()
+        let canon = if self.fixed.closed || self.fixed.units.contains_key(path) {
+            Some(path.to_owned())
+        } else {
+            path.canonicalize().ok()
+        };
+        if let Some(canon) = canon
             && let Some(dir) = canon.parent()
             && !self.is_cli
         {
             self.cwd = dir.to_path_buf();
         }
-        self.execute_main_with(move |iso| iso.include_file(&path_str, IncludeKind::Require))
+        self.execute_main_with(move |iso| {
+            let code = iso.fixed.clone();
+            for (name, unit) in &code.preload {
+                if iso.included_files.insert(name.clone()) {
+                    iso.exec_with_context(unit.program.clone(), unit.ctx.clone(), &unit.entry)?;
+                }
+            }
+            iso.include_file(&path_str, IncludeKind::Require)
+        })
     }
 
     fn execute_main_with<F>(&mut self, run: F) -> ExecutionOutcome

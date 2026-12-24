@@ -150,10 +150,12 @@ phc compat-test tests/phpt --phpt    # run upstream .phpt conformance tests
 listen = "127.0.0.1:8080"
 document_root = "public"
 front_controller = "index.php"
-# isolate (default) or worker
-mode = "isolate"
 workers = 8
 request_timeout_secs = 30
+
+[code]
+validation = "checked"
+preload = []
 
 [limits]
 memory_mb = 128

@@ -88,7 +88,6 @@ def server(binary, root, sock, workers=6, group=None, timeout=3500, php=PHP):
     config = app / 'phc.toml'
     config.write_text(f"""
 [server]
-mode="worker"
 workers={workers}
 max_body_mb=1
 max_static_mb=1

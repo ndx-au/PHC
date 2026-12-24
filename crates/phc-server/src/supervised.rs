@@ -2,6 +2,7 @@
 
 use crate::config::AppConfig;
 use crate::engine::{Engine, PhpJob, PhpResult};
+use crate::generation::ApplicationGeneration;
 use crate::request::{FormField, MultipartData, RequestBody, RequestHead, UploadedFile};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt::Write as _;
@@ -22,6 +23,7 @@ const READY: [u8; 4] = *b"PHC1";
 
 pub(crate) struct Supervisor {
     cfg: Arc<AppConfig>,
+    generation: Arc<ApplicationGeneration>,
     pub(crate) metrics: Arc<WorkerMetrics>,
     worker: Option<Worker>,
     retry_at: Instant,
@@ -334,9 +336,13 @@ pub(crate) enum Failure {
 }
 
 impl Supervisor {
-    pub(crate) fn new(cfg: Arc<AppConfig>) -> io::Result<Self> {
+    pub(crate) fn new(
+        cfg: Arc<AppConfig>,
+        generation: Arc<ApplicationGeneration>,
+    ) -> io::Result<Self> {
         let isolation = platform::Isolation::new(&cfg)?;
         let mut supervisor = Self {
+            generation,
             cfg,
             metrics: Arc::new(WorkerMetrics {
                 isolation,
@@ -396,7 +402,19 @@ impl Supervisor {
                 deadline,
                 cancel,
             };
-            send_json(&mut ipc, &(&*self.cfg, &self.cfg.base_dir), CONFIG_LIMIT)?;
+            send_json(
+                &mut ipc,
+                &(
+                    &*self.cfg,
+                    &self.cfg.base_dir,
+                    self.generation.sources.len(),
+                ),
+                CONFIG_LIMIT,
+            )?;
+            for (path, source) in &self.generation.sources {
+                send_json(&mut ipc, path, CONFIG_LIMIT)?;
+                send_frame(&mut ipc, source.as_bytes())?;
+            }
             let mut ready = [0; READY.len()];
             ipc.read_exact(&mut ready)?;
             if ready != READY {
@@ -419,12 +437,17 @@ impl Supervisor {
         &mut self,
         job: PhpJob,
         stopping: &AtomicBool,
+        generation: Arc<ApplicationGeneration>,
     ) -> Result<PhpResult, Failure> {
         let deadline = job.deadline;
         let cancelled = Arc::clone(&job.cancelled);
         let cancel = [&*cancelled, stopping];
         if stopped(deadline, &cancel) {
             return Err(Failure::Deadline);
+        }
+        if !Arc::ptr_eq(&generation, &self.generation) {
+            self.retire();
+            self.generation = generation;
         }
         if let Some(worker) = self.worker.as_mut()
             && platform::unusable(worker)
@@ -801,7 +824,7 @@ fn send_frame(io: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 
 /// Internal child entry point. Only the parent owns listeners.
 pub fn run_supervised_worker() -> io::Result<()> {
-    let (mut cfg, base_dir): (AppConfig, PathBuf) =
+    let (mut cfg, base_dir, count): (AppConfig, PathBuf, usize) =
         recv_json(&mut io::stdin().lock(), CONFIG_LIMIT)?;
     cfg.base_dir = base_dir;
     cfg.validate_limits().map_err(io::Error::other)?;
@@ -813,14 +836,21 @@ pub fn run_supervised_worker() -> io::Result<()> {
     std::thread::Builder::new()
         .name("phc-supervised-php".into())
         .stack_size(cfg.server.php_stack_mb * MIB)
-        .spawn(move || worker_loop(cfg))?
+        .spawn(move || worker_loop(cfg, count))?
         .join()
         .map_err(|_| io::Error::other("supervised PHP thread panicked"))?
 }
 
-fn worker_loop(cfg: AppConfig) -> io::Result<()> {
-    let engine = Engine::new(Arc::new(cfg)).map_err(io::Error::other)?;
+fn worker_loop(cfg: AppConfig, count: usize) -> io::Result<()> {
     let mut input = io::stdin().lock();
+    let mut files = Vec::new();
+    for _ in 0..count {
+        let path = recv_json(&mut input, CONFIG_LIMIT)?;
+        let source = String::from_utf8(recv_frame(&mut input, phc_syntax::MAX_SOURCE_BYTES)?)
+            .map_err(io::Error::other)?;
+        files.push((path, source));
+    }
+    let engine = Engine::boot(Arc::new(cfg), true, Some(files)).map_err(io::Error::other)?;
     let mut output = io::BufWriter::new(io::stdout().lock());
     output.write_all(&READY)?;
     output.flush()?;
@@ -835,8 +865,9 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
         let job = meta.into_job(input, &engine.cfg, frame_started)?;
         #[cfg(feature = "ndx-ingress")]
         if let crate::request::RequestOrigin::Ndx { verified } = &job.head.origin {
-            let (script, name) = crate::ingress::handler(&engine.cfg, &job.head)
-                .ok_or_else(|| io::Error::other("unbound ingress job"))?;
+            let (script, name) =
+                crate::ingress::handler(&engine.cfg, &job.head, &engine.generation())
+                    .ok_or_else(|| io::Error::other("unbound ingress job"))?;
             let len = match &job.body {
                 RequestBody::Empty => 0,
                 RequestBody::Raw(b) | RequestBody::UrlEncoded(b) => b.len(),

@@ -99,7 +99,6 @@ def configure(root, group):
     text = f"""[server]
 http_enabled=false
 workers=4
-mode="worker"
 document_root="public"
 max_body_mb=1
 max_upload_mb=1

@@ -501,6 +501,17 @@ struct FileStamp {
     identity: (u64, u64, i64, i64),
 }
 impl FileStamp {
+    fn source(&self, file: &std::fs::File) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut source = String::with_capacity(self.len as usize);
+        file.take(phc_syntax::MAX_SOURCE_BYTES as u64 + 1)
+            .read_to_string(&mut source)?;
+        if source.len() as u64 != self.len || Self::read(file)? != *self {
+            return Err(std::io::Error::other("Script changed during read"));
+        }
+        Ok(source)
+    }
+
     // Coarse clocks can give consecutive in-place writes identical timestamps.
     // Recheck newly changed files until one read is outside that clock window.
     fn recent(&self) -> bool {
@@ -637,6 +648,21 @@ impl Default for ScriptCache {
         Self::with_limits(64 * 1024 * 1024, 0)
     }
 }
+impl SandboxPolicy {
+    /// A generation never derives executable membership from upload grants or
+    /// symlink aliases. Resolve relative to the same pinned directory used to open.
+    pub fn generation_source(&self, path: &Path) -> std::io::Result<String> {
+        let (dir, relative) = self.cap_path(path)?;
+        if dir.canonicalize(&relative)? != relative || !dir.metadata(&relative)?.is_file() {
+            return Err(std::io::Error::other(
+                "expected a regular script without aliases",
+            ));
+        }
+        let file = dir.open(relative)?.into_std();
+        FileStamp::read(&file)?.source(&file)
+    }
+}
+
 impl ScriptCache {
     pub fn new() -> Self {
         Self::default()
@@ -736,7 +762,6 @@ impl ScriptCache {
         path: &Path,
         sandbox: &SandboxPolicy,
     ) -> Result<Arc<crate::compiled::CompiledUnit>, VmError> {
-        use std::io::Read;
         let canon = crate::sapi::normalize_lexically(path);
         let error = |message: String| VmError::RuntimeError { message, line: 0 };
         let c = &self.0;
@@ -805,15 +830,7 @@ impl ScriptCache {
             entry.valid_until.store(until, Relaxed);
             return hit(entry);
         }
-        let mut source = String::with_capacity(stamp.len as usize);
-        (&file)
-            .take(phc_syntax::MAX_SOURCE_BYTES as u64 + 1)
-            .read_to_string(&mut source)
-            .map_err(|e| error(e.to_string()))?;
-        if source.len() as u64 != stamp.len || FileStamp::read(&file).ok().as_ref() != Some(&stamp)
-        {
-            return Err(error("Script changed during read".into()));
-        }
+        let source = stamp.source(&file).map_err(|e| error(e.to_string()))?;
         if let Some(entry) = matching
             && entry.recent_source.as_deref() == Some(&source)
         {

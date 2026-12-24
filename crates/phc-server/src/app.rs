@@ -1,11 +1,12 @@
 //! Protocol-neutral request dispatch shared by the HTTP and FastCGI front-ends.
 
-use crate::config::{AppConfig, ExecMode, ip_in};
+use crate::config::{AppConfig, ip_in};
 use crate::engine::{Engine, PhpJob, PhpResult};
+use crate::generation::ApplicationGeneration;
 use crate::metrics::{Metrics, Snapshot};
 use crate::pool::{PhpPool, PoolError};
 use crate::request::{BodyLimits, RequestHead, Response, parse_body};
-use crate::router::{Route, resolve};
+use crate::router::{Route, resolve_generation};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use std::sync::Arc;
@@ -66,9 +67,11 @@ impl Execution {
             let mut workers = Vec::with_capacity(engine.cfg.server.workers);
             let mut worker_metrics = Vec::with_capacity(engine.cfg.server.workers);
             for index in 0..engine.cfg.server.workers {
-                let worker = crate::supervised::Supervisor::new(Arc::clone(&engine.cfg)).map_err(
-                    |error| format!("cannot start supervised PHP worker {index}: {error}"),
-                )?;
+                let worker = crate::supervised::Supervisor::new(
+                    Arc::clone(&engine.cfg),
+                    engine.generation(),
+                )
+                .map_err(|error| format!("cannot start supervised PHP worker {index}: {error}"))?;
                 worker_metrics.push(Arc::clone(&worker.metrics));
                 workers.push(std::sync::Mutex::new(worker));
             }
@@ -85,11 +88,13 @@ impl Execution {
         &self,
         runtime: &mut crate::pool::WorkerRuntime,
         job: PhpJob,
+        generation: Arc<ApplicationGeneration>,
     ) -> Result<PhpResult, ExecutionError> {
         match self {
             Self::Threads(engine) => Ok(engine.execute_cached(
                 job,
                 runtime.cache.get_or_insert_with(|| engine.cache.clone()),
+                &generation,
             )),
             #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Self::Supervised {
@@ -99,7 +104,7 @@ impl Execution {
                 workers[runtime.index]
                     .lock()
                     .map_err(|_| ExecutionError::Worker)?
-                    .execute(job, stopping)
+                    .execute(job, stopping, generation)
                     .map_err(|error| match error {
                         Failure::Deadline => ExecutionError::Deadline,
                         Failure::Unavailable => ExecutionError::Unavailable,
@@ -447,10 +452,13 @@ impl App {
         S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
         E: Into<Box<dyn std::error::Error + Send + Sync>> + std::fmt::Display + 'static,
     {
+        let generation = self.engine.generation();
         // Only explicitly bound handlers may be reached from ingress.
         #[cfg(feature = "ndx-ingress")]
         if matches!(head.origin, crate::request::RequestOrigin::Ndx { .. }) {
-            let Some((script, script_name)) = crate::ingress::handler(&self.cfg, &head) else {
+            let Some((script, script_name)) =
+                crate::ingress::handler(&self.cfg, &head, &generation)
+            else {
                 self.metrics
                     .ingress_rejections
                     .fetch_add(1, Ordering::Relaxed);
@@ -458,6 +466,7 @@ impl App {
             };
             return self
                 .run_php(
+                    generation,
                     head,
                     body,
                     script,
@@ -473,7 +482,7 @@ impl App {
             "/_phc/health" => {
                 let body = serde_json::json!({
                     "status": "ok",
-                    "mode": if self.cfg.server.mode == ExecMode::Worker { "worker" } else { "isolate" },
+                    "mode": "isolate", "validation": self.cfg.code.validation, "generation": generation.generation_id,
                     "uptime_secs": self.metrics.uptime_secs(),
                     "backend": if self.cfg.server.is_supervised() { "supervised" } else { "threads" },
                     "busy": self.pool.busy(),
@@ -531,7 +540,7 @@ impl App {
             }
             _ => {}
         }
-        match resolve(&self.cfg, &head.path) {
+        match resolve_generation(&self.cfg, &head.path, generation.routes()) {
             Route::BadRequest => Response::text(400, "Bad Request\n"),
             Route::Forbidden => Response::text(403, "Forbidden\n"),
             Route::NotFound => Response::text(404, "Not Found\n"),
@@ -559,6 +568,7 @@ impl App {
                 path_info,
             } => {
                 self.run_php(
+                    generation,
                     head,
                     body,
                     script,
@@ -576,6 +586,7 @@ impl App {
     #[allow(clippy::too_many_arguments)] // Validated route metadata plus request ownership/deadline.
     async fn run_php<S, E>(
         self: &Arc<Self>,
+        generation: Arc<ApplicationGeneration>,
         head: RequestHead,
         body: S,
         script: std::path::PathBuf,
@@ -665,7 +676,7 @@ impl App {
                 let _uploads = uploads;
                 let _admission = admission;
                 metrics.observe_stage(1, queued_at);
-                let result = execution.run(runtime, job)?;
+                let result = execution.run(runtime, job, generation)?;
                 metrics.record_us(2, result.materialize_us);
                 metrics.record_us(3, result.execution_us);
                 Ok(result)

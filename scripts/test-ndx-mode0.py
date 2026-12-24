@@ -117,16 +117,7 @@ def exercise(binary, root, sock, target, mode, group, revoked=False):
     public.mkdir(parents=True, exist_ok=True)
     boot = app / "boot-result"
     boot.unlink(missing_ok=True)
-    preload = app / "preload"
-    preload.mkdir(exist_ok=True)
-    (preload / "side-effect.php").write_text(
-        "<?php file_put_contents(__DIR__.'/ran','yes'); phc_ndx_call('lookup');")
-    (app / "boot.php").write_text("""<?php
-try { phc_ndx_call('lookup',['id'=>'boot']); }
-catch(PhcNdxException $e){
- file_put_contents(__DIR__.'/boot-result',json_encode([$e->getCategory(),$e->isAmbiguous()]));
- unset($e);
-}""")
+    (app / "boot.php").write_text("<?php file_put_contents(__DIR__.'/boot-result','ran');")
     (public / "index.php").write_text("""<?php
 set_time_limit(3600);
 try {
@@ -145,7 +136,6 @@ try {
     config = app / "phc.toml"
     text = f"""
 [server]
-mode="{mode}"
 workers=2
 listen="127.0.0.1:{tcp}"
 fastcgi_listen="127.0.0.1:{fast}"
@@ -153,9 +143,9 @@ document_root="public"
 request_timeout_secs=3
 request_log=false
 {group.config if group else ''}
-[worker]
-bootstrap="boot.php"
-preload=["preload"]
+[code]
+validation="{mode}"
+preload=["boot.php"]
 [sandbox]
 allow_network=false
 [ndx]
@@ -194,10 +184,9 @@ path="/items/{{id}}"
             assert result[:2] == ["auth_denied", False], result
             print("Revoked provider", result)
             return
-        if mode == "worker":
-            assert not (preload / "ran").exists()
-            assert json.loads(boot.read_text()) == ["policy", False]
+        assert not boot.exists()
         read("one")
+        assert boot.read_text() == "ran"
         reply = fastcgi_get(fast, b"/index.php?id=fast&op=lookup")
         assert json.loads(reply.split(b"\r\n\r\n", 1)[1]) == [200, "/items/fast", "version"] + [False] * 6
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -253,11 +242,11 @@ def main():
             with running(daemon("active"), root) as broker:
                 wait(broker, sock.is_socket)
                 replay(sock, target)
-                for mode, cgroup in [("isolate", None), ("worker", None), ("worker", group)]:
+                for mode, cgroup in [("checked", None), ("immutable", None), ("immutable", group)]:
                     exercise(binary, root, sock, target, mode, cgroup)
             with running(daemon("revoked"), root) as broker:
                 wait(broker, sock.is_socket)
-                exercise(binary, root, sock, target, "isolate", None, True)
+                exercise(binary, root, sock, target, "checked", None, True)
 
 
 if __name__ == "__main__":

@@ -34,14 +34,24 @@ When a live object graph exceeds `memory_limit`, PHC aborts the request cleanly 
 
 ## Safe-Rust Bytecode VM
 
-PHC lowers hot PHP functions and loops into a compact, verified safe-Rust bytecode IR (`#![forbid(unsafe_code)]`) with automatic AST fallback for cold or unsupported constructs.
-Bytecode verification runs before dispatch so stack-depth or opcode mismatches fail closed without host panic.
+PHC compiles scripts into verified bytecode. Every request starts in a fresh isolate.
+The default `[code]` policy uses `validation = "checked"` and validates sources on each load.
+Set `revalidate_ms` to allow bounded staleness. This overrides `server.script_revalidate_ms`.
 
-## Worker Mode and Recycling
+## Preloading and reload
 
-In `mode = "isolate"` (the default), each request starts from a clean isolate backed by the shared parsed-script cache.
-In `mode = "worker"`, PHC boots once using `worker.bootstrap` and `worker.preload`, snapshots declared classes, functions, supported constants, and named autoloaders, and seeds each request isolate from that snapshot.
-Request state (`$_SESSION`, objects, PDO handles) remains strictly per-request.
+List individual files in `[code] preload` in execution order. PHC compiles them at startup
+and runs their top-level code once per request before the main script. Globals, static
+properties, objects and handles belong to that request. Use `require_once` for shared dependencies.
+
+With `validation = "immutable"`, PHC scans the sandbox roots for regular PHP files
+(`.php`) at boot. Explicit preloads can use other extensions. Keep writable trees outside
+the application roots and deploy regular files without symlinks. PHP routing and includes
+use the frozen file list. Ordinary filesystem operations still use the request sandbox.
+To publish edits, restart the server or call `Engine::reload_generation()` in an embedding
+application. Failed verification preserves the previous generation. Requests already
+routed finish on the generation they selected. Supervised slots receive a copy of the
+verified sources on startup and switch processes when their next job changes generation.
 
 When a PHP thread queue fills, PHC returns HTTP `503`.
 Engine panics are contained to the failing request and return HTTP `500`.

@@ -1,4 +1,4 @@
-use phc_server::config::ExecMode;
+use phc_server::config::Validation;
 use phc_server::{App, AppConfig};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 struct Server {
+    app: Arc<App>,
     addr: SocketAddr,
     fcgi: SocketAddr,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -29,7 +30,7 @@ fn write(root: &Path, rel: &str, body: &str) {
     std::fs::write(p, body).unwrap();
 }
 
-fn start(mode: ExecMode, tweak: impl FnOnce(&mut AppConfig)) -> Server {
+fn start(preload: bool, tweak: impl FnOnce(&mut AppConfig)) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let app_root = dir.path().join("app");
     let public = app_root.join("public");
@@ -100,19 +101,21 @@ echo $_SESSION['n'], ':', $_SESSION['csrf'];"#,
     write(
         &app_root,
         "src/Greeter.php",
-        "<?php namespace App; class Greeter {public static int $counter=0; public function hi() { return 'warm'; } }",
+        "<?php namespace App; function hello() {return 'warm';} class Greeter {public static int $counter=0; public function hi() { return hello(); } }",
     );
     std::fs::create_dir_all(app_root.join("storage")).unwrap();
 
     let mut cfg = AppConfig::for_document_root(&public).unwrap();
     cfg.server.listen = "127.0.0.1:0".into();
     cfg.server.workers = 2;
-    cfg.server.mode = mode;
+
     cfg.server.request_timeout_secs = 2;
     cfg.server.upload_tmp_dir = Some(dir.path().join("uploads"));
     cfg.session.save_path = Some(dir.path().join("sessions"));
     cfg.sandbox.env.insert("APP_SECRET".into(), "s3cret".into());
-    cfg.worker.preload = vec![app_root.join("src")];
+    if preload {
+        cfg.code.preload = vec![app_root.join("src/Greeter.php")];
+    }
     cfg.server
         .headers
         .insert("X-Content-Type-Options".into(), "nosniff".into());
@@ -124,7 +127,7 @@ echo $_SESSION['n'], ':', $_SESSION['csrf'];"#,
         .build()
         .unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let (addr, fcgi) = rt.block_on(async {
+    let (app, addr, fcgi) = rt.block_on(async {
         let app = App::new(cfg).unwrap();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -134,12 +137,13 @@ echo $_SESSION['n'], ':', $_SESSION['csrf'];"#,
             let _ = stop_rx.await;
             let _ = tx2.send(());
         }));
-        tokio::spawn(phc_server::fastcgi::serve(app, fl, async move {
+        tokio::spawn(phc_server::fastcgi::serve(app.clone(), fl, async move {
             let _ = rx2.await;
         }));
-        (addr, fcgi)
+        (app, addr, fcgi)
     });
     Server {
+        app,
         addr,
         fcgi,
         stop: Some(stop_tx),
@@ -212,7 +216,7 @@ fn get(addr: SocketAddr, path: &str) -> Resp {
 
 #[test]
 fn routing_superglobals_and_security_defaults() {
-    let srv = start(ExecMode::Isolate, |_| {});
+    let srv = start(false, |_| {});
     let r = get(srv.addr, "/?q=hi%20there");
     assert_eq!((r.status, r.body.as_str()), (200, "home GET hi there"));
     assert_eq!(r.header("content-type"), Some("text/html; charset=UTF-8"));
@@ -288,7 +292,7 @@ fn routing_superglobals_and_security_defaults() {
 
 #[test]
 fn failures_are_contained_per_request() {
-    let srv = start(ExecMode::Isolate, |_| {});
+    let srv = start(false, |_| {});
     let r = get(srv.addr, "/fatal.php");
     assert_eq!(r.status, 500);
     assert_eq!(r.body, "partial", "display_errors is off by default");
@@ -312,7 +316,7 @@ fn failures_are_contained_per_request() {
 
 #[test]
 fn uploads_are_moved_or_cleaned_up() {
-    let srv = start(ExecMode::Isolate, |_| {});
+    let srv = start(false, |_| {});
     let body = b"--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"../../evil.txt\"\r\nContent-Type: text/plain\r\n\r\nhello upload\r\n--B\r\nContent-Disposition: form-data; name=\"other\"; filename=\"b.bin\"\r\n\r\nzzz\r\n--B--\r\n";
     let r = req(
         srv.addr,
@@ -353,7 +357,7 @@ fn uploads_are_moved_or_cleaned_up() {
 
 #[test]
 fn concurrent_first_uploads_persist_and_release_staging_in_both_modes() {
-    for mode in [ExecMode::Isolate, ExecMode::Worker] {
+    for mode in [false, true] {
         let srv = start(mode, |cfg| {
             // Reserve small bodies so all four clients fit the bounded ingress
             // budget; overload rejection has separate hardening coverage.
@@ -443,7 +447,7 @@ echo json_encode(['moved' => $moved, 'error' => $f['error'],
 
 #[test]
 fn session_and_csrf_flow() {
-    let srv = start(ExecMode::Isolate, |_| {});
+    let srv = start(false, |_| {});
     let r = get(srv.addr, "/counter.php");
     let cookie = r.header("set-cookie").unwrap().to_string();
     assert!(
@@ -490,15 +494,16 @@ fn session_and_csrf_flow() {
 }
 
 #[test]
-fn worker_mode_warms_classes_and_isolates_state() {
-    let warm = start(ExecMode::Worker, |_| {});
+fn preload_binds_classes_and_isolates_state() {
+    let warm = start(true, |_| {});
+    std::fs::remove_file(&warm.app.cfg.code.preload[0]).unwrap();
     assert_eq!(get(warm.addr, "/warm.php").body, "warm");
     for _ in 0..2 {
         let response = get(warm.addr, "/warm-state.php");
         assert_eq!(response.status, 200);
         assert_eq!(response.body, "1:1");
     }
-    let cold = start(ExecMode::Isolate, |_| {});
+    let cold = start(false, |_| {});
     assert_eq!(get(cold.addr, "/warm.php").body, "cold");
 }
 
@@ -513,13 +518,22 @@ fn fcgi_record(kind: u8, id: u16, content: &[u8]) -> Vec<u8> {
 
 #[test]
 fn fastcgi_routes_through_own_docroot() {
-    let srv = start(ExecMode::Isolate, |_| {});
+    let srv = start(false, |_| {});
+    let text = fast_request(&srv, "/info.php?x=1");
+    assert!(text.starts_with("Status: 200 OK\r\n"), "{text}");
+    let body = text.split_once("\r\n\r\n").unwrap().1;
+    let j: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(j["script"], "/info.php");
+    assert_eq!(j["post"]["a"], "bcd");
+    assert_eq!(j["remote"], "198.51.100.4");
+}
+fn fast_request(srv: &Server, uri: &str) -> String {
     let mut s = TcpStream::connect(srv.fcgi).unwrap();
     s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
     let params = phc_server::fastcgi::encode_params(&[
         ("REQUEST_METHOD", "POST"),
-        ("REQUEST_URI", "/info.php?x=1"),
+        ("REQUEST_URI", uri),
         ("SCRIPT_FILENAME", "/etc/passwd"),
         ("CONTENT_TYPE", "application/x-www-form-urlencoded"),
         ("CONTENT_LENGTH", "5"),
@@ -548,18 +562,12 @@ fn fastcgi_routes_through_own_docroot() {
         pos += 8 + len + pad;
     }
     assert!(ended);
-    let text = String::from_utf8(stdout).unwrap();
-    assert!(text.starts_with("Status: 200 OK\r\n"), "{text}");
-    let body = text.split_once("\r\n\r\n").unwrap().1;
-    let j: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(j["script"], "/info.php");
-    assert_eq!(j["post"]["a"], "bcd");
-    assert_eq!(j["remote"], "198.51.100.4");
+    String::from_utf8(stdout).unwrap()
 }
 
 #[test]
 fn process_permission_cannot_be_granted_by_php() {
-    let srv = start(ExecMode::Isolate, |_| {});
+    let srv = start(false, |_| {});
     let marker = srv._dir.path().join("executed");
     write(
         &srv._dir.path().join("app/public"),
@@ -581,50 +589,25 @@ fn process_permission_cannot_be_granted_by_php() {
 
 #[cfg(feature = "ndx")]
 #[test]
-fn ndx_worker_bootstrap_has_no_request_authority() {
-    let srv = start(ExecMode::Worker, |cfg| {
+fn preload_does_not_execute_at_boot() {
+    let srv = start(false, |cfg| {
         let root = cfg.server.document_root.parent().unwrap();
         write(
             root,
-            "bootstrap.php",
-            r#"<?php
-try { phc_ndx_call('lookup'); } catch (PhcNdxException $e) {
-  file_put_contents(__DIR__.'/result',json_encode([$e->getCategory(),$e->isAmbiguous()]));
-  unset($e);
-}"#,
+            "boot.php",
+            "<?php file_put_contents(__DIR__.'/result','ran');",
         );
-        cfg.worker.bootstrap = Some(root.join("bootstrap.php"));
-        cfg.ndx = toml::from_str::<AppConfig>(&format!(
-            r#"
-[ndx]
-enabled=true
-socket="/run/broker.sock"
-expected_broker_uid=1000
-timeout_ms=500
-max_calls_per_request=1
-max_response_bytes=32
-[ndx.operations.lookup]
-target_device_id="ndi:{}a"
-service="inventory"
-action="read"
-consequence=1
-method="GET"
-path="/v1"
-"#,
-            "b".repeat(51)
-        ))
-        .unwrap()
-        .ndx;
+        cfg.code.preload.push(root.join("boot.php"));
     });
-    assert_eq!(
-        std::fs::read_to_string(srv._dir.path().join("app/result")).unwrap(),
-        r#"["policy",false]"#
-    );
+    let marker = srv._dir.path().join("app/result");
+    assert!(!marker.exists());
+    assert_eq!(get(srv.addr, "/index.php").status, 200);
+    assert!(marker.exists());
 }
 
 #[test]
 fn sixteen_bodyless_clients_on_both_transports() {
-    let srv = start(ExecMode::Isolate, |cfg| cfg.server.workers = 4);
+    let srv = start(false, |cfg| cfg.server.workers = 4);
     for fast in [false, true] {
         let barrier = std::sync::Barrier::new(16);
         std::thread::scope(|scope| {
@@ -659,7 +642,7 @@ fn sixteen_bodyless_clients_on_both_transports() {
 
 #[test]
 fn transports_share_a_bounded_body_budget() {
-    let srv = start(ExecMode::Isolate, |cfg| {
+    let srv = start(false, |cfg| {
         cfg.server.max_body_mb = 1;
         cfg.server.max_static_mb = 1;
         cfg.server.max_upload_mb = 1;
@@ -708,4 +691,64 @@ fn transports_share_a_bounded_body_budget() {
     assert_eq!(get(srv.addr, "/index.php").status, 200);
     assert_eq!(req(srv.addr, "HEAD", "/index.php", &[], b"").status, 200);
     drop(held);
+}
+
+#[test]
+fn immutable_membership_and_atomic_reload() {
+    let srv = start(true, |cfg| {
+        cfg.code.validation = Validation::Immutable;
+        cfg.server.request_timeout_secs = 10;
+        cfg.server.front_controller = Some("index.php".into());
+        let root = &cfg.server.document_root;
+        write(
+            root,
+            "load.php",
+            "<?php echo (int)include __DIR__.'/new.php';",
+        );
+        write(root, "need.php", "<?php require __DIR__.'/new.php';");
+        write(root, "version.php", "<?php echo 'G1';");
+        write(
+            root,
+            "hold.php",
+            r#"<?php
+            file_put_contents(__DIR__.'/entered','1');
+            while(!file_exists(__DIR__.'/release')) { usleep(10000); }
+            require __DIR__.'/version.php';"#,
+        );
+    });
+    let root = &srv.app.cfg.server.document_root;
+    let engine = &srv.app.engine;
+    write(root, "new.php", "<?php echo 'unexpected';");
+    assert_eq!(get(srv.addr, "/new.php").status, 404);
+    assert!(fast_request(&srv, "/new.php").starts_with("Status: 404"));
+    assert_eq!(get(srv.addr, "/load.php").body, "0");
+    assert_eq!(get(srv.addr, "/need.php").status, 500);
+    write(root, "version.php", "<?php echo 'G2';");
+    assert_eq!(get(srv.addr, "/version.php").body, "G1");
+    assert!(fast_request(&srv, "/version.php").ends_with("G1"));
+    write(root, "bad.php", "<?php function (");
+    assert!(engine.reload_generation().is_err());
+    assert_eq!(get(srv.addr, "/version.php").body, "G1");
+    std::fs::remove_file(root.join("bad.php")).unwrap();
+    #[cfg(unix)]
+    {
+        let alias = root.join("alias.php");
+        std::os::unix::fs::symlink(root.join("version.php"), &alias).unwrap();
+        assert!(engine.reload_generation().is_err());
+        assert_eq!(get(srv.addr, "/version.php").body, "G1");
+        std::fs::remove_file(alias).unwrap();
+    }
+    let addr = srv.addr;
+    let held = std::thread::spawn(move || get(addr, "/hold.php").body);
+    let start = std::time::Instant::now();
+    while !root.join("entered").exists() {
+        assert!(start.elapsed().as_secs() < 5);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(engine.reload_generation().unwrap(), 2);
+    assert_eq!(get(addr, "/version.php").body, "G2");
+    write(root, "release", "1");
+    assert_eq!(held.join().unwrap(), "G1");
+    std::fs::remove_file(root.join("version.php")).unwrap();
+    assert_eq!(get(addr, "/version.php").body, "G2");
 }

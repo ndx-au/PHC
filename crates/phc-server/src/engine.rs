@@ -1,11 +1,11 @@
 //! Turns an HTTP request into a configured [`RequestIsolate`], runs it, and collects the
 //! response. Runs on a PHP pool thread (blocking).
 
-use crate::config::{AppConfig, ExecMode, ip_in};
+use crate::config::{AppConfig, ip_in};
+use crate::generation::ApplicationGeneration;
 use crate::request::{RequestBody, RequestHead};
 use phc_value::{ArrayKey, PhpArray, PhpValue};
-use phc_vm::{ExtensionRegistry, RequestIsolate, ScriptCache, WarmState};
-use std::path::{Path, PathBuf};
+use phc_vm::{ExtensionRegistry, RequestIsolate, ScriptCache};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -135,8 +135,8 @@ pub struct Engine {
     pub cfg: Arc<AppConfig>,
     registry: Arc<ExtensionRegistry>,
     pub cache: ScriptCache,
-    warm: Option<Arc<WarmState>>,
-    filesystem: phc_vm::sapi::SandboxPolicy,
+    generation: arc_swap::ArcSwap<ApplicationGeneration>,
+    reload: std::sync::Mutex<()>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     active: Arc<std::sync::Mutex<Vec<Active>>>,
 }
@@ -199,19 +199,24 @@ impl Engine {
         Self::build(cfg, true)
     }
 
-    pub(crate) fn build(cfg: Arc<AppConfig>, bootstrap: bool) -> Result<Self, String> {
+    pub(crate) fn build(cfg: Arc<AppConfig>, run_php: bool) -> Result<Self, String> {
+        Self::boot(cfg, run_php, None)
+    }
+    pub(crate) fn boot(
+        cfg: Arc<AppConfig>,
+        _run_php: bool,
+        sources: Option<Vec<(std::path::PathBuf, String)>>,
+    ) -> Result<Self, String> {
         let registry = Arc::new(phc_ext::default_registry());
         let cache = ScriptCache::with_limits(
             (cfg.server.script_cache_mb as u64).saturating_mul(1024 * 1024),
-            cfg.server.script_revalidate_ms,
+            cfg.code
+                .revalidate_ms
+                .unwrap_or(cfg.server.script_revalidate_ms),
         );
-        let mut filesystem = phc_vm::sapi::SandboxPolicy::default();
-        filesystem.allowed_roots = cfg.sandbox.allowed_roots.clone();
-        filesystem
-            .pin_roots()
-            .map_err(|e| format!("cannot pin filesystem roots: {e}"))?;
+        let generation = ApplicationGeneration::build(&cfg, 1, sources)?;
         #[cfg(feature = "ndx")]
-        let broker = if let Some(policy) = cfg.outbound().filter(|p| bootstrap && p.enabled()) {
+        let broker = if let Some(policy) = cfg.outbound().filter(|p| _run_php && p.enabled()) {
             let executor = if cfg.server.is_supervised() {
                 BrokerExecutor::worker().map_err(|e| e.to_string())?
             } else {
@@ -227,39 +232,17 @@ impl Engine {
         } else {
             None
         };
-        let mut engine = Self {
+        let engine = Self {
             #[cfg(feature = "ndx")]
             broker,
             cfg,
             registry,
             cache,
-            warm: None,
-            filesystem,
+            generation: arc_swap::ArcSwap::from_pointee(generation),
+            reload: Default::default(),
             stopping: Default::default(),
             active: Default::default(),
         };
-        if bootstrap && engine.cfg.server.mode == ExecMode::Worker {
-            let boot = Self {
-                #[cfg(feature = "ndx")]
-                broker: None,
-                cfg: Arc::clone(&engine.cfg),
-                registry: Arc::clone(&engine.registry),
-                cache: engine.cache.clone(),
-                warm: None,
-                filesystem: engine.filesystem.clone(),
-                stopping: Arc::clone(&engine.stopping),
-                active: Arc::clone(&engine.active),
-            };
-            let stack = engine.cfg.server.php_stack_mb * 1024 * 1024;
-            let warm = std::thread::Builder::new()
-                .name("phc-bootstrap".into())
-                .stack_size(stack)
-                .spawn(move || boot.boot_worker())
-                .map_err(|e| e.to_string())?
-                .join()
-                .map_err(|_| "worker bootstrap panicked".to_string())??;
-            engine.warm = Some(Arc::new(warm));
-        }
         std::fs::create_dir_all(engine.cfg.session_dir()).map_err(|e| {
             format!(
                 "session save_path {}: {e}",
@@ -285,11 +268,25 @@ impl Engine {
         }
     }
 
-    pub fn is_warm(&self) -> bool {
-        self.warm.is_some()
+    pub(crate) fn generation(&self) -> Arc<ApplicationGeneration> {
+        self.generation.load_full()
     }
 
-    fn base_isolate(&self, https: bool, cache: &ScriptCache) -> RequestIsolate {
+    /// Publish only after all paths have been authorized and verified.
+    pub fn reload_generation(&self) -> Result<u64, String> {
+        let _guard = self.reload.lock().map_err(|_| "generation lock poisoned")?;
+        let id = self.generation.load().generation_id + 1;
+        let next = ApplicationGeneration::build(&self.cfg, id, None)?;
+        self.generation.store(Arc::new(next));
+        Ok(id)
+    }
+
+    fn base_isolate(
+        &self,
+        https: bool,
+        cache: &ScriptCache,
+        generation: &ApplicationGeneration,
+    ) -> RequestIsolate {
         let cfg = &self.cfg;
         let mut iso = RequestIsolate::new(Arc::clone(&self.registry), cache.clone());
         iso.is_cli = false;
@@ -302,7 +299,8 @@ impl Engine {
             .clone()
             .with_timeout(Duration::from_secs(cfg.server.request_timeout_secs.max(1)))
             .with_stack(cfg.server.php_stack_mb.max(2) * 1024 * 1024);
-        iso.sandbox = self.filesystem.clone();
+        iso.sandbox = generation.filesystem.clone();
+        iso.bind_code(generation.code.clone());
         iso.sandbox.allow_proc_open = cfg.sandbox.allow_proc_open;
         iso.sandbox.allow_network = cfg.sandbox.allow_network;
         iso.sandbox.allow_file_databases = cfg.sandbox.allow_file_databases;
@@ -337,138 +335,7 @@ impl Engine {
                 "1" | "on" | "true" | "yes" | "stdout"
             );
         }
-        if let Some(warm) = &self.warm {
-            iso = iso.with_warm_state(warm);
-        }
         iso
-    }
-
-    fn boot_worker(&self) -> Result<WarmState, String> {
-        let mut iso = self.base_isolate(false, &self.cache);
-        iso.capturing_declarations = true;
-        iso.limits.deadline = Some(Instant::now() + Duration::from_secs(120));
-        let mut files: Vec<PathBuf> = Vec::new();
-        for dir in &self.cfg.worker.preload {
-            match self.filesystem.check_path(dir) {
-                Ok(root) => collect_php(&root, &mut files, 0),
-                Err(error) => eprintln!("phc worker: not preloading {}: {error}", dir.display()),
-            }
-        }
-        files.sort();
-        files.retain(
-            |f| match self.cache.load_or_parse_sandbox(f, &self.filesystem) {
-                Ok(program) if declarations_only(&program.statements) => true,
-                Ok(_) => {
-                    eprintln!(
-                        "phc worker: not preloading {} (has top-level side effects)",
-                        f.display()
-                    );
-                    false
-                }
-                Err(e) => {
-                    eprintln!("phc worker: not preloading {}: {e}", f.display());
-                    false
-                }
-            },
-        );
-        let mut src = String::from("<?php\n");
-        if let Some(b) = &self.cfg.worker.bootstrap {
-            src.push_str(&format!(
-                "require_once {};\n",
-                php_quote(&b.display().to_string())
-            ));
-        }
-        // Retry in passes so subclasses load after parents regardless of file order.
-        let list: Vec<String> = files
-            .iter()
-            .map(|f| php_quote(&f.display().to_string()))
-            .collect();
-        src.push_str(&format!(
-            "$__phc_pending = [{}];\n\
-             do {{\n\
-               $__phc_progress = false; $__phc_failed = [];\n\
-               foreach ($__phc_pending as $__phc_f) {{\n\
-                 try {{ require $__phc_f; $__phc_progress = true; }}\n\
-                 catch (\\Throwable $__phc_e) {{ $__phc_failed[$__phc_f] = $__phc_e->getMessage(); }}\n\
-               }}\n\
-               $__phc_pending = array_keys($__phc_failed);\n\
-             }} while ($__phc_progress && $__phc_pending);\n\
-             foreach ($__phc_failed as $__phc_f => $__phc_m) {{ error_log('phc preload ' . $__phc_f . ': ' . $__phc_m); }}\n",
-            list.join(", ")
-        ));
-        let entry = self.cfg.base_dir.join("phc-worker-boot.php");
-        let outcome = iso.execute_source(&src, Some(entry));
-        if let Some(fatal) = outcome.fatal.or(outcome.uncaught) {
-            return Err(format!("worker bootstrap failed: {fatal}"));
-        }
-        for d in &iso.diagnostics {
-            eprintln!("phc worker boot: {d}");
-        }
-        if iso
-            .frames
-            .first()
-            .is_some_and(|frame| frame.vars.keys().any(|name| !name.starts_with("__phc_")))
-            || !iso.static_vars.is_empty()
-        {
-            return Err("worker bootstrap must not retain globals or function static state; initialize request state in the entry script".into());
-        }
-        fn immutable(value: &PhpValue) -> bool {
-            let mut pending = vec![value];
-            while let Some(value) = pending.pop() {
-                match value {
-                    PhpValue::Object(_) | PhpValue::Closure(_) | PhpValue::Resource(_) => {
-                        return false;
-                    }
-                    PhpValue::Array(a) => {
-                        if a.reference_slots().next().is_some() {
-                            return false;
-                        }
-                        pending.extend(a.values());
-                    }
-                    _ => {}
-                }
-            }
-            true
-        }
-        if !iso.constants.values().all(immutable)
-            || !iso.autoloaders.iter().all(|v| match v {
-                PhpValue::String(_) => true,
-                PhpValue::Array(a) => {
-                    immutable(v)
-                        && a.len() == 2
-                        && a.values().all(|v| matches!(v, PhpValue::String(_)))
-                }
-                _ => false,
-            })
-        {
-            return Err("worker bootstrap can retain immutable constants and named autoloaders only; register object/closure callbacks per request".into());
-        }
-        if iso.declared_classes.iter().any(|c| {
-            !c.static_properties.values().all(immutable) || !c.constants.values().all(immutable)
-        }) {
-            return Err(
-                "worker declarations cannot retain objects, resources or reference cells".into(),
-            );
-        }
-        let mut warm = WarmState {
-            constants: iso.constants.clone(),
-            autoloaders: iso.autoloaders.clone(),
-            ..Default::default()
-        };
-        for f in &iso.declared_functions {
-            warm.functions
-                .insert(f.name.to_ascii_lowercase(), f.clone());
-        }
-        for c in &iso.declared_classes {
-            warm.classes.insert(c.name.to_ascii_lowercase(), c.clone());
-        }
-        eprintln!(
-            "phc worker: warmed {} classes, {} functions from {} files",
-            warm.classes.len(),
-            warm.functions.len(),
-            files.len()
-        );
-        Ok(warm)
     }
 
     fn server_vars(&self, job: &PhpJob, https: bool, client: Option<std::net::IpAddr>) -> PhpArray {
@@ -566,9 +433,14 @@ impl Engine {
     /// Runs one request to completion. Never panics on PHP errors; the caller still wraps it
     /// in `catch_unwind` so an engine bug only fails this request.
     pub fn execute(&self, job: PhpJob) -> PhpResult {
-        self.execute_cached(job, &self.cache)
+        self.execute_cached(job, &self.cache, &self.generation())
     }
-    pub(crate) fn execute_cached(&self, job: PhpJob, cache: &ScriptCache) -> PhpResult {
+    pub(crate) fn execute_cached(
+        &self,
+        job: PhpJob,
+        cache: &ScriptCache,
+        generation: &ApplicationGeneration,
+    ) -> PhpResult {
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return PhpResult {
                 status: 503,
@@ -596,7 +468,7 @@ impl Engine {
             };
         }
         let (client, https) = effective_client(&self.cfg, &job.head);
-        let mut iso = self.base_isolate(https, cache);
+        let mut iso = self.base_isolate(https, cache, generation);
         iso.limits.deadline = Some(job.deadline);
         iso.limits.cancelled = Arc::clone(&job.cancelled);
         #[cfg(feature = "ndx")]
@@ -699,46 +571,6 @@ impl Engine {
             body,
             diagnostics: std::mem::take(&mut iso.diagnostics),
             failed,
-        }
-    }
-}
-
-/// True when a file only declares things (classes, functions, constants, imports), so
-/// including it at boot cannot start sessions, open connections, or emit output.
-fn declarations_only(stmts: &[phc_syntax::Stmt]) -> bool {
-    use phc_syntax::Stmt;
-    stmts.iter().all(|s| match s {
-        Stmt::ClassDecl { .. }
-        | Stmt::FunctionDecl { .. }
-        | Stmt::Use { .. }
-        | Stmt::ConstDecl { .. }
-        | Stmt::Noop => true,
-        Stmt::InlineHtml(h) => h.as_bytes().trim_ascii().is_empty(),
-        Stmt::Declare { body, .. } => body.as_deref().is_none_or(declarations_only),
-        Stmt::Namespace { body, .. } => body.as_deref().is_none_or(declarations_only),
-        Stmt::Block(b) => declarations_only(b),
-        _ => false,
-    })
-}
-
-fn php_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
-}
-
-fn collect_php(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 32 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            collect_php(&p, out, depth + 1);
-        } else if ft.is_file() && p.extension().is_some_and(|e| e == "php") {
-            out.push(p);
         }
     }
 }

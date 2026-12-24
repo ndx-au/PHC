@@ -19,11 +19,11 @@ for those cases only. PHC executes a PHP subset and does not provide the Zend AB
 | PDO | SQLite and PostgreSQL, SQLite PHP scalar functions/collations and driver subclasses, pooled PostgreSQL reset, TLS CA/hostname verification | Same-connection SQLite queries inside a PHP SQL callback raise PDOException; other connections work. Server file SQLite requires explicit trusted-app opt-in; no general VFS sandbox |
 | Date/time identifiers | DateTimeZone static and procedural enumeration, region/country filtering, pinned IANA 2025b identifiers | Backward-compatible alias enumeration exposes bundled tz-rs identifiers and may differ from host-PHP packaging; native reflection signatures remain partial |
 | Sessions | Private storage, atomic persistence, cross-process PHC locks, locked GC, custom save handlers and live session INI settings | PHC/PHP-FPM concurrent sharing unsupported; stable lockfiles need offline maintenance |
-| Worker mode | Declaration snapshots, constants and named autoloaders, fresh request state | Bootstrap globals/statics, resources, arena objects and request closures cannot be shared |
+| Compiled preload | Fresh isolate and ordered execution per request | Immutable code changes require explicit reload or restart |
 
 Default parser limits are 16 MiB source, 1,048,576 tokens, nesting 256 and expression chains
 128, with a thirty-second parse budget and a 1 MiB stack-growth guard. The script cache evicts least recently used entries at
-4,096 scripts or 64 MiB estimated charge. Every lookup opens the file through
+4,096 scripts or 64 MiB estimated charge. By default each checked lookup opens the file through
 the sandbox and validates modification time and size. Unix builds also check
 device, inode and change time. Deploy by atomic replacement on filesystems
 where timestamp precision could hide rapid same-size edits.

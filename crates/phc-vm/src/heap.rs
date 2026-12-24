@@ -605,12 +605,7 @@ impl<'a> Trace<'a> {
         for values in iso.native_static_slots.values() {
             self.slots(values.values())?;
         }
-        let snapshots = iso
-            .capturing_declarations
-            .then_some(&iso.declared_classes)
-            .into_iter()
-            .flatten();
-        for class in iso.classes.values().chain(snapshots) {
+        for class in iso.classes.values() {
             self.charge()?;
             self.values(class.static_properties.values())?;
             self.slots(class.static_slots.values())?;

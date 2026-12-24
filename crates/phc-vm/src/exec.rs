@@ -100,7 +100,7 @@ impl RequestIsolate {
             template,
             ctx: ctx.clone(),
         };
-        self.declared_functions.push(def.clone());
+
         self.functions.insert(key, def);
     }
 
@@ -303,11 +303,6 @@ impl RequestIsolate {
         }
         if *is_enum {
             self.finish_enum_class(&lower, enum_cases, enum_backing.as_deref(), ctx, &fq)?;
-        }
-        if self.capturing_declarations
-            && let Some(snapshot) = self.class_def(&lower).cloned()
-        {
-            self.declared_classes.push(snapshot);
         }
         Ok(())
     }

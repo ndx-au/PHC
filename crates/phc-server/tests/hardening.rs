@@ -208,25 +208,17 @@ async fn rate_limit_respects_proxy_trust_and_rejects_before_body_polling() {
 }
 
 #[test]
-fn worker_rejects_reference_bearing_autoloaders() {
+fn removed_mode_and_unauthorized_preloads_fail_closed() {
+    let err = toml::from_str::<AppConfig>("[server]\nmode='worker'").unwrap_err();
+    assert!(err.to_string().contains("[code] preload"));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("app/public");
     std::fs::create_dir_all(&root).unwrap();
-    let bootstrap = dir.path().join("app/bootstrap.php");
-    std::fs::write(&bootstrap, "<?php class Loader { public static function load($name) {} } function spec() { $method='load'; return ['Loader', &$method]; } spl_autoload_register(spec());").unwrap();
+    let outside = dir.path().join("outside.php");
+    std::fs::write(&outside, "<?php echo 1;").unwrap();
     let mut cfg = AppConfig::for_document_root(&root).unwrap();
-    cfg.server.mode = phc_server::config::ExecMode::Worker;
-    cfg.server.workers = 1;
-    cfg.worker.bootstrap = Some(bootstrap.clone());
-    cfg.session.save_path = Some(dir.path().join("sessions"));
-    assert!(
-        App::new(cfg.clone())
-            .err()
-            .unwrap()
-            .contains("named autoloaders")
-    );
-    std::fs::write(bootstrap, "<?php class Loader { public static function load($name) {} } spl_autoload_register(['Loader', 'load']);").unwrap();
-    assert!(App::new(cfg).is_ok());
+    cfg.code.preload.push(outside);
+    assert!(phc_server::engine::Engine::new(Arc::new(cfg)).is_err());
 }
 
 #[cfg(feature = "ndx")]

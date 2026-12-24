@@ -61,9 +61,6 @@ enum Cmd {
         fastcgi: Option<String>,
         #[arg(long)]
         workers: Option<usize>,
-        /// `isolate` (default) or `worker`.
-        #[arg(long)]
-        mode: Option<String>,
         /// Front controller script for paths that are not files (e.g. index.php).
         #[arg(long)]
         front: Option<String>,
@@ -172,9 +169,8 @@ fn main() -> ExitCode {
             listen,
             fastcgi,
             workers,
-            mode,
             front,
-        } => serve(path, listen, fastcgi, workers, mode, front),
+        } => serve(path, listen, fastcgi, workers, front),
         #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
         Cmd::SupervisedWorker => match phc_server::run_supervised_worker() {
             Ok(()) => ExitCode::SUCCESS,
@@ -342,7 +338,6 @@ fn serve(
     listen: Option<String>,
     fastcgi: Option<String>,
     workers: Option<usize>,
-    mode: Option<String>,
     front: Option<String>,
 ) -> ExitCode {
     let path = path.unwrap_or_else(|| {
@@ -388,15 +383,6 @@ fn serve(
     }
     if let Some(f) = front {
         cfg.server.front_controller = Some(f);
-    }
-    match mode.as_deref() {
-        None => {}
-        Some("worker") => cfg.server.mode = phc_server::config::ExecMode::Worker,
-        Some("isolate") => cfg.server.mode = phc_server::config::ExecMode::Isolate,
-        Some(other) => {
-            eprintln!("phc: unknown mode {other:?} (expected isolate or worker)");
-            return ExitCode::from(64);
-        }
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -613,7 +599,7 @@ fn run_php_compat_cli(args: &[String]) -> ExitCode {
     if let Some(addr) = parsed.server_addr {
         let docroot = parsed.docroot.or_else(|| Some(PathBuf::from(".")));
         let router = parsed.file;
-        return serve(docroot, Some(addr), None, Some(1), None, router);
+        return serve(docroot, Some(addr), None, Some(1), router);
     }
 
     if parsed.lint {

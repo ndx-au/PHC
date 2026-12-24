@@ -27,7 +27,7 @@ The comparison covers source at the linked revisions. phpr targets PHP 8.5.7. De
 
 ## Give each active request a killable worker
 
-Use a supervised Linux backend for the first production profile. Start a bounded number of children with safe Rust process APIs. Each child runs the existing engine on a dedicated PHP thread, processes one request at a time, and owns its parsed-script cache and optional worker bootstrap snapshot. It creates a fresh request isolate for each job. Per-process caches and database pools multiply with worker count, so size them against the aggregate service budget and measure warm-up and cache duplication.
+Use a supervised Linux backend for the first production profile. Start a bounded number of children with safe Rust process APIs. Each child runs the existing engine on a dedicated PHP thread, processes one request at a time, and owns its compiled cache and optional preloaded code. It creates a fresh request isolate for each job. Per-process caches and database pools multiply with worker count, so size them against the aggregate service budget and measure warm-up and cache duplication.
 
 Keep HTTP and FastCGI ingress, document-root routing, body limits, and staged uploads in the parent. Send a length-bounded, versioned job over private IPC with the remaining monotonic deadline, routed script metadata, and bounded request data. Validate response frames, headers, and sizes before delivering the existing buffered response. Retain the upload and admission leases until the child acknowledges completion or the supervisor confirms termination. A job whose deadline expires in the queue never starts. The worker stays unavailable while termination is pending.
 

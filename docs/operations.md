@@ -145,10 +145,10 @@ The script supervises disposable HTTP and FastCGI requests across a restart.
 Run `cargo test -p phc-server --lib server_lifecycle -- --nocapture` for the same
 checks with a test-only unexpected listener completion and failed PHP thread join.
 
-Worker mode bootstraps once on a dedicated PHP thread. Only declarations, supported
-constants and named autoloaders may cross requests. Bootstrap globals, mutable function
-statics, request closures and arena objects are rejected. Restart the service after
-changing preload/bootstrap code; do not expect hot reload of the warm snapshot.
+Use `[code] preload` for ordered PHP files compiled at boot and executed in
+each request. With `validation = "immutable"`, restart the service or call
+`Engine::reload_generation()` to replace the verified application. Budget
+for both generations while requests finish.
 
 Use `scripts/benchmark.py --help` for a small reproducible baseline. It is not a
 capacity forecast. Profile representative real applications before proposing bytecode,
@@ -165,8 +165,7 @@ process (default 256 MiB).
 Set the delegated parent's `cgroup.subtree_control` to include `memory` and
 run the frontend in a separate leaf. Use a service manager that cleans up the
 whole service cgroup on exit. PHC creates a sibling leaf for each worker
-and fails startup if it cannot configure or boot the pool. The existing `mode`
-setting still controls whether the worker runs a bootstrap.
+and fails startup if it cannot configure or boot the pool.
 
 The worker budget covers PHP, caches, native state, and IPC buffers. Use
 `limits.memory_mb` for the PHP-visible budget, and allow additional headroom

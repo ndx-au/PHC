@@ -65,6 +65,29 @@ pub(crate) fn fixed_handler(cfg: &AppConfig, handler: &str) -> Option<PathBuf> {
 }
 
 pub fn resolve(cfg: &AppConfig, raw_path: &str) -> Route {
+    resolve_generation(cfg, raw_path, None)
+}
+
+type Routes = std::collections::HashMap<PathBuf, bool>;
+fn script_path(root: &Path, p: &Path, routes: Option<&Routes>) -> Option<PathBuf> {
+    if let Some(table) = routes {
+        return (p.starts_with(root) && is_php(p) && table.get(p) == Some(&true))
+            .then(|| p.to_owned());
+    }
+    inside(root, p)
+}
+
+pub(crate) fn resolve_generation(
+    cfg: &AppConfig,
+    raw_path: &str,
+    routes: Option<&Routes>,
+) -> Route {
+    let kind = |p: &Path| match routes {
+        Some(table) => table.get(p).copied(),
+        None => std::fs::metadata(p)
+            .ok()
+            .and_then(|m| (m.is_file() || m.is_dir()).then(|| m.is_file())),
+    };
     let root = &cfg.server.document_root;
     let Ok(decoded) = urlencoding::decode(raw_path) else {
         return Route::BadRequest;
@@ -91,19 +114,22 @@ pub fn resolve(cfg: &AppConfig, raw_path: &str) -> Route {
     let mut cur = root.clone();
     for (i, seg) in segs.iter().enumerate() {
         cur.push(seg);
-        let Ok(meta) = std::fs::metadata(&cur) else {
-            break;
+        let Some(file) = kind(&cur) else {
+            if routes.is_some() && segs[i..].iter().any(|s| is_php(Path::new(s))) {
+                return Route::NotFound;
+            }
+            return fallback(cfg, routes);
         };
-        if meta.is_file() {
+        if file {
             let rest = &segs[i + 1..];
             if !is_php(&cur) {
                 return if rest.is_empty() && !trailing_slash {
                     static_or_forbidden(root, &cur)
                 } else {
-                    fallback(cfg)
+                    fallback(cfg, routes)
                 };
             }
-            let Some(script) = inside(root, &cur) else {
+            let Some(script) = script_path(root, &cur, routes) else {
                 return Route::Forbidden;
             };
             let script_name = format!("/{}", segs[..=i].join("/"));
@@ -122,48 +148,37 @@ pub fn resolve(cfg: &AppConfig, raw_path: &str) -> Route {
                 path_info,
             };
         }
-        if i == segs.len() - 1 && meta.is_dir() {
-            if !trailing_slash {
-                let enc: Vec<String> = segs
-                    .iter()
-                    .map(|s| urlencoding::encode(s).into_owned())
-                    .collect();
-                return Route::Redirect(format!("/{}/", enc.join("/")));
-            }
-        } else if !meta.is_dir() {
-            break;
+        if i == segs.len() - 1 && !trailing_slash {
+            let enc: Vec<String> = segs
+                .iter()
+                .map(|s| urlencoding::encode(s).into_owned())
+                .collect();
+            return Route::Redirect(format!("/{}/", enc.join("/")));
         }
     }
 
-    let dir_path = if segs.is_empty() {
-        Some(root.clone())
-    } else {
-        Some(cur.clone()).filter(|p| p.is_dir())
-    };
-    if let Some(dir) = dir_path {
-        for index in &cfg.server.index {
-            let candidate = dir.join(index);
-            if candidate.is_file() {
-                let base = if segs.is_empty() {
-                    String::new()
-                } else {
-                    format!("/{}", segs.join("/"))
+    for index in &cfg.server.index {
+        let candidate = cur.join(index);
+        if kind(&candidate) == Some(true) {
+            let base = if segs.is_empty() {
+                String::new()
+            } else {
+                format!("/{}", segs.join("/"))
+            };
+            if is_php(&candidate) {
+                let Some(script) = script_path(root, &candidate, routes) else {
+                    return Route::Forbidden;
                 };
-                if is_php(&candidate) {
-                    let Some(script) = inside(root, &candidate) else {
-                        return Route::Forbidden;
-                    };
-                    return Route::Php {
-                        script,
-                        script_name: format!("{base}/{index}"),
-                        path_info: None,
-                    };
-                }
-                return static_or_forbidden(root, &candidate);
+                return Route::Php {
+                    script,
+                    script_name: format!("{base}/{index}"),
+                    path_info: None,
+                };
             }
+            return static_or_forbidden(root, &candidate);
         }
     }
-    fallback(cfg)
+    fallback(cfg, routes)
 }
 
 fn static_or_forbidden(root: &Path, p: &Path) -> Route {
@@ -186,13 +201,13 @@ fn static_or_forbidden(root: &Path, p: &Path) -> Route {
     }
 }
 
-fn fallback(cfg: &AppConfig) -> Route {
+fn fallback(cfg: &AppConfig, routes: Option<&Routes>) -> Route {
     let Some(fc) = &cfg.server.front_controller else {
         return Route::NotFound;
     };
     let root = &cfg.server.document_root;
     let rel = fc.trim_start_matches('/');
-    match inside(root, &root.join(rel)) {
+    match script_path(root, &root.join(rel), routes) {
         Some(script) => Route::Php {
             script,
             script_name: format!("/{rel}"),

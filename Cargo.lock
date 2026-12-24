@@ -2742,6 +2742,7 @@ dependencies = [
 name = "phc-server"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "bytes",
  "crossbeam-queue",
  "futures-util",

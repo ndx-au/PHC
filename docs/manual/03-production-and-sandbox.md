@@ -15,8 +15,6 @@ http_enabled = true
 listen = "127.0.0.1:8080"
 document_root = "public"
 front_controller = "index.php"
-# isolate (default) or worker
-mode = "isolate"
 workers = 8
 request_timeout_secs = 30
 # Optional process-local per-client token bucket (0 disables):
@@ -29,10 +27,10 @@ rate_limit_clients = 10000
 # supervised_cgroup = "/sys/fs/cgroup/phc.slice"
 # supervised_memory_mb = 256
 
-[worker]
-# Used only when mode = "worker".
-# bootstrap = "src/autoload.php"
-# preload = ["src"]
+[code]
+validation = "checked"
+revalidate_ms = 0
+preload = ["src/autoload.php"]
 
 [limits]
 memory_mb = 128
@@ -108,8 +106,8 @@ example.com {
 ## Supervised workers
 
 PHC uses dedicated PHP threads by default. Supervision runs each slot in a
-separate process with its own PHP thread. Both backends support `isolate` and
-`worker` modes. The frontend owns the listeners, admission and deadlines.
+separate process with its own PHP thread. Both backends support checked and
+immutable code. The frontend owns the listeners, admission and deadlines.
 It retires a worker on deadline, cancellation or IPC failure and starts a
 replacement when the slot is next needed. An HTTP dispatch deadline returns
 504. Loss of a worker during execution normally returns 500. Shutdown lets

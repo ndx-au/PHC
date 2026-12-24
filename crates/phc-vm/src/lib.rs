@@ -41,8 +41,8 @@ pub use arena::{PhpClosure, PhpObject, PhpResource, ResourceArena, VarSlot};
 pub use call::MethodRef;
 pub use eval::{
     E_ALL, E_DEPRECATED, E_ERROR, E_NOTICE, E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE,
-    E_USER_WARNING, E_WARNING, ExecutionOutcome, ExtState, RequestIsolate, VmError, VmSignal,
-    WarmState,
+    E_USER_WARNING, E_WARNING, ExecutionOutcome, ExtState, FixedCode, RequestIsolate, VmError,
+    VmSignal,
 };
 pub use native::{CallbackRequest, NativeOutcome};
 pub use registry::{

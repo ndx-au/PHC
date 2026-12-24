@@ -16,12 +16,19 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum ExecMode {
-    /// Fresh isolate per request; nothing survives between requests.
+pub enum Validation {
     #[default]
-    Isolate,
-    /// Boot once, snapshot class/function tables, seed every request isolate from it.
-    Worker,
+    Checked,
+    Immutable,
+}
+
+fn legacy_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "isolate" => Ok(()),
+        _ => Err(serde::de::Error::custom(
+            "worker mode was removed. Use [code] preload and validation = \"immutable\"",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -34,7 +41,8 @@ pub struct ServerSection {
     /// Script that handles paths that are not files (`public/index.php` style routing).
     pub front_controller: Option<String>,
     pub index: Vec<String>,
-    pub mode: ExecMode,
+    #[serde(rename = "mode", skip_serializing, deserialize_with = "legacy_mode")]
+    pub legacy_mode: (),
     /// Concurrent PHP executions (dedicated threads).
     pub workers: usize,
     /// Requests allowed to wait for a PHP thread before the server answers 503.
@@ -89,7 +97,7 @@ impl Default for ServerSection {
             document_root: PathBuf::from("."),
             front_controller: None,
             index: vec!["index.php".into(), "index.html".into()],
-            mode: ExecMode::Isolate,
+            legacy_mode: (),
             workers: std::thread::available_parallelism()
                 .map(|n| (n.get() * 2).min(32))
                 .unwrap_or(8),
@@ -125,10 +133,9 @@ impl Default for ServerSection {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct WorkerSection {
-    /// Script run once at boot (typically requires the autoloader and preloads classes).
-    pub bootstrap: Option<PathBuf>,
-    /// Directories whose `.php` files are included at boot so their classes are warm.
+pub struct CodeSection {
+    pub validation: Validation,
+    pub revalidate_ms: Option<u64>,
     pub preload: Vec<PathBuf>,
 }
 
@@ -218,7 +225,7 @@ pub struct AppConfig {
     #[serde(skip_serializing, deserialize_with = "reject_ndx")]
     pub ndx: (),
     pub server: ServerSection,
-    pub worker: WorkerSection,
+    pub code: CodeSection,
     pub limits: LimitsSection,
     pub sandbox: SandboxSection,
     pub session: SessionSection,
@@ -366,10 +373,7 @@ impl AppConfig {
         if let Some(p) = self.session.save_path.clone() {
             self.session.save_path = Some(self.abs(&p));
         }
-        if let Some(p) = self.worker.bootstrap.clone() {
-            self.worker.bootstrap = Some(self.abs(&p));
-        }
-        self.worker.preload = self.worker.preload.iter().map(|p| self.abs(p)).collect();
+        self.code.preload = self.code.preload.iter().map(|p| self.abs(p)).collect();
         if let Some(p) = self.sandbox.env_file.clone() {
             let p = self.abs(&p);
             let text = std::fs::read_to_string(&p).map_err(|e| ConfigError::Read(p.clone(), e))?;
