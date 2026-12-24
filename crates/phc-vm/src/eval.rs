@@ -1334,7 +1334,17 @@ impl RequestIsolate {
             IncludeKind::IncludeOnce => "include_once",
         };
         let is_require = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
-        let Some(path) = self.resolve_include_path(raw_path) else {
+        let resolved = self.script_cache.resolve_code(self, raw_path);
+        let Some(canon) = (match resolved {
+            Ok(path) => path,
+            Err(msg) => {
+                if is_require {
+                    return Err(self.fatal(msg));
+                }
+                self.warn(&format!("{fn_name}(): {msg}"))?;
+                return Ok(PhpValue::Bool(false));
+            }
+        }) else {
             let msg =
                 format!("{fn_name}({raw_path}): Failed to open stream: No such file or directory");
             if is_require {
@@ -1345,17 +1355,6 @@ impl RequestIsolate {
             self.warn(&msg)?;
             return Ok(PhpValue::Bool(false));
         };
-        let path = match self.sandbox.check_path(&path) {
-            Ok(p) => p,
-            Err(msg) => {
-                if is_require {
-                    return Err(self.fatal(msg));
-                }
-                self.warn(&format!("{fn_name}(): {msg}"))?;
-                return Ok(PhpValue::Bool(false));
-            }
-        };
-        let canon = path.canonicalize().unwrap_or(path);
         if matches!(kind, IncludeKind::RequireOnce | IncludeKind::IncludeOnce)
             && self.included_files.contains(&canon)
         {

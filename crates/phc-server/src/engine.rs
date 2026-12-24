@@ -117,7 +117,10 @@ impl Engine {
 
     pub(crate) fn build(cfg: Arc<AppConfig>, bootstrap: bool) -> Result<Self, String> {
         let registry = Arc::new(phc_ext::default_registry());
-        let cache = ScriptCache::new();
+        let cache = ScriptCache::with_limits(
+            (cfg.server.script_cache_mb as u64).saturating_mul(1024 * 1024),
+            cfg.server.script_revalidate_ms,
+        );
         let mut filesystem = phc_vm::sapi::SandboxPolicy::default();
         filesystem.allowed_roots = cfg.sandbox.allowed_roots.clone();
         filesystem

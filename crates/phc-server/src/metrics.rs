@@ -55,6 +55,7 @@ impl Default for Metrics {
 
 pub struct Snapshot {
     pub cached_scripts: usize,
+    pub retained_bytes: u64,
     pub pool_size: usize,
     pub pool_busy: usize,
     pub pool_queued: usize,
@@ -227,6 +228,11 @@ impl Metrics {
                 "phc_script_cache_entries",
                 "gauge",
                 snap.cached_scripts as u64,
+            ),
+            (
+                "phc_script_cache_retained_bytes",
+                "gauge",
+                snap.retained_bytes,
             ),
             ("phc_php_threads", "gauge", snap.pool_size as u64),
             ("phc_php_threads_busy", "gauge", snap.pool_busy as u64),

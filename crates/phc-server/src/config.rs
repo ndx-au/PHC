@@ -40,6 +40,10 @@ pub struct ServerSection {
     /// Requests allowed to wait for a PHP thread before the server answers 503.
     pub queue: usize,
     pub php_stack_mb: usize,
+    /// Source bytes charged in MiB. Zero disables caching.
+    pub script_cache_mb: usize,
+    /// Maximum code staleness in milliseconds. Zero checks every access.
+    pub script_revalidate_ms: u64,
     /// Enable process groups on OpenBSD or macOS. Darwin monitors RSS without a hard cap.
     pub supervised: bool,
     /// Absolute path to a delegated Linux cgroup v2 parent with memory enabled.
@@ -91,6 +95,8 @@ impl Default for ServerSection {
                 .unwrap_or(8),
             queue: 256,
             php_stack_mb: 64,
+            script_cache_mb: 64,
+            script_revalidate_ms: 0,
             supervised: false,
             supervised_cgroup: None,
             supervised_memory_mb: 256,

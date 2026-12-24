@@ -277,6 +277,11 @@ impl App {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             cached_scripts: self.execution.cached_scripts(),
+            retained_bytes: match self.execution.as_ref() {
+                Execution::Threads(engine) => engine.cache.retained_bytes(),
+                #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
+                Execution::Supervised { .. } => 0,
+            },
             pool_size: self.pool.size(),
             pool_busy: self.pool.busy(),
             pool_queued: self.pool.queued(),

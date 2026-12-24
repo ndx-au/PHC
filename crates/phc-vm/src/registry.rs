@@ -6,7 +6,7 @@ use phc_syntax::{
     Attribute, Expr, MethodDecl, Param, Program, PropertyDecl, Stmt, parse_php_source,
 };
 use phc_value::{ObjectId, PhpValue};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -427,111 +427,273 @@ impl FileStamp {
     }
 }
 type Script = (Arc<Program>, Arc<FileCtx>);
+use crate::sapi::SandboxPolicy;
+use crate::telemetry::Counter;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
+
+const SHARDS: usize = 32;
+type Key = (u64, PathBuf);
+type Resolution = (u64, PathBuf, Option<PathBuf>, PathBuf);
+
 #[derive(Debug)]
 struct CachedScript {
-    generation: u64,
     stamp: FileStamp,
     recent_source: Option<Arc<str>>,
+    settled: std::sync::atomic::AtomicBool,
     script: Script,
+    last_used: AtomicU64,
+    valid_until: AtomicU64,
 }
 
 #[derive(Debug, Default)]
-struct Entries {
-    scripts: HashMap<PathBuf, CachedScript>,
-    order: BTreeMap<u64, PathBuf>,
-    bytes: u64,
+struct Shard {
+    scripts: RwLock<HashMap<Key, Arc<CachedScript>>>,
+    paths: RwLock<HashMap<Resolution, (PathBuf, u64)>>,
+    // Only misses and expired entries take these striped single-flight gates.
+    refresh: Mutex<()>,
+    resolve: Mutex<()>,
 }
-impl Entries {
-    fn remove(&mut self, path: &Path) {
-        if let Some(old) = self.scripts.remove(path) {
-            self.order.remove(&old.generation);
-            self.bytes -= old.stamp.len;
+
+#[derive(Debug)]
+struct Cache {
+    shards: [Shard; SHARDS],
+    start: std::time::Instant,
+    ttl: u64,
+    budget: u64,
+    bytes: AtomicU64,
+    count: AtomicUsize,
+    publication: Mutex<()>,
+    ambient: SandboxPolicy,
+}
+
+impl Cache {
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+    fn shard(&self, key: &impl std::hash::Hash) -> &Shard {
+        use std::hash::Hasher;
+        let mut hash = std::hash::DefaultHasher::new();
+        key.hash(&mut hash);
+        &self.shards[hash.finish() as usize % SHARDS]
+    }
+    fn remove(&self, key: &Key) {
+        if let Some(old) = self.shard(key).scripts.write().unwrap().remove(key) {
+            self.bytes.fetch_sub(old.stamp.len, Relaxed);
+            self.count.fetch_sub(1, Relaxed);
         }
     }
-    fn hit(
-        &mut self,
-        path: &Path,
-        stamp: &FileStamp,
-        generation: u64,
-    ) -> Option<(Script, Option<Arc<str>>)> {
-        let cached = self.scripts.get_mut(path)?;
-        if &cached.stamp != stamp {
-            return None;
+    fn publish(&self, key: Key, entry: CachedScript) {
+        let _guard = self.publication.lock().unwrap();
+        self.remove(&key);
+        let len = entry.stamp.len;
+        if len > self.budget || self.budget == 0 {
+            return;
         }
-        if generation > cached.generation {
-            let key = self.order.remove(&cached.generation).unwrap();
-            cached.generation = generation;
-            self.order.insert(generation, key);
+        while self.count.load(Relaxed) >= 4096 || self.bytes.load(Relaxed) > self.budget - len {
+            // Sample atomic recency only under pressure. Readers never reorder a list.
+            let victim = self
+                .shards
+                .iter()
+                .filter_map(|s| {
+                    let map = s.scripts.read().unwrap();
+                    map.iter()
+                        .map(|(k, v)| (v.last_used.load(Relaxed), k))
+                        .min_by_key(|v| v.0)
+                        .map(|(t, k)| (t, k.clone()))
+                })
+                .min_by_key(|v| v.0);
+            let Some((_, key)) = victim else { break };
+            self.remove(&key);
+            Counter::Evict.increment();
         }
-        Some((cached.script.clone(), cached.recent_source.clone()))
+        self.bytes.fetch_add(len, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        self.shard(&key)
+            .scripts
+            .write()
+            .unwrap()
+            .insert(key, Arc::new(entry));
     }
 }
 
-/// Share immutable programs and name resolution across isolates.
-#[derive(Debug, Clone, Default)]
-pub struct ScriptCache {
-    entries: Arc<RwLock<Entries>>,
-    generation: Arc<std::sync::atomic::AtomicU64>,
+/// Each engine owns a cache generation. Frozen roots distinguish authorities within it.
+#[derive(Debug, Clone)]
+pub struct ScriptCache(Arc<Cache>);
+impl Default for ScriptCache {
+    fn default() -> Self {
+        Self::with_limits(64 * 1024 * 1024, 0)
+    }
 }
 impl ScriptCache {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Budget in source bytes, independent of allocator-dependent AST overhead.
+    pub fn with_limits(budget: u64, revalidate_ms: u64) -> Self {
+        Self(Arc::new(Cache {
+            shards: std::array::from_fn(|_| Shard::default()),
+            start: std::time::Instant::now(),
+            ttl: revalidate_ms.saturating_mul(1_000_000),
+            budget,
+            bytes: 0.into(),
+            count: 0.into(),
+            publication: Mutex::new(()),
+            ambient: SandboxPolicy::default(),
+        }))
+    }
+    pub fn retained_bytes(&self) -> u64 {
+        self.0.bytes.load(Relaxed)
+    }
+    pub fn len(&self) -> usize {
+        self.0.count.load(Relaxed)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn resolve_code(
+        &self,
+        iso: &RequestIsolate,
+        raw: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let sandbox = &iso.sandbox;
+        let fresh = || {
+            iso.resolve_include_path(raw)
+                .map(|p| sandbox.check_path(&p))
+                .transpose()
+        };
+        let c = &self.0;
+        if c.ttl == 0 || c.budget == 0 || !sandbox.upload_reads.is_empty() {
+            return fresh();
+        }
+        let key = (
+            sandbox.roots().map_err(|e| e.to_string())?.id,
+            iso.cwd.clone(),
+            iso.current_ctx().dir(),
+            PathBuf::from(raw),
+        );
+        let shard = c.shard(&key);
+        let lookup = || {
+            shard
+                .paths
+                .read()
+                .unwrap()
+                .get(&key)
+                .filter(|(_, until)| c.now() < *until)
+                .map(|(p, _)| p.clone())
+        };
+        if let Some(p) = lookup() {
+            return Ok(Some(p));
+        }
+        let _guard = shard.resolve.lock().unwrap();
+        if let Some(p) = lookup() {
+            return Ok(Some(p));
+        }
+        let until = c.now().saturating_add(c.ttl);
+        let Some(path) = fresh()? else {
+            return Ok(None);
+        };
+        // Validate the resolved target before publishing even for require_once.
+        sandbox
+            .fs_open_read(&path)
+            .and_then(|f| FileStamp::read(&f))
+            .map_err(|e| e.to_string())?;
+        let mut paths = shard.paths.write().unwrap();
+        if paths.len() >= 4096 / SHARDS {
+            let oldest = paths.iter().min_by_key(|(_, v)| v.1).unwrap().0.clone();
+            paths.remove(&oldest);
+        }
+        paths.insert(key, (path.clone(), until));
+        Ok(Some(path))
+    }
+
     pub fn load_or_parse(&self, path: &Path) -> Result<Arc<Program>, VmError> {
-        self.load_or_parse_sandbox(path, &crate::sapi::SandboxPolicy::default())
+        self.load_or_parse_sandbox(path, &self.0.ambient)
     }
     pub fn load_or_parse_sandbox(
         &self,
         path: &Path,
-        sandbox: &crate::sapi::SandboxPolicy,
+        sandbox: &SandboxPolicy,
     ) -> Result<Arc<Program>, VmError> {
-        self.load_script(path, sandbox).map(|script| script.0)
+        self.load_script(path, sandbox).map(|s| s.0)
     }
     pub(crate) fn load_script(
         &self,
         path: &Path,
-        sandbox: &crate::sapi::SandboxPolicy,
+        sandbox: &SandboxPolicy,
     ) -> Result<Script, VmError> {
         use std::io::Read;
         let canon = crate::sapi::normalize_lexically(path);
         let error = |message: String| VmError::RuntimeError { message, line: 0 };
-        let generation = self
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Authorize every hit and inspect the same descriptor we would parse.
+        let c = &self.0;
+        let upload = sandbox.upload_reads.contains_key(&canon);
+        let key = (
+            sandbox.roots().map_err(|e| error(e.to_string()))?.id,
+            canon.clone(),
+        );
+        let shard = c.shard(&key);
+        let lookup = || {
+            if upload {
+                None
+            } else {
+                Counter::CacheWaitNs
+                    .timed(|| shard.scripts.read().unwrap())
+                    .get(&key)
+                    .cloned()
+            }
+        };
+        let hit = |entry: &CachedScript| {
+            entry.last_used.store(c.now(), Relaxed);
+            Counter::Hit.increment();
+            Ok(entry.script.clone())
+        };
+        let mut old = lookup();
+        if let Some(entry) = &old
+            && c.now() < entry.valid_until.load(Relaxed)
+        {
+            return hit(entry);
+        }
+        let mut flight = None;
+        if c.ttl != 0 && !upload {
+            flight = Some(shard.refresh.lock().unwrap());
+            old = lookup();
+            if let Some(entry) = &old
+                && c.now() < entry.valid_until.load(Relaxed)
+            {
+                return hit(entry);
+            }
+        }
+        let until = if c.ttl == 0 {
+            0
+        } else {
+            c.now().saturating_add(c.ttl)
+        };
         let (file, stamp) = sandbox
             .fs_open_read(&canon)
-            .and_then(|file| {
-                let stamp = FileStamp::read(&file)?;
-                Ok((file, stamp))
+            .and_then(|f| {
+                let stamp = FileStamp::read(&f)?;
+                Ok((f, stamp))
             })
             .map_err(|e| {
-                if let Ok(mut entries) = self.entries.write()
-                    && entries
-                        .scripts
-                        .get(&canon)
-                        .is_some_and(|c| c.generation <= generation)
-                {
-                    entries.remove(&canon);
+                if !upload {
+                    let _guard = c.publication.lock().unwrap();
+                    c.remove(&key);
                 }
                 error(format!(
                     "Failed opening required '{}': {e}",
                     canon.display()
                 ))
             })?;
-        let hit = crate::telemetry::Counter::CacheWaitNs
-            .timed(|| self.entries.write())
-            .ok()
-            .and_then(|mut entries| entries.hit(&canon, &stamp, generation));
-        let pending = match hit {
-            Some((script, None)) => {
-                crate::telemetry::Counter::Hit.increment();
-                return Ok(script);
-            }
-            Some((script, Some(source))) => Some((script, source)),
-            None => None,
-        };
-        let recent = stamp.recent();
+        let matching = old.as_ref().filter(|entry| entry.stamp == stamp);
+        if let Some(entry) = matching
+            && (entry.recent_source.is_none() || entry.settled.load(Relaxed))
+        {
+            entry.valid_until.store(until, Relaxed);
+            return hit(entry);
+        }
         let mut source = String::with_capacity(stamp.len as usize);
         (&file)
             .take(phc_syntax::MAX_SOURCE_BYTES as u64 + 1)
@@ -541,21 +703,17 @@ impl ScriptCache {
         {
             return Err(error("Script changed during read".into()));
         }
-        if let Some((script, previous)) = pending
-            && previous.as_ref() == source
+        if let Some(entry) = matching
+            && entry.recent_source.as_deref() == Some(&source)
         {
-            if !recent
-                && let Ok(mut entries) = self.entries.write()
-                && let Some(entry) = entries.scripts.get_mut(&canon)
-                && entry.generation == generation
-            {
-                entry.recent_source = None;
+            if !stamp.recent() {
+                entry.settled.store(true, Relaxed);
             }
-            crate::telemetry::Counter::Hit.increment();
-            return Ok(script);
+            entry.valid_until.store(until, Relaxed);
+            return hit(entry);
         }
-        crate::telemetry::Counter::Miss.increment();
-        crate::telemetry::Counter::Script.increment();
+        Counter::Miss.increment();
+        Counter::Script.increment();
         let program = Arc::new(
             parse_php_source(&source, Some(canon.clone()))
                 .map_err(|e| error(format!("{e} in {}", canon.display())))?,
@@ -567,58 +725,30 @@ impl ScriptCache {
             None,
         ));
         let script = (program, ctx);
-        let mut entries = crate::telemetry::Counter::CacheWaitNs
-            .timed(|| self.entries.write())
-            .map_err(|_| error("script cache unavailable".into()))?;
-        if entries
-            .scripts
-            .get(&canon)
-            .is_some_and(|c| c.generation > generation)
-        {
-            return Ok(script);
-        }
-        // Retain the existing estimated AST budget as well as the count bound.
-        const SOURCE_BUDGET: u64 = 64 * 1024 * 1024 / 32;
-        entries.remove(&canon);
-        if stamp.len <= SOURCE_BUDGET {
-            while entries.scripts.len() >= 4096 || entries.bytes + stamp.len > SOURCE_BUDGET {
-                let oldest = entries.order.first_key_value().unwrap().1.clone();
-                entries.remove(&oldest);
-                crate::telemetry::Counter::Evict.increment();
-            }
-            entries.bytes += stamp.len;
-            entries.order.insert(generation, canon.clone());
-            entries.scripts.insert(
-                canon,
+        if !upload {
+            c.publish(
+                key,
                 CachedScript {
-                    generation,
+                    settled: false.into(),
+                    recent_source: stamp.recent().then(|| Arc::from(source)),
                     stamp,
-                    recent_source: recent.then(|| Arc::from(source)),
                     script: script.clone(),
+                    last_used: c.now().into(),
+                    valid_until: until.into(),
                 },
             );
         }
+        drop(flight);
         Ok(script)
     }
-    pub fn len(&self) -> usize {
-        self.entries
-            .try_read()
-            .map(|g| g.scripts.len())
-            .unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
-
 #[cfg(test)]
 mod cache_regressions {
     use super::*;
     #[test]
     fn metrics_count_never_waits_for_cache_publication() {
         let cache = ScriptCache::new();
-        let _guard = cache.entries.write().unwrap();
+        let _guard = cache.0.publication.lock().unwrap();
         assert_eq!(cache.len(), 0);
     }
 
@@ -718,6 +848,125 @@ mod cache_regressions {
         assert!(!Arc::ptr_eq(&second, &load(1)));
         for (counter, start) in counters.into_iter().zip(before) {
             assert!(counter.get() > start);
+        }
+    }
+
+    #[test]
+    fn ttl_is_scoped_and_refreshes_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("a.php");
+        std::fs::write(&path, "<?php return 1;").unwrap();
+        let cache = ScriptCache::with_limits(1024, 50);
+        let sandbox = SandboxPolicy {
+            allowed_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let old = cache.load_script(&path, &sandbox).unwrap();
+        std::fs::write(&path, "<?php return 2;").unwrap();
+        assert!(Arc::ptr_eq(
+            &old.0,
+            &cache.load_script(&path, &sandbox).unwrap().0
+        ));
+        let other = tempfile::tempdir().unwrap();
+        let mut restricted = SandboxPolicy {
+            allowed_roots: vec![other.path().to_owned()],
+            ..Default::default()
+        };
+        assert!(cache.load_script(&path, &restricted).is_err());
+        restricted.grant_upload_read(&path).unwrap();
+        assert_ne!(old.0, cache.load_script(&path, &restricted).unwrap().0);
+        assert_eq!(cache.len(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| cache.load_script(&path, &sandbox).unwrap().0))
+                .collect();
+            let programs: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
+            assert_ne!(old.0, programs[0]);
+            assert!(programs.iter().all(|p| Arc::ptr_eq(p, &programs[0])));
+        });
+        #[cfg(unix)]
+        {
+            let outside = other.path().join("secret.php");
+            std::fs::write(&outside, "<?php return 3;").unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(outside, &path).unwrap();
+            assert!(sandbox.fs_open_read(&path).is_err());
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(cache.load_script(&path, &sandbox).is_err());
+        }
+    }
+
+    #[test]
+    fn source_budget_exceeds_two_mib_and_accounts_for_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large.php");
+        let len = 2 * 1024 * 1024 + 1;
+        std::fs::write(&file, " ".repeat(len)).unwrap();
+        let cache = ScriptCache::with_limits(len as u64, 0);
+        cache.load_or_parse(&file).unwrap();
+        assert_eq!(cache.retained_bytes(), len as u64);
+        let small = dir.path().join("small.php");
+        std::fs::write(&small, "<?php").unwrap();
+        cache.load_or_parse(&small).unwrap();
+        assert_eq!(cache.retained_bytes(), 5);
+    }
+
+    #[test]
+    #[ignore = "manual throughput measurement on a dedicated host"]
+    fn concurrent_autoload_scaling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cache = ScriptCache::with_limits(64 << 20, 600_000);
+        let sandbox = SandboxPolicy {
+            allowed_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        sandbox.pin_roots().unwrap();
+        let registry = Arc::new(crate::core_registry());
+        let main = root.join("main.php");
+        let mut src = String::from("<?php ");
+        for i in 0..200 {
+            std::fs::write(
+                root.join(format!("{i}.php")),
+                format!("<?php class C{i} {{}}"),
+            )
+            .unwrap();
+            src.push_str(&format!("require_once __DIR__ . '/{i}.php';"));
+        }
+        std::fs::write(&main, src).unwrap();
+        let request = || {
+            let mut iso = RequestIsolate::new(registry.clone(), cache.clone());
+            iso.sandbox = sandbox.clone();
+            iso.cwd = root.clone();
+            let out = iso.execute_main(&main);
+            assert!(out.fatal.is_none() && out.uncaught.is_none());
+            assert_eq!(iso.included_files.len(), 201);
+        };
+        request();
+        // Holding all read guards throughout makes any attempted write stall.
+        let _guards: Vec<_> = cache
+            .0
+            .shards
+            .iter()
+            .map(|s| (s.scripts.read().unwrap(), s.paths.read().unwrap()))
+            .collect();
+        for workers in [4, 8, 16] {
+            let start = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        for _ in 0..(320 / workers) {
+                            request()
+                        }
+                    });
+                }
+            });
+            println!(
+                "W={workers} requests/s={:.2}",
+                320.0 / start.elapsed().as_secs_f64()
+            );
         }
     }
 }
