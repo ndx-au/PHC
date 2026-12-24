@@ -136,7 +136,11 @@ fn execute(iso: &mut RequestIsolate, ctx: &CallContext, write: bool) -> NativeRe
         .max_bytes()
         .min(iso.remaining_memory().saturating_sub(fixed) / FACTOR);
     iso.reserve_native(fixed + max * FACTOR)?;
-    let result = host.client.call(&call, max, deadline, &host.cancel);
+    let mut stages = [None; 4];
+    let result = host
+        .client
+        .call_timed(&call, max, deadline, &host.cancel, &mut stages);
+    policy.metrics().observe_stages(stages);
     record(result.as_ref().err());
     iso.check_native_budget()?;
     if Instant::now() >= host.server_deadline {

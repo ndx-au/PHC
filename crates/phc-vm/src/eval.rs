@@ -1425,6 +1425,7 @@ impl RequestIsolate {
             self.current_line
         ));
         let source = format!("<?php {code}");
+        crate::telemetry::Counter::Script.increment();
         let program = phc_syntax::parse_php_source(&source, Some(path))
             .map_err(|e| self.throw_error("ParseError", &e.to_string()))?;
         let mut ctx = scan_file_ctx(
@@ -1458,6 +1459,7 @@ impl RequestIsolate {
 
     /// Runs `source` as the main script (used by tests, `phc run -r`, and embedding).
     pub fn execute_source(&mut self, source: &str, file_path: Option<PathBuf>) -> ExecutionOutcome {
+        crate::telemetry::Counter::Script.increment();
         match phc_syntax::parse_php_source(source, file_path) {
             Ok(program) => {
                 let program = Arc::new(program);

@@ -1101,6 +1101,7 @@ pub fn compile_function(
     body: &[Stmt],
     returns_reference: bool,
 ) -> Result<VerifiedChunk, CompileError> {
+    crate::telemetry::Counter::Function.increment();
     if returns_reference {
         return Err(CompileError::Unsupported("by-ref return"));
     }

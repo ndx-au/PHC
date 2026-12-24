@@ -39,7 +39,9 @@ impl SandboxPolicy {
         } else {
             self.allowed_roots.clone()
         };
-        let mut pinned = self.fs_roots.lock().map_err(|_| denied())?;
+        let mut pinned = crate::telemetry::Counter::RootsWaitNs
+            .timed(|| self.fs_roots.lock())
+            .map_err(|_| denied())?;
         for root in roots {
             let root = normalize_lexically(&root);
             if let std::collections::hash_map::Entry::Vacant(entry) = pinned.entry(root.clone()) {
@@ -62,7 +64,9 @@ impl SandboxPolicy {
             self.allowed_roots.clone()
         };
         self.pin_roots()?;
-        let pinned = self.fs_roots.lock().map_err(|_| denied())?;
+        let pinned = crate::telemetry::Counter::RootsWaitNs
+            .timed(|| self.fs_roots.lock())
+            .map_err(|_| denied())?;
         // Prefer the most specific configured capability, never the ambient process root.
         let (root, relative) = roots
             .iter()
@@ -87,6 +91,7 @@ impl SandboxPolicy {
         let parent = path.parent().ok_or_else(denied)?;
         let name = path.file_name().ok_or_else(denied)?.to_os_string();
         let dir = Arc::new(Dir::open_ambient_dir(parent, cap_std::ambient_authority())?);
+        crate::telemetry::Counter::Stat.increment();
         if !dir.metadata(&name)?.is_file() {
             return Err(denied());
         }
@@ -104,11 +109,13 @@ impl SandboxPolicy {
 
     pub fn fs_open(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
         let (dir, relative) = self.cap_path(path)?;
+        crate::telemetry::Counter::Open.increment();
         dir.open_with(relative, options).map(|f| f.into_std())
     }
 
     pub fn fs_open_read(&self, path: &Path) -> io::Result<File> {
         if let Some((dir, name)) = self.upload_reads.get(path) {
+            crate::telemetry::Counter::Open.increment();
             return dir.open(name).map(|f| f.into_std());
         }
         self.fs_open(path, OpenOptions::new().read(true))
@@ -116,6 +123,7 @@ impl SandboxPolicy {
 
     pub fn fs_read(&self, path: &Path, max: usize) -> io::Result<Vec<u8>> {
         let file = self.fs_open_read(path)?;
+        crate::telemetry::Counter::Stat.increment();
         if file.metadata()?.len() > max as u64 {
             return Err(io::Error::other("file exceeds read budget"));
         }
@@ -128,6 +136,7 @@ impl SandboxPolicy {
     }
 
     pub fn fs_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        crate::telemetry::Counter::Stat.increment();
         if let Some((dir, name)) = self.upload_reads.get(path) {
             return dir.metadata(name);
         }
@@ -136,6 +145,7 @@ impl SandboxPolicy {
     }
 
     pub fn fs_is_symlink(&self, path: &Path) -> bool {
+        crate::telemetry::Counter::Stat.increment();
         self.cap_path(path)
             .and_then(|(d, p)| d.symlink_metadata(p))
             .is_ok_and(|m| m.file_type().is_symlink())

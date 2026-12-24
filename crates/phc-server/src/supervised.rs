@@ -465,6 +465,7 @@ impl Supervisor {
             drop(meta);
             let meta: ResultMeta = recv_json(&mut ipc, METADATA_LIMIT)?;
             meta.validate()?;
+            phc_vm::telemetry::merge_worker(meta.counters);
             #[cfg(feature = "ndx")]
             if let Some(policy) = self.cfg.outbound() {
                 policy.metrics().merge(meta.ndx, policy);
@@ -676,6 +677,7 @@ impl JobMeta {
 
 #[derive(Serialize, Deserialize)]
 struct ResultMeta {
+    counters: phc_vm::telemetry::Counts,
     #[cfg(feature = "ndx")]
     ndx: phc_ext::ndx::NdxMetrics,
     status: u16,
@@ -798,6 +800,7 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
         }
         let result = engine.execute(meta.into_job(body, frame_started)?);
         let meta = ResultMeta {
+            counters: phc_vm::telemetry::drain_worker(),
             #[cfg(feature = "ndx")]
             ndx: engine
                 .cfg

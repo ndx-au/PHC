@@ -109,6 +109,40 @@ impl Metrics {
     pub fn render(&self, snap: &Snapshot) -> String {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let mut o = String::new();
+        use phc_vm::telemetry::Counter::*;
+        for (name, counter) in [
+            ("phc_script_compiles_total", Script),
+            ("phc_function_compile_attempts_total", Function),
+        ] {
+            o.push_str(&format!(
+                "# TYPE {name} counter\n{name} {}\n",
+                counter.get()
+            ));
+        }
+        o.push_str("# TYPE phc_script_cache_total counter\n");
+        for (result, counter) in [("hit", Hit), ("miss", Miss), ("evict", Evict)] {
+            o.push_str(&format!(
+                "phc_script_cache_total{{result=\"{result}\"}} {}\n",
+                counter.get()
+            ));
+        }
+        o.push_str("# TYPE phc_sandbox_fs_ops_total counter\n");
+        for (op, counter) in [("stat", Stat), ("open", Open)] {
+            o.push_str(&format!(
+                "phc_sandbox_fs_ops_total{{op=\"{op}\"}} {}\n",
+                counter.get()
+            ));
+        }
+        o.push_str("# TYPE phc_lock_wait_seconds_total counter\n");
+        for (lock, counter) in [
+            ("script_cache", CacheWaitNs),
+            ("sandbox_roots", RootsWaitNs),
+        ] {
+            o.push_str(&format!(
+                "phc_lock_wait_seconds_total{{lock=\"{lock}\"}} {}\n",
+                counter.get() as f64 / 1e9
+            ));
+        }
         o.push_str("# TYPE phc_http_requests_total counter\n");
         for (class, count) in self.status.iter().enumerate().take(6).skip(1) {
             o.push_str(&format!(

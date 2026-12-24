@@ -411,6 +411,7 @@ impl FileStamp {
     fn read(file: &std::fs::File) -> std::io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        crate::telemetry::Counter::Stat.increment();
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > phc_syntax::MAX_SOURCE_BYTES as u64 {
             return Err(std::io::Error::other(
@@ -518,13 +519,15 @@ impl ScriptCache {
                     canon.display()
                 ))
             })?;
-        let hit = self
-            .entries
-            .write()
+        let hit = crate::telemetry::Counter::CacheWaitNs
+            .timed(|| self.entries.write())
             .ok()
             .and_then(|mut entries| entries.hit(&canon, &stamp, generation));
         let pending = match hit {
-            Some((script, None)) => return Ok(script),
+            Some((script, None)) => {
+                crate::telemetry::Counter::Hit.increment();
+                return Ok(script);
+            }
             Some((script, Some(source))) => Some((script, source)),
             None => None,
         };
@@ -548,8 +551,11 @@ impl ScriptCache {
             {
                 entry.recent_source = None;
             }
+            crate::telemetry::Counter::Hit.increment();
             return Ok(script);
         }
+        crate::telemetry::Counter::Miss.increment();
+        crate::telemetry::Counter::Script.increment();
         let program = Arc::new(
             parse_php_source(&source, Some(canon.clone()))
                 .map_err(|e| error(format!("{e} in {}", canon.display())))?,
@@ -561,9 +567,8 @@ impl ScriptCache {
             None,
         ));
         let script = (program, ctx);
-        let mut entries = self
-            .entries
-            .write()
+        let mut entries = crate::telemetry::Counter::CacheWaitNs
+            .timed(|| self.entries.write())
             .map_err(|_| error("script cache unavailable".into()))?;
         if entries
             .scripts
@@ -579,6 +584,7 @@ impl ScriptCache {
             while entries.scripts.len() >= 4096 || entries.bytes + stamp.len > SOURCE_BUDGET {
                 let oldest = entries.order.first_key_value().unwrap().1.clone();
                 entries.remove(&oldest);
+                crate::telemetry::Counter::Evict.increment();
             }
             entries.bytes += stamp.len;
             entries.order.insert(generation, canon.clone());
@@ -688,6 +694,9 @@ mod cache_regressions {
 
     #[test]
     fn capacity_evicts_only_the_least_recently_used_script() {
+        use crate::telemetry::Counter::*;
+        let counters = [Script, Hit, Miss, Evict, Stat, Open];
+        let before = counters.map(|c| c.get());
         let dir = tempfile::tempdir().unwrap();
         let cache = ScriptCache::new();
         let load = |n: usize| {
@@ -707,5 +716,8 @@ mod cache_regressions {
         assert_eq!(cache.len(), 4096);
         assert!(Arc::ptr_eq(&first, &load(0)));
         assert!(!Arc::ptr_eq(&second, &load(1)));
+        for (counter, start) in counters.into_iter().zip(before) {
+            assert!(counter.get() > start);
+        }
     }
 }

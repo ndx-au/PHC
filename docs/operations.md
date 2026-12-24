@@ -103,6 +103,23 @@ reserve PHP capacity or validate external dependencies.
 duration histograms, PHP failures/panics, queue/thread utilization, cache entries,
 idle PostgreSQL connections, concurrency and rate rejections, body/queue/execution
 stage totals and counts, timeouts/cancellations, and session-write/PG-reset failures.
+
+`phc_script_compiles_total` counts program parse attempts. Compare this with
+`phc_function_compile_attempts_total` to see repeated function lowering on warm requests.
+`phc_script_cache_total` separates hits, misses and capacity evictions.
+`phc_sandbox_fs_ops_total` counts sandbox open and metadata operations, including
+descriptor checks during script loading. `phc_lock_wait_seconds_total` measures time
+acquiring script cache and sandbox root locks. These counters span the process and
+include deltas from supervised workers when their result frames arrive.
+With outbound NDX configured, `phc_ndx_stage_seconds` records connect and handshake,
+identity exchange, call through response body receipt, and decode as separate histograms.
+Interrupted stages include time until cancellation.
+
+For a native CPU baseline, compile `scripts/bench-cpu-control.rs` with
+`rustc -O --edition 2024` and run the binary with the same CPU affinity as the server.
+Pass thread counts as positional arguments, for example `2 4 8 16`.
+Compare iterations per second per thread at each width.
+
 Set `server.request_log = true` for JSON request-completion records (request ID,
 status and elapsed time). Early admission rejections are represented by counters. Metrics have no URL,
 session, user or database labels. Request IDs are generated unless a trusted proxy
@@ -164,8 +181,8 @@ database commit or file write can already be visible when the client receives
 an error. Frontend metrics cover admission and queue usage. The protected scrape
 also reports each worker slot's cgroup memory use, peak, configured limit,
 OOM kill count, population, and successful replacement count. Slot labels
-remain stable when a worker is replaced. Child-local cache and database
-pool metrics are unavailable in this pilot.
+remain stable when a worker is replaced. Child-local cache occupancy and database
+pool gauges are unavailable in this pilot.
 
 Run the disposable HTTP timeout, FastCGI routing, and kernel OOM test from the repository root.
 

@@ -532,6 +532,22 @@ catch (PhcNdxException $e) {echo json_encode([$e->getCategory(),$e->isAmbiguous(
             );
             let response = get(&app, "/_phc/metrics").await;
             let metrics = String::from_utf8_lossy(&response.body);
+            if category.is_empty() {
+                for line in metrics.lines().filter(|line| {
+                    line.starts_with("phc_ndx_stage_seconds_sum")
+                        || line.starts_with("phc_ndx_stage_seconds_count")
+                }) {
+                    println!("{line}");
+                }
+                for stage in ["connect", "identity", "call", "decode"] {
+                    assert!(
+                        metrics.contains(&format!(
+                            r#"phc_ndx_stage_seconds_count{{stage="{stage}"}} 1"#
+                        )),
+                        "{metrics}"
+                    );
+                }
+            }
             let labels = r#"operation="change",direction="outbound",class="C2""#;
             for (metric, value) in [
                 ("calls_total", 1),
