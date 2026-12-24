@@ -70,15 +70,22 @@ impl Execution {
         Ok(Self::Threads(engine))
     }
 
-    fn run(&self, _index: usize, job: PhpJob) -> Result<PhpResult, ExecutionError> {
+    fn run(
+        &self,
+        runtime: &mut crate::pool::WorkerRuntime,
+        job: PhpJob,
+    ) -> Result<PhpResult, ExecutionError> {
         match self {
-            Self::Threads(engine) => Ok(engine.execute(job)),
+            Self::Threads(engine) => Ok(engine.execute_cached(
+                job,
+                runtime.cache.get_or_insert_with(|| engine.cache.clone()),
+            )),
             #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Self::Supervised {
                 workers, stopping, ..
             } => {
                 use crate::supervised::Failure;
-                workers[_index]
+                workers[runtime.index]
                     .lock()
                     .map_err(|_| ExecutionError::Worker)?
                     .execute(job, stopping)
@@ -645,12 +652,12 @@ impl App {
         let metrics = Arc::clone(&self.metrics);
         let result = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
-            self.pool.run_indexed(move |index| {
+            self.pool.run_indexed(move |runtime| {
                 let _uploads = uploads;
                 let _admission = admission;
                 metrics.observe_stage(1, queued_at);
                 let _execution_timer = metrics.timer(2);
-                execution.run(index, job)
+                execution.run(runtime, job)
             }),
         )
         .await

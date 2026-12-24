@@ -2743,6 +2743,7 @@ name = "phc-server"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crossbeam-queue",
  "futures-util",
  "hex",
  "http-body-util",

@@ -205,9 +205,9 @@ impl Engine {
         self.warm.is_some()
     }
 
-    fn base_isolate(&self, https: bool) -> RequestIsolate {
+    fn base_isolate(&self, https: bool, cache: &ScriptCache) -> RequestIsolate {
         let cfg = &self.cfg;
-        let mut iso = RequestIsolate::new(Arc::clone(&self.registry), self.cache.clone());
+        let mut iso = RequestIsolate::new(Arc::clone(&self.registry), cache.clone());
         iso.is_cli = false;
         iso.display_errors = false;
         iso.limits.max_ticks = cfg.limits.max_ticks;
@@ -260,7 +260,7 @@ impl Engine {
     }
 
     fn boot_worker(&self) -> Result<WarmState, String> {
-        let mut iso = self.base_isolate(false);
+        let mut iso = self.base_isolate(false, &self.cache);
         iso.capturing_declarations = true;
         iso.limits.deadline = Some(Instant::now() + Duration::from_secs(120));
         let mut files: Vec<PathBuf> = Vec::new();
@@ -482,6 +482,9 @@ impl Engine {
     /// Runs one request to completion. Never panics on PHP errors; the caller still wraps it
     /// in `catch_unwind` so an engine bug only fails this request.
     pub fn execute(&self, job: PhpJob) -> PhpResult {
+        self.execute_cached(job, &self.cache)
+    }
+    pub(crate) fn execute_cached(&self, job: PhpJob, cache: &ScriptCache) -> PhpResult {
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return PhpResult {
                 status: 503,
@@ -509,7 +512,7 @@ impl Engine {
             };
         }
         let (client, https) = effective_client(&self.cfg, &job.head);
-        let mut iso = self.base_isolate(https);
+        let mut iso = self.base_isolate(https, cache);
         iso.limits.deadline = Some(job.deadline);
         iso.limits.cancelled = Arc::clone(&job.cancelled);
         #[cfg(feature = "ndx")]

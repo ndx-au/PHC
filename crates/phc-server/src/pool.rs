@@ -3,13 +3,14 @@
 //! bounded: when every thread is busy and the queue is full, callers get [`PoolError::Busy`]
 //! (HTTP 503) instead of unbounded memory growth.
 
+use crossbeam_queue::ArrayQueue;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 
-type Job = Box<dyn FnOnce(usize) + Send + 'static>;
+type Job = Box<dyn FnOnce(&mut WorkerRuntime) + Send + 'static>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolError {
@@ -18,60 +19,137 @@ pub enum PoolError {
     ShutDown,
 }
 
+const CLOSED: usize = 1 << (usize::BITS - 1);
+
+struct Dispatch {
+    jobs: ArrayQueue<Job>,
+    // High bit closes admission. Low bits count producers still publishing.
+    state: AtomicUsize,
+    busy: AtomicUsize,
+    sleeping: AtomicUsize,
+    lock: Mutex<()>,
+    ready: Condvar,
+    direct: bool,
+    outstanding: AtomicUsize,
+}
+
+impl Dispatch {
+    fn wake(&self, all: bool) {
+        // Pair the empty recheck with publication before sampling sleepers.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) > 0 {
+            let _guard = self.lock.lock().unwrap();
+            if all {
+                self.ready.notify_all()
+            } else {
+                self.ready.notify_one()
+            }
+        }
+    }
+    fn close(&self) {
+        self.state.fetch_or(CLOSED, Ordering::SeqCst);
+        self.wake(true);
+    }
+    fn submit(&self, job: Job) -> Result<(), PoolError> {
+        self.state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                (s < CLOSED).then_some(s + 1)
+            })
+            .map_err(|_| PoolError::ShutDown)?;
+        let reserved = !self.direct
+            || self
+                .outstanding
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < self.jobs.capacity()).then_some(n + 1)
+                })
+                .is_ok();
+        let accepted = reserved && self.jobs.push(job).is_ok();
+        if self.direct && reserved && !accepted {
+            self.outstanding.fetch_sub(1, Ordering::Release);
+        }
+        let last = self.state.fetch_sub(1, Ordering::SeqCst) == CLOSED + 1;
+        if accepted || last {
+            self.wake(last)
+        }
+        accepted.then_some(()).ok_or(PoolError::Busy)
+    }
+    fn worker(&self, index: usize) {
+        let mut runtime = WorkerRuntime { index, cache: None };
+        loop {
+            if let Some(job) = self.jobs.pop() {
+                self.busy.fetch_add(1, Ordering::Relaxed);
+                job(&mut runtime);
+                self.busy.fetch_sub(1, Ordering::Relaxed);
+                if self.direct {
+                    self.outstanding.fetch_sub(1, Ordering::Release);
+                }
+                continue;
+            }
+            let mut guard = self.lock.lock().unwrap();
+            self.sleeping.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            while self.state.load(Ordering::SeqCst) != CLOSED && self.jobs.is_empty() {
+                guard = self.ready.wait(guard).unwrap();
+            }
+            self.sleeping.fetch_sub(1, Ordering::SeqCst);
+            if self.state.load(Ordering::SeqCst) == CLOSED && self.jobs.is_empty() {
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) struct WorkerRuntime {
+    pub index: usize,
+    pub cache: Option<phc_vm::ScriptCache>,
+}
+
 pub struct PhpPool {
-    tx: Mutex<Option<SyncSender<Job>>>,
+    dispatch: Arc<Dispatch>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    busy: Arc<AtomicUsize>,
-    queued: Arc<AtomicUsize>,
     size: usize,
+}
+
+impl Drop for PhpPool {
+    fn drop(&mut self) {
+        self.dispatch.close()
+    }
 }
 
 impl PhpPool {
     pub fn new(workers: usize, queue: usize, stack_mb: usize) -> std::io::Result<Self> {
-        let (tx, rx) = sync_channel::<Job>(queue);
-        let rx = Arc::new(Mutex::new(rx));
-        let busy = Arc::new(AtomicUsize::new(0));
-        let queued = Arc::new(AtomicUsize::new(0));
-        let mut threads = Vec::with_capacity(workers);
-        for i in 0..workers.max(1) {
-            let rx = Arc::clone(&rx);
-            let busy = Arc::clone(&busy);
-            let queued = Arc::clone(&queued);
+        let size = workers.max(1);
+        let pool = Self {
+            dispatch: Arc::new(Dispatch {
+                jobs: ArrayQueue::new(if queue == 0 { size } else { queue }),
+                state: 0.into(),
+                busy: 0.into(),
+                sleeping: 0.into(),
+                lock: Mutex::new(()),
+                ready: Condvar::new(),
+                direct: queue == 0,
+                outstanding: 0.into(),
+            }),
+            threads: Mutex::new(Vec::with_capacity(size)),
+            size,
+        };
+        for index in 0..size {
+            let dispatch = pool.dispatch.clone();
             let handle = std::thread::Builder::new()
-                .name(format!("phc-php-{i}"))
+                .name(format!("phc-php-{index}"))
                 .stack_size(stack_mb.max(2) * 1024 * 1024)
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let Ok(guard) = rx.lock() else { return };
-                            match guard.recv() {
-                                Ok(job) => job,
-                                Err(_) => return,
-                            }
-                        };
-                        queued.fetch_sub(1, Ordering::Relaxed);
-                        busy.fetch_add(1, Ordering::Relaxed);
-                        job(i);
-                        busy.fetch_sub(1, Ordering::Relaxed);
-                    }
-                })?;
-            threads.push(handle);
+                .spawn(move || dispatch.worker(index))?;
+            pool.threads.lock().unwrap().push(handle);
         }
-        Ok(Self {
-            tx: Mutex::new(Some(tx)),
-            threads: Mutex::new(threads),
-            busy,
-            queued,
-            size: workers.max(1),
-        })
+        Ok(pool)
     }
 
     pub fn busy(&self) -> usize {
-        self.busy.load(Ordering::Relaxed)
+        self.dispatch.busy.load(Ordering::Relaxed)
     }
 
     pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::Relaxed)
+        self.dispatch.jobs.len()
     }
 
     pub fn size(&self) -> usize {
@@ -89,31 +167,14 @@ impl PhpPool {
     pub(crate) async fn run_indexed<T, F>(&self, f: F) -> Result<T, PoolError>
     where
         T: Send + 'static,
-        F: FnOnce(usize) -> T + Send + 'static,
+        F: FnOnce(&mut WorkerRuntime) -> T + Send + 'static,
     {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |index| {
             let result = catch_unwind(AssertUnwindSafe(|| f(index)));
             let _ = done_tx.send(result);
         });
-        {
-            let guard = self.tx.lock().map_err(|_| PoolError::ShutDown)?;
-            let Some(tx) = guard.as_ref() else {
-                return Err(PoolError::ShutDown);
-            };
-            self.queued.fetch_add(1, Ordering::Relaxed);
-            match tx.try_send(job) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.queued.fetch_sub(1, Ordering::Relaxed);
-                    return Err(PoolError::Busy);
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.queued.fetch_sub(1, Ordering::Relaxed);
-                    return Err(PoolError::ShutDown);
-                }
-            }
-        }
+        self.dispatch.submit(job)?;
         match done_rx.await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(_)) | Err(_) => Err(PoolError::Panicked),
@@ -122,10 +183,7 @@ impl PhpPool {
 
     /// Stops accepting work and waits for queued and in-flight jobs to finish.
     pub fn shutdown(&self) -> Result<(), String> {
-        self.tx
-            .lock()
-            .map_err(|_| "PHP queue lock poisoned")?
-            .take();
+        self.dispatch.close();
         let threads = self
             .threads
             .lock()
@@ -145,6 +203,46 @@ impl PhpPool {
 pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sixteen_workers_drain_every_accepted_job() {
+        let pool = Arc::new(PhpPool::new(16, 256, 2).unwrap());
+        let gate = Arc::new(std::sync::Barrier::new(17));
+        let mut jobs = Vec::new();
+        for id in 0..272 {
+            let p = pool.clone();
+            let gate = gate.clone();
+            jobs.push(tokio::spawn(async move {
+                p.run(move || {
+                    if id < 16 {
+                        gate.wait();
+                    }
+                    id
+                })
+                .await
+            }));
+            if id == 15 {
+                while pool.busy() < 16 {
+                    tokio::task::yield_now().await
+                }
+            }
+        }
+        while pool.queued() < 256 {
+            tokio::task::yield_now().await
+        }
+        assert_eq!(pool.run(|| ()).await, Err(PoolError::Busy));
+        let p = pool.clone();
+        let drain = tokio::task::spawn_blocking(move || p.shutdown());
+        while pool.dispatch.state.load(Ordering::Acquire) & CLOSED == 0 {
+            tokio::task::yield_now().await
+        }
+        assert_eq!(pool.run(|| ()).await, Err(PoolError::ShutDown));
+        gate.wait();
+        drain.await.unwrap().unwrap();
+        for (id, job) in jobs.into_iter().enumerate() {
+            assert_eq!(job.await.unwrap(), Ok(id));
+        }
+        assert_eq!((pool.busy(), pool.queued()), (0, 0));
+    }
 
     #[tokio::test]
     async fn bounded_queue_rejects_and_panics_are_contained() {
