@@ -48,6 +48,17 @@ enum ExecutionError {
     Thread(PoolError),
 }
 
+// Supervised pool threads only forward IPC. The child owns the PHP stack.
+const SUPERVISED_PARENT_STACK_MB: usize = 2;
+
+fn pool_stack_mb(server: &crate::config::ServerSection) -> usize {
+    if server.is_supervised() {
+        SUPERVISED_PARENT_STACK_MB
+    } else {
+        server.php_stack_mb
+    }
+}
+
 impl Execution {
     fn new(engine: Arc<Engine>) -> Result<Self, String> {
         #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
@@ -229,7 +240,7 @@ impl App {
         let pool = PhpPool::new(
             cfg.server.workers,
             cfg.server.queue,
-            cfg.server.php_stack_mb,
+            pool_stack_mb(&cfg.server),
         )
         .map_err(|e| format!("cannot start PHP threads: {e}"))?;
         let ingress = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_in_flight));
@@ -713,6 +724,20 @@ impl App {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+    #[test]
+    fn only_php_threads_reserve_the_configured_stack() {
+        let mut server = crate::config::ServerSection {
+            php_stack_mb: 48,
+            ..Default::default()
+        };
+        assert_eq!(pool_stack_mb(&server), 48);
+        server.supervised = true;
+        assert_eq!(pool_stack_mb(&server), 2);
+        server.supervised = false;
+        server.supervised_cgroup = Some("workers".into());
+        assert_eq!(pool_stack_mb(&server), 2);
+    }
+
     #[test]
     fn held_ingress_leases_charge_exact_bytes_and_release_once() {
         let buffers = Arc::new(AtomicU64::new(64 << 20));
