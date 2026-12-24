@@ -67,7 +67,10 @@ impl RequestIsolate {
         name.to_string()
     }
     pub(crate) fn property_storage_key(&self, id: ObjectId, name: &str) -> String {
-        if name.starts_with('\0') {
+        if name.starts_with('\0')
+            || (self.frame().class.is_none()
+                && self.arena.get(id).is_some_and(|o| o.is_plain_key(name)))
+        {
             return name.to_string();
         }
         match self.instance_property_contract(id, name, true) {
@@ -91,20 +94,41 @@ impl RequestIsolate {
         self.arena
             .get(id)
             .into_iter()
-            .flat_map(|o| o.properties.keys())
+            .flat_map(|o| o.slots().map(|(k, _)| k))
             .map(move |k| (k, self.stored_property_value(id, k)))
     }
-    fn stored_property_value(&self, id: ObjectId, key: &str) -> PhpValue {
-        if let Some(reference) = self.property_refs.get(&(id, key.to_string())) {
+    pub(crate) fn debug_property_name(&self, id: ObjectId, key: &str, dump: bool) -> String {
+        use phc_syntax::Visibility::*;
+        let name = Self::property_display_name(key);
+        let label = if dump {
+            format!("\"{name}\"")
+        } else {
+            name.to_string()
+        };
+        match self.instance_property_contract(id, key, false) {
+            Some((owner, p, _)) if p.visibility == Private => {
+                let owner = self.class_display_name(&owner);
+                if dump {
+                    format!("{label}:\"{owner}\":private")
+                } else {
+                    format!("{label}:{owner}:private")
+                }
+            }
+            Some((_, p, _)) if p.visibility == Protected => format!("{label}:protected"),
+            _ => label,
+        }
+    }
+    pub(crate) fn stored_property_value(&self, id: ObjectId, key: &str) -> PhpValue {
+        if let Some(reference) = self.arena.get(id).and_then(|o| o.reference(key)) {
             return self
                 .refs
-                .get(*reference)
+                .get(reference)
                 .map(|v| self.reference_snapshot(v))
                 .unwrap_or_default();
         }
         self.arena
             .get(id)
-            .and_then(|o| o.properties.get(key))
+            .and_then(|o| o.value(key))
             .map(|v| self.reference_snapshot(v))
             .unwrap_or_default()
     }
@@ -113,8 +137,8 @@ impl RequestIsolate {
             .get(id)
             .map(|object| {
                 object
-                    .properties
-                    .keys()
+                    .slots()
+                    .map(|(k, _)| k)
                     .filter(
                         |key| match self.instance_property_contract(id, key, false) {
                             Some((owner, p, _)) => self.property_visible(&owner, p.visibility),
@@ -128,7 +152,7 @@ impl RequestIsolate {
     }
     /// Borrow a public property name only until its value is ready to encode.
     pub fn public_property_at(&self, id: ObjectId, index: usize) -> Option<(&str, PhpValue)> {
-        let (key, _) = self.arena.get(id)?.properties.get_index(index)?;
+        let key = self.arena.get(id)?.key_at(index)?;
         let visible = match self.instance_property_contract(id, key, false) {
             Some((_, p, _)) => p.visibility == Visibility::Public,
             None => !key.starts_with('\0'),
@@ -145,7 +169,7 @@ impl RequestIsolate {
     pub fn object_properties(&self, id: ObjectId, public_only: bool) -> IndexMap<String, PhpValue> {
         let mut out = IndexMap::new();
         if let Some(object) = self.arena.get(id) {
-            for key in object.properties.keys() {
+            for key in object.slots().map(|(k, _)| k) {
                 let visible = match self.instance_property_contract(id, key, false) {
                     Some((owner, p, _)) => {
                         if public_only {
@@ -170,7 +194,7 @@ impl RequestIsolate {
     pub fn wire_object_properties(&self, id: ObjectId) -> IndexMap<String, PhpValue> {
         let mut out = IndexMap::new();
         if let Some(object) = self.arena.get(id) {
-            for key in object.properties.keys() {
+            for key in object.slots().map(|(k, _)| k) {
                 let name = match self.instance_property_contract(id, key, false) {
                     Some((owner, p, _)) => match p.visibility {
                         Visibility::Private => self.property_key_for_owner(&owner, &p.name),
@@ -183,6 +207,29 @@ impl RequestIsolate {
             }
         }
         out
+    }
+    /// PHP preserves reference cells across object projections.
+    pub(crate) fn property_array(&mut self, id: ObjectId, wire: bool) -> phc_value::PhpArray {
+        let properties = if wire {
+            self.wire_object_properties(id)
+        } else {
+            self.object_properties(id, false)
+        };
+        let mut array = phc_value::PhpArray::with_capacity(properties.len());
+        for (key, value) in properties {
+            let storage = if wire {
+                key.strip_prefix("\0*\0").unwrap_or(&key).to_owned()
+            } else {
+                self.property_storage_key(id, &key)
+            };
+            let key = phc_value::ArrayKey::from(key);
+            array.insert(key.clone(), value);
+            if let Some(r) = self.arena.get(id).and_then(|o| o.reference(&storage)) {
+                array.bind_reference(key, r);
+                self.has_container_refs = true;
+            }
+        }
+        array
     }
     pub(crate) fn hydrated_property_key(&self, id: ObjectId, name: &str) -> String {
         if let Some((owner, field)) = name.strip_prefix('\0').and_then(|n| n.split_once('\0')) {

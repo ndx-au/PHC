@@ -340,11 +340,10 @@ impl RequestIsolate {
                 match (self.arena.get(*x), self.arena.get(*y)) {
                     (Some(ox), Some(oy)) => {
                         ox.class_name == oy.class_name
-                            && ox.properties.len() == oy.properties.len()
-                            && ox.properties.iter().all(|(k, v)| {
-                                oy.properties
-                                    .get(k)
-                                    .is_some_and(|w| self.loose_equals(v, w))
+                            && ox.property_count() == oy.property_count()
+                            && self.iter_properties(*x).all(|(k, v)| {
+                                oy.has_property(k)
+                                    && self.loose_equals(&v, &self.stored_property_value(*y, k))
                             })
                     }
                     _ => false,
@@ -415,10 +414,11 @@ impl RequestIsolate {
                 }
                 match (self.arena.get(*x), self.arena.get(*y)) {
                     (Some(ox), Some(oy)) if x != y && ox.class_name == oy.class_name => {
-                        for (k, v) in &ox.properties {
-                            match oy.properties.get(k) {
-                                Some(w) => {
-                                    let c = self.compare_values(v, w);
+                        for (k, v) in self.iter_properties(*x) {
+                            match oy.slot(k) {
+                                Some(_) => {
+                                    let c =
+                                        self.compare_values(&v, &self.stored_property_value(*y, k));
                                     if c != Ordering::Equal {
                                         return c;
                                     }
@@ -440,7 +440,7 @@ impl RequestIsolate {
     /// instant regardless of class or time zone.
     fn instant_key(&self, id: phc_value::ObjectId) -> Option<(i64, i64)> {
         let o = self.arena.get(id)?;
-        match (o.properties.get("\0ts"), o.properties.get("\0us")) {
+        match (o.value("\0ts"), o.value("\0us")) {
             (Some(PhpValue::Int(ts)), Some(us)) => Some((*ts, us.to_int())),
             _ => None,
         }

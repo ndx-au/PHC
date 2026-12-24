@@ -117,9 +117,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
             .iter()
             .find(|(_, o)| {
                 o.class_name.eq_ignore_ascii_case("WeakReference")
-                    && o.properties
-                        .get(TARGET)
-                        .is_some_and(|v| v.strict_eq(&target))
+                    && o.value(TARGET).is_some_and(|v| v.strict_eq(&target))
             })
             .map(|(id, _)| id);
         if let Some(id) = existing {

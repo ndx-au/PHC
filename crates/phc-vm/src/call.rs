@@ -1549,7 +1549,14 @@ impl RequestIsolate {
         class_lower: &str,
         method_lower: &str,
     ) -> Option<(MethodRef, String)> {
-        let mut current = Some(class_lower.trim_start_matches('\\').to_string());
+        let start = class_lower.trim_start_matches('\\');
+        let mut current = Some(
+            self.class_def(start)
+                .and_then(|d| d.layout.as_ref())
+                .and_then(|l| l.methods.get(method_lower))
+                .map_or(start, String::as_str)
+                .to_string(),
+        );
         let mut guard = 0;
         while let Some(c) = current {
             guard += 1;
@@ -1803,101 +1810,57 @@ impl RequestIsolate {
         Err(self.throw_error("Error", &format!("Undefined constant {cname}::{name}")))
     }
 
-    fn class_defaults(
-        &mut self,
-        class_lower: &str,
-    ) -> Result<IndexMap<String, PhpValue>, VmSignal> {
-        let mut chain = Vec::new();
-        let mut current = Some(class_lower.to_string());
-        while let Some(c) = current {
-            if chain.len() > 64 {
-                break;
-            }
-            let Some(def) = self.class_def(&c) else {
-                break;
-            };
-            current = def.parent.as_ref().map(|p| p.to_ascii_lowercase());
-            chain.push(c);
-        }
-        let mut defaults = IndexMap::new();
-        for c in chain.iter().rev() {
-            let Some(def) = self.class_def(c) else {
-                continue;
-            };
-            let props: Vec<_> = def
-                .properties
-                .values()
-                .map(|p| {
-                    (
-                        p.clone(),
-                        def.property_contexts
-                            .get(&p.name)
-                            .cloned()
-                            .unwrap_or_else(|| Arc::clone(&def.ctx)),
-                    )
-                })
-                .collect();
-            let owner = def.name.clone();
-            for (p, ctx) in props {
-                if p.is_static {
-                    continue;
-                }
-                let key = if p.visibility == phc_syntax::Visibility::Private {
-                    format!("\0{owner}\0{}", p.name)
-                } else {
-                    p.name.clone()
-                };
-                match &p.default {
-                    Some(e) => {
-                        let v = self.eval_in_class_context(e, &owner, &ctx)?;
-                        defaults.insert(key.clone(), v);
-                    }
-                    None if p.type_hint.is_none() => {
-                        defaults.insert(key, PhpValue::Null);
-                    }
-                    None => {}
-                }
-            }
-        }
-        Ok(defaults)
-    }
-
-    /// Allocates an object with declared property defaults, without running its constructor.
+    /// Allocate declared slots from the request's evaluated defaults.
     pub fn create_object(&mut self, class_lower: &str) -> Result<ObjectId, VmSignal> {
-        // An instance owns its property map. Reuse the resolved layout and
-        // Throwable ancestry without repeating class hierarchy searches.
-        let (name, defaults, throwable) = if let Some(def) = self.class_def(class_lower)
-            && let Some(defaults) = &def.resolved_defaults
-        {
-            (def.name.clone(), defaults.clone(), def.defaults_throwable)
+        use crate::arena::{PropertyValue, VarSlot};
+        let class = self.canonical_class_key(class_lower);
+        let layout = self.class_def(&class).and_then(|d| d.layout.clone());
+        let throwable = layout
+            .as_ref()
+            .map_or_else(|| self.instance_of(&class, "throwable"), |l| l.throwable);
+        let mut obj = if let Some(layout) = layout {
+            let fixed = if let Some(defaults) = self
+                .classes
+                .get(&class)
+                .and_then(|d| d.resolved_defaults.as_ref())
+            {
+                defaults.clone()
+            } else {
+                let mut values = Vec::with_capacity(layout.properties.len());
+                for p in &layout.properties {
+                    let v = match &p.decl.default {
+                        Some(e) => self.eval_in_class_context(e, &p.owner, &p.ctx)?,
+                        None if p.decl.type_hint.is_some() => {
+                            values.push(PropertyValue::Uninitialized);
+                            continue;
+                        }
+                        None => PhpValue::Null,
+                    };
+                    values.push(PropertyValue::Present(VarSlot::Value(v)));
+                }
+                let defaults = values.into_boxed_slice();
+                if let Some(state) = self.classes.get_mut(&class) {
+                    state.resolved_defaults = Some(defaults.clone());
+                }
+                defaults
+            };
+            PhpObject::linked(layout, fixed)
         } else {
-            let defaults = self.class_defaults(class_lower)?;
-            let throwable = self.instance_of(class_lower, "throwable");
-            if let Some(def) = self.classes.get_mut(class_lower) {
-                def.defaults_throwable = throwable;
-                def.resolved_defaults = Some(defaults.clone());
-            }
-            (self.class_display_name(class_lower), defaults, throwable)
+            PhpObject::new(self.class_display_name(&class))
         };
-        let mut obj = PhpObject::new(name);
-        obj.properties = defaults;
         if throwable {
-            obj.properties
-                .insert("trace".into(), self.exception_trace());
-            let file = self.current_file();
-            obj.properties
-                .entry("message".into())
-                .or_insert_with(|| PhpValue::from_string(""));
-            obj.properties
-                .entry("code".into())
-                .or_insert(PhpValue::Int(0));
-            obj.properties
-                .insert("file".into(), PhpValue::from_string(file));
-            obj.properties
-                .insert("line".into(), PhpValue::Int(i64::from(self.current_line)));
-            obj.properties
-                .entry("previous".into())
-                .or_insert(PhpValue::Null);
+            obj.initialize_property("trace".into(), self.exception_trace());
+            for (key, value) in [
+                ("message", PhpValue::from_string("")),
+                ("code", PhpValue::Int(0)),
+                ("previous", PhpValue::Null),
+            ] {
+                if !obj.has_property(key) {
+                    obj.initialize_property(key.into(), value);
+                }
+            }
+            obj.initialize_property("file".into(), PhpValue::from_string(self.current_file()));
+            obj.initialize_property("line".into(), PhpValue::Int(i64::from(self.current_line)));
         }
         self.gc_alloc_count = self.gc_alloc_count.saturating_add(1);
         Ok(self.arena.insert(obj))
@@ -1963,6 +1926,13 @@ impl RequestIsolate {
             _ => 16,
         };
         let key = self.property_storage_key(id, name);
+        if let Some(r) = self.arena.get(id).and_then(|o| o.reference(&key))
+            && let Some(cell) = self.refs.get_mut(r)
+        {
+            *cell = value;
+            self.record_alloc(alloc);
+            return;
+        }
         let inserted_new = if let Some(o) = self.arena.get_mut(id) {
             o.initialize_property(key, value)
         } else {

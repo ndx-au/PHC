@@ -124,7 +124,7 @@ impl IntegerLeaf {
         {
             return None;
         }
-        let PhpValue::Int(slot) = object.properties.get_mut(&self.key)? else {
+        let PhpValue::Int(slot) = object.value_mut(&self.key)? else {
             return None;
         };
         let mut field = *slot;
@@ -183,10 +183,7 @@ impl LeafCache {
         name: &str,
         args: &[PhpValue],
     ) -> Option<i64> {
-        if !iso.property_refs.is_empty()
-            || iso.frames.len() >= iso.limits.max_call_depth
-            || iso.limits.stack_exhausted()
-        {
+        if iso.frames.len() >= iso.limits.max_call_depth || iso.limits.stack_exhausted() {
             return None;
         }
         let obj = iso.arena.get_mut(id)?;

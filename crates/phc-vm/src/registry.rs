@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 #[derive(Debug, Clone, Default)]
 pub struct FileCtx {
     pub(crate) unit: Arc<crate::symbols::Unit>,
+    pub(crate) links: std::sync::Weak<crate::layout::Links>,
     pub eval_source: bool,
     pub file_path: Option<PathBuf>,
     pub namespace: Option<String>,
@@ -213,13 +214,16 @@ pub struct ClassConstantMetadata {
     pub is_enum_case: bool,
 }
 
+pub type ClassDef = ClassState;
 #[derive(Clone)]
-pub struct ClassDef {
+pub struct ClassState {
+    pub layout: Option<Arc<crate::layout::ClassLayout>>,
+    /// Written values and references. Declaration defaults remain available to reflection.
+    pub(crate) static_slots: IndexMap<String, crate::VarSlot>,
     pub(crate) template: Arc<ClassTemplate>,
     pub constants: IndexMap<String, PhpValue>,
     pub static_properties: IndexMap<String, PhpValue>,
-    pub(crate) defaults_throwable: bool,
-    pub resolved_defaults: Option<IndexMap<String, PhpValue>>,
+    pub(crate) resolved_defaults: Option<Box<[crate::arena::PropertyValue]>>,
 }
 impl std::ops::Deref for ClassDef {
     type Target = ClassTemplate;
@@ -274,7 +278,8 @@ impl ClassDef {
         Self {
             constants: IndexMap::new(),
             static_properties: IndexMap::new(),
-            defaults_throwable: false,
+            layout: None,
+            static_slots: Default::default(),
             resolved_defaults: None,
             template: Arc::new(ClassTemplate {
                 identity: crate::symbols::ClassId::fresh(),
@@ -483,6 +488,7 @@ struct CachedScript {
     recent_source: Option<Arc<str>>,
     settled: std::sync::atomic::AtomicBool,
     script: Script,
+    _links: Arc<crate::layout::Links>,
     last_used: AtomicU64,
     valid_until: AtomicU64,
 }
@@ -757,13 +763,15 @@ impl ScriptCache {
             parse_php_source(&source, Some(canon.clone()))
                 .map_err(|e| error(format!("{e} in {}", canon.display())))?,
         );
-        let ctx = Arc::new(crate::eval::scan_file_ctx(
+        let mut ctx = crate::eval::scan_file_ctx(
             &program.statements,
             program.file_path.clone(),
             program.strict_types,
             None,
-        ));
-        let script = (program, ctx);
+        );
+        let links = Arc::new(crate::layout::Links::default());
+        ctx.links = Arc::downgrade(&links);
+        let script = (program, Arc::new(ctx));
         if !upload {
             c.publish(
                 key,
@@ -772,6 +780,7 @@ impl ScriptCache {
                     recent_source: stamp.recent().then(|| Arc::from(source)),
                     stamp,
                     script: script.clone(),
+                    _links: links,
                     last_used: c.now().into(),
                     valid_until: until.into(),
                 },

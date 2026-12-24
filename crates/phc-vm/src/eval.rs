@@ -137,9 +137,7 @@ pub struct RequestIsolate {
     pub arena: ObjectArena,
     pub closures: ClosureArena,
     pub refs: RefArena,
-    pub(crate) property_refs: FxHashMap<(ObjectId, String), RefId>,
-    pub(crate) static_props: FxHashMap<String, IndexMap<String, PhpValue>>,
-    pub(crate) static_refs: FxHashMap<(String, String), RefId>,
+    pub(crate) native_static_slots: FxHashMap<String, IndexMap<String, VarSlot>>,
     pub(crate) global_refs: FxHashMap<String, RefId>,
     pub(crate) reference_constraints: FxHashMap<RefId, Vec<LBase>>,
     pub(crate) argument_paths: Option<Vec<crate::references::ArgumentPath>>,
@@ -255,10 +253,28 @@ impl RequestIsolate {
             .get(key)
             .or_else(|| self.extensions.classes.get(key))
     }
-    pub(crate) fn static_value(&self, owner: &str, prop: &str) -> Option<&PhpValue> {
-        self.static_props
+    pub(crate) fn static_slot(&self, owner: &str, prop: &str) -> Option<&VarSlot> {
+        self.classes
             .get(owner)
-            .and_then(|values| values.get(prop))
+            .map(|c| &c.static_slots)
+            .or_else(|| self.native_static_slots.get(owner))?
+            .get(prop)
+    }
+    pub(crate) fn static_slots_mut(&mut self, owner: &str) -> &mut IndexMap<String, VarSlot> {
+        if let Some(c) = self.classes.get_mut(owner) {
+            &mut c.static_slots
+        } else {
+            self.native_static_slots
+                .entry(owner.to_string())
+                .or_default()
+        }
+    }
+    pub(crate) fn static_value(&self, owner: &str, prop: &str) -> Option<&PhpValue> {
+        self.static_slot(owner, prop)
+            .and_then(|slot| match slot {
+                VarSlot::Value(v) => Some(v),
+                VarSlot::Ref(id) => self.refs.get(*id),
+            })
             .or_else(|| self.class_def(owner)?.static_properties.get(prop))
     }
 
@@ -268,9 +284,7 @@ impl RequestIsolate {
             arena: ObjectArena::default(),
             closures: ClosureArena::with_key(),
             refs: RefArena::with_key(),
-            property_refs: Default::default(),
-            static_props: Default::default(),
-            static_refs: Default::default(),
+            native_static_slots: Default::default(),
             global_refs: Default::default(),
             reference_constraints: Default::default(),
             argument_paths: None,
@@ -608,12 +622,14 @@ impl RequestIsolate {
                         .get(prop)
                         .cloned()
                         .unwrap_or(PhpValue::Null);
-                    Ok(self
-                        .static_props
-                        .entry(owner.clone())
-                        .or_default()
+                    match self
+                        .static_slots_mut(owner)
                         .entry(prop.clone())
-                        .or_insert(initial))
+                        .or_insert(VarSlot::Value(initial))
+                    {
+                        VarSlot::Value(v) => Ok(v),
+                        VarSlot::Ref(_) => Err("unresolved static reference".into()),
+                    }
                 } else {
                     Err(format!(
                         "Access to undeclared static property {owner}::${prop}"
@@ -623,7 +639,7 @@ impl RequestIsolate {
             LBase::Prop(id, prop) => self
                 .arena
                 .get_mut(*id)
-                .map(|o| o.properties.entry(prop.clone()).or_insert(PhpValue::Null))
+                .and_then(|o| o.ensure_value(prop))
                 .ok_or_else(|| "object no longer exists".to_string()),
         }
     }
@@ -674,7 +690,7 @@ impl RequestIsolate {
                 }
             }
             LBase::StaticProp(owner, prop) => self.static_value(owner, prop)?.clone(),
-            LBase::Prop(id, prop) => self.arena.get(*id)?.properties.get(prop)?.clone(),
+            LBase::Prop(id, prop) => self.arena.get(*id)?.value(prop)?.clone(),
         };
         for dim in &path.dims {
             let key = dim.as_ref()?;
@@ -832,21 +848,36 @@ impl RequestIsolate {
 
         let result = self.lvalue_mut(path).map(|slot| *slot = value);
         result.map_err(|m| self.throw_error("Error", &m))?;
-        if path.dims.is_empty()
-            && let LBase::Prop(id, name) = &path.base
-            && let Some(object) = self.arena.get_mut(*id)
-        {
-            object.clear_unset(name);
-        }
-        if let LBase::Reference(id) = normalized.base {
-            self.mirror_property_reference(id);
-        }
         Ok(())
     }
 
     pub fn unset_path(&mut self, path: &LPath) -> Result<(), VmSignal> {
         let canonical = self.property_path(path);
         let path = &canonical;
+        if let LBase::Prop(id, key) = &path.base
+            && path.dims.is_empty()
+        {
+            let overloaded = match self.property_contract(&path.base) {
+                Some((owner, p, _)) => !self.property_visible(&owner, p.visibility),
+                None => self.arena.get(*id).is_some_and(|o| !o.has_property(key)),
+            };
+            let name = Self::property_display_name(key);
+            if overloaded
+                && self
+                    .find_method(&self.object_class_lower(*id), "__unset")
+                    .is_some()
+                && self
+                    .arena
+                    .get_mut(*id)
+                    .is_some_and(|o| o.enter_magic(crate::arena::Magic::Unset, name.into()))
+            {
+                let result = self.call_method(*id, "__unset", vec![PhpValue::from_string(name)]);
+                if let Some(o) = self.arena.get_mut(*id) {
+                    o.leave_magic(crate::arena::Magic::Unset, name);
+                }
+                return result.map(|_| ());
+            }
+        }
         self.property_access(&path.base)?;
         if let Some((owner, p, _)) = self.property_contract(&path.base)
             && p.is_readonly
@@ -876,13 +907,8 @@ impl RequestIsolate {
                 }
                 LBase::Prop(id, prop) => {
                     self.detach_property_constraint(&path.base);
-                    self.property_refs.remove(&(*id, prop.clone()));
-                    let declared = self.property_contract(&path.base).is_some();
                     if let Some(o) = self.arena.get_mut(*id) {
-                        o.properties.shift_remove(prop);
-                        if declared {
-                            o.mark_unset(prop.clone());
-                        }
+                        o.remove_property(prop);
                     }
                 }
                 LBase::StaticProp(..) => {
@@ -1049,16 +1075,12 @@ impl RequestIsolate {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "Error".to_string());
         let mut obj = PhpObject::new(class_name);
-        obj.properties
-            .insert("message".into(), PhpValue::from_string(message));
-        obj.properties.insert("code".into(), PhpValue::Int(code));
-        obj.properties
-            .insert("file".into(), PhpValue::from_string(self.current_file()));
-        obj.properties
-            .insert("line".into(), PhpValue::Int(i64::from(self.current_line)));
-        obj.properties.insert("previous".into(), PhpValue::Null);
-        obj.properties
-            .insert("trace".into(), self.exception_trace());
+        obj.initialize_property("message".into(), PhpValue::from_string(message));
+        obj.initialize_property("code".into(), PhpValue::Int(code));
+        obj.initialize_property("file".into(), PhpValue::from_string(self.current_file()));
+        obj.initialize_property("line".into(), PhpValue::Int(i64::from(self.current_line)));
+        obj.initialize_property("previous".into(), PhpValue::Null);
+        obj.initialize_property("trace".into(), self.exception_trace());
         self.arena.insert(obj)
     }
 
@@ -1272,10 +1294,12 @@ impl RequestIsolate {
             + self.diagnostics.iter().map(String::len).sum::<usize>();
         let mut pending: Vec<&PhpValue> = Vec::new();
         for o in self.arena.values() {
-            total +=
-                std::mem::size_of::<PhpObject>() + o.class_name.len() + o.property_count() * 48;
-            total += o.extras_bytes();
-            pending.extend(o.properties.values());
+            total += std::mem::size_of::<PhpObject>() + o.class_name.len();
+            total += o.storage_bytes();
+            pending.extend(o.slots().filter_map(|(_, slot)| match slot {
+                VarSlot::Value(v) => Some(v),
+                _ => None,
+            }));
         }
         for slot in self.frames.iter().flat_map(|f| f.vars.values()) {
             match slot {
@@ -1640,8 +1664,7 @@ impl RequestIsolate {
             return "unknown exception".to_string();
         };
         let msg = obj
-            .properties
-            .get("message")
+            .value("message")
             .map(PhpValue::to_php_string)
             .unwrap_or_default();
         let (file, line) = self.exception_location(id);
@@ -1653,14 +1676,10 @@ impl RequestIsolate {
             return (String::new(), 0);
         };
         (
-            obj.properties
-                .get("file")
+            obj.value("file")
                 .map(PhpValue::to_php_string)
                 .unwrap_or_default(),
-            obj.properties
-                .get("line")
-                .map(PhpValue::to_int)
-                .unwrap_or(0),
+            obj.value("line").map(PhpValue::to_int).unwrap_or(0),
         )
     }
 
@@ -1680,6 +1699,7 @@ pub fn scan_file_ctx(
 ) -> FileCtx {
     let mut ctx = FileCtx {
         unit: Default::default(),
+        links: Default::default(),
         eval_source: false,
         file_path,
         namespace,

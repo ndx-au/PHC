@@ -999,10 +999,7 @@ fn get_object_vars(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let PhpValue::Object(id) = ctx.arg_or_null(0) else {
         return Ok(PhpValue::Null);
     };
-    let mut arr = PhpArray::new();
-    for (key, value) in iso.object_properties(id, false) {
-        arr.insert(key, value);
-    }
+    let arr = iso.property_array(id, false);
     Ok(PhpValue::from_array(arr))
 }
 
@@ -1333,25 +1330,35 @@ pub fn var_dump_with(
                 let _ = writeln!(out, "{pad}*RECURSION*");
                 return;
             }
-            let visible: Vec<_> = o
-                .properties
-                .iter()
-                .filter(|(k, _)| !k.starts_with('\0'))
-                .collect();
             let _ = writeln!(
                 out,
                 "{pad}object({})#{} ({}) {{",
                 o.class_name,
                 object_handle(*id),
-                visible.len()
+                o.debug_keys().filter(|(_, ty)| ty.is_none()).count()
             );
             ctx.seen.push(*id);
-            for (k, item) in visible {
+            for (key, uninit) in o.debug_keys() {
                 if ctx.overflow {
                     break;
                 }
-                let _ = writeln!(out, "{pad}  [\"{k}\"]=>");
-                var_dump_with(iso, ctx, item, indent + 2, out);
+                let k = iso.debug_property_name(*id, key, true);
+                let _ = writeln!(out, "{pad}  [{k}]=>");
+                if let Some(ty) = uninit {
+                    let _ = writeln!(out, "{pad}  uninitialized({ty})");
+                } else {
+                    let start = out.len();
+                    var_dump_with(
+                        iso,
+                        ctx,
+                        &iso.stored_property_value(*id, key),
+                        indent + 2,
+                        out,
+                    );
+                    if o.reference(key).is_some() && out.len() > start + indent + 2 {
+                        out.insert(start + indent + 2, b'&');
+                    }
+                }
             }
             ctx.seen.pop();
             let _ = writeln!(out, "{pad}}}");
@@ -1412,10 +1419,14 @@ pub fn print_r_with(
             let (name, props) = match iso.arena.get(*id) {
                 Some(o) => (
                     o.class_name.clone(),
-                    o.properties
-                        .iter()
-                        .filter(|(k, _)| !k.starts_with('\0'))
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                    o.debug_keys()
+                        .filter(|(_, ty)| ty.is_none())
+                        .map(|(k, _)| {
+                            (
+                                iso.debug_property_name(*id, k, false),
+                                iso.stored_property_value(*id, k),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 ),
                 None => (String::from("stdClass"), Vec::new()),
@@ -1530,7 +1541,7 @@ pub fn var_export_with(
                 let _ = writeln!(out, "\\{}::__set_state(array(", o.class_name);
             }
             ctx.seen.push(*id);
-            for (k, item) in &o.properties {
+            for (k, ref item) in iso.iter_properties(*id) {
                 if ctx.overflow {
                     break;
                 }

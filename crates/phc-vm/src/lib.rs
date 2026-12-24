@@ -20,6 +20,7 @@ pub mod filesystem;
 pub mod heap;
 mod integer_leaf;
 pub mod language;
+pub mod layout;
 pub mod ops;
 pub mod properties;
 pub mod references;
@@ -989,7 +990,7 @@ mod tests {
         let mut reg = core_registry();
         reg.register_function("grow", |iso, _| {
             let mut object = crate::arena::PhpObject::new("stdClass");
-            object.properties.insert(
+            object.initialize_property(
                 "data".into(),
                 phc_value::PhpValue::from_string("x".repeat(4096)),
             );

@@ -169,7 +169,7 @@ impl Encoder {
                 }
                 self.stack.push(id);
                 out.push('{');
-                let count = iso.arena.get(id).map_or(0, |o| o.property_count());
+                let count = iso.arena.get(id).map_or(0, |o| o.property_span());
                 let mut written = 0;
                 for index in 0..count {
                     let Some((name, value)) = iso.public_property_at(id, index) else {

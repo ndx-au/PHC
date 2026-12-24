@@ -921,15 +921,10 @@ impl RequestIsolate {
                     return Ok(out);
                 }
                 Ok(self
-                    .arena
-                    .get(id)
-                    .map(|o| {
-                        o.properties
-                            .iter()
-                            .map(|(k, v)| (PhpValue::from_string(k), v.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default())
+                    .object_properties(id, false)
+                    .into_iter()
+                    .map(|(k, v)| (PhpValue::from_string(k), v))
+                    .collect())
             }
             _ => Ok(Vec::new()),
         }
@@ -1015,10 +1010,7 @@ impl RequestIsolate {
                 PhpValue::Null => PhpValue::empty_array(),
                 PhpValue::Array(_) => v,
                 PhpValue::Object(id) => {
-                    let mut arr = PhpArray::new();
-                    for (key, value) in self.wire_object_properties(id) {
-                        arr.insert(key, value);
-                    }
+                    let arr = self.property_array(id, true);
                     PhpValue::from_array(arr)
                 }
                 other => PhpValue::from_array(PhpArray::from_vec(vec![other])),
@@ -1028,14 +1020,18 @@ impl RequestIsolate {
                 PhpValue::Array(a) => {
                     let mut obj = PhpObject::new("stdClass");
                     for (k, v) in a.iter() {
-                        obj.properties.insert(k.to_string(), v.clone());
+                        obj.put_slot(
+                            k.to_string(),
+                            a.reference(&k)
+                                .map_or_else(|| VarSlot::Value(v.clone()), VarSlot::Ref),
+                        );
                     }
                     PhpValue::Object(self.arena.insert(obj))
                 }
                 PhpValue::Null => PhpValue::Object(self.arena.insert(PhpObject::new("stdClass"))),
                 other => {
                     let mut obj = PhpObject::new("stdClass");
-                    obj.properties.insert("scalar".into(), other);
+                    obj.initialize_property("scalar".into(), other);
                     PhpValue::Object(self.arena.insert(obj))
                 }
             },
@@ -1348,15 +1344,15 @@ impl RequestIsolate {
                 };
                 let class = obj.class_name.to_ascii_lowercase();
                 obj.reset_magic();
-                let aliases: Vec<_> = self
-                    .property_refs
-                    .iter()
-                    .filter(|((object, _), _)| *object == id)
-                    .map(|((_, name), reference)| (name.clone(), *reference))
+                let aliases: Vec<_> = obj
+                    .slots()
+                    .filter_map(|(name, slot)| match slot {
+                        VarSlot::Ref(r) => Some((name.clone(), *r)),
+                        _ => None,
+                    })
                     .collect();
                 let new_id = self.arena.insert(obj);
                 for (name, reference) in aliases {
-                    self.property_refs.insert((new_id, name.clone()), reference);
                     let base = LBase::Prop(new_id, name);
                     self.reference_constraints
                         .entry(reference)

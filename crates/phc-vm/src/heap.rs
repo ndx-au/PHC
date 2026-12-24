@@ -4,7 +4,7 @@ use crate::arena::VarSlot;
 use crate::eval::{LBase, RequestIsolate};
 use phc_value::{ArrayKey, ClosureId, ObjectId, PhpValue, RefId};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) const WEAK_KEYS_PROP: &str = "\0weak_keys";
@@ -129,7 +129,7 @@ impl RequestIsolate {
         let mut trace = Trace::new(None);
         if let Some(object) = self.arena.get(id) {
             trace
-                .values(object.properties.values())
+                .slots(object.slots().map(|(_, v)| v))
                 .expect("unbounded trace");
         }
         trace.walk(self).expect("unbounded trace");
@@ -223,11 +223,11 @@ impl RequestIsolate {
         self.refs.retain(|id, _| reachable.references.contains(&id));
         let reclaimed_refs = ref_before.saturating_sub(self.refs.len());
 
-        self.property_refs.retain(|(owner, _), ref_id| {
-            reachable.objects.contains(owner) && reachable.references.contains(ref_id)
+        self.reference_constraints.retain(|id, owners| {
+            owners
+                .retain(|base| !matches!(base,LBase::Prop(o,_) if !reachable.objects.contains(o)));
+            reachable.references.contains(id) && !owners.is_empty()
         });
-        self.reference_constraints
-            .retain(|ref_id, _| reachable.references.contains(ref_id));
         self.gc
             .finalized_objects
             .retain(|id| self.arena.contains_key(*id));
@@ -262,21 +262,20 @@ impl RequestIsolate {
                 let target_dead = self
                     .arena
                     .get(id)
-                    .and_then(|o| o.properties.get(WEAK_TARGET_PROP))
+                    .and_then(|o| o.value(WEAK_TARGET_PROP))
                     .is_some_and(|v| match v {
                         PhpValue::Object(tid) => !self.arena.contains_key(*tid),
                         PhpValue::Closure(tid) => !self.closures.contains_key(*tid),
                         _ => false,
                     });
                 if target_dead && let Some(obj) = self.arena.get_mut(id) {
-                    obj.properties
-                        .insert(WEAK_TARGET_PROP.to_string(), PhpValue::Null);
+                    obj.initialize_property(WEAK_TARGET_PROP.to_string(), PhpValue::Null);
                 }
             } else {
                 let dead_keys: Vec<ArrayKey> = self
                     .arena
                     .get(id)
-                    .and_then(|o| o.properties.get(WEAK_KEYS_PROP))
+                    .and_then(|o| o.value(WEAK_KEYS_PROP))
                     .and_then(|v| match v {
                         PhpValue::Array(a) => Some(a),
                         _ => None,
@@ -300,13 +299,12 @@ impl RequestIsolate {
                     && let Some(obj) = self.arena.get_mut(id)
                 {
                     for prop in [WEAK_KEYS_PROP, WEAK_VALUES_PROP] {
-                        if let Some(PhpValue::Array(arr)) = obj.properties.get(prop).cloned() {
+                        if let Some(PhpValue::Array(arr)) = obj.value(prop).cloned() {
                             let mut next = (*arr).clone();
                             for k in &dead_keys {
                                 next.remove(k);
                             }
-                            obj.properties
-                                .insert(prop.to_string(), PhpValue::from_array(next));
+                            obj.initialize_property(prop.to_string(), PhpValue::from_array(next));
                         }
                     }
                 }
@@ -451,7 +449,6 @@ impl<'a> Trace<'a> {
         self.values(&iso.error_handlers)?;
         self.values(&iso.exception_handlers)?;
         self.reference_ids(iso.static_vars.values().copied())?;
-        self.reference_ids(iso.static_refs.values().copied())?;
         self.reference_ids(iso.global_refs.values().copied())?;
         self.reference_ids(iso.returned_reference)?;
         for resource in iso.resources.values() {
@@ -462,8 +459,8 @@ impl<'a> Trace<'a> {
             self.push(Edge::Value(callable))?;
             self.values(args)?;
         }
-        for values in iso.static_props.values() {
-            self.values(values.values())?;
+        for values in iso.native_static_slots.values() {
+            self.slots(values.values())?;
         }
         let snapshots = iso
             .capturing_declarations
@@ -473,9 +470,14 @@ impl<'a> Trace<'a> {
         for class in iso.classes.values().chain(snapshots) {
             self.charge()?;
             self.values(class.static_properties.values())?;
+            self.slots(class.static_slots.values())?;
             self.values(class.constants.values())?;
             if let Some(defaults) = &class.resolved_defaults {
-                self.values(defaults.values())?;
+                self.slots(
+                    defaults
+                        .iter()
+                        .filter_map(crate::arena::PropertyValue::present),
+                )?;
             }
         }
         if let Some(items) = &iso.generator_items {
@@ -510,12 +512,6 @@ impl<'a> Trace<'a> {
 
     fn walk(&mut self, iso: &'a RequestIsolate) -> Budget {
         self.roots(iso)?;
-        let mut property_refs: HashMap<ObjectId, Vec<RefId>> = HashMap::new();
-        for ((owner, _), reference) in &iso.property_refs {
-            self.charge()?;
-            property_refs.entry(*owner).or_default().push(*reference);
-        }
-
         loop {
             while let Some(edge) = self.pending.pop() {
                 match edge {
@@ -524,25 +520,20 @@ impl<'a> Trace<'a> {
                         if let Some(object) = iso.arena.get(id)
                             && self.objects.insert(id)
                         {
-                            if object.class_name.eq_ignore_ascii_case("WeakReference") {
-                                for (name, val) in &object.properties {
-                                    if name != WEAK_TARGET_PROP {
-                                        self.push(Edge::Value(val))?;
-                                    }
-                                }
-                            } else if object.class_name.eq_ignore_ascii_case("WeakMap") {
+                            let weak = object.class_name.eq_ignore_ascii_case("WeakReference");
+                            let map = object.class_name.eq_ignore_ascii_case("WeakMap");
+                            if map {
                                 self.weak_maps.push(id);
-                                for (name, val) in &object.properties {
-                                    if name != WEAK_KEYS_PROP && name != WEAK_VALUES_PROP {
-                                        self.push(Edge::Value(val))?;
-                                    }
-                                }
-                            } else {
-                                self.values(object.properties.values())?;
-                                if let Some(references) = property_refs.get(&id) {
-                                    self.reference_ids(references.iter().copied())?;
-                                }
                             }
+                            self.slots(object.slots().filter_map(|(k, slot)| {
+                                if weak && k == WEAK_TARGET_PROP
+                                    || map && (k == WEAK_KEYS_PROP || k == WEAK_VALUES_PROP)
+                                {
+                                    None
+                                } else {
+                                    Some(slot)
+                                }
+                            }))?;
                         }
                     }
                     Edge::Reference(id) => {
@@ -550,12 +541,7 @@ impl<'a> Trace<'a> {
                             && self.references.insert(id)
                         {
                             self.push(Edge::Value(value))?;
-                            if let Some(constraints) = iso.reference_constraints.get(&id) {
-                                for base in constraints {
-                                    self.charge()?;
-                                    self.path_root(base)?;
-                                }
-                            }
+                            // Type constraints do not keep the owning object alive.
                         }
                     }
                     Edge::Value(PhpValue::Array(array))
@@ -586,10 +572,10 @@ impl<'a> Trace<'a> {
                 let Some(wm) = iso.arena.get(wm_id) else {
                     continue;
                 };
-                let Some(PhpValue::Array(keys_arr)) = wm.properties.get(WEAK_KEYS_PROP) else {
+                let Some(PhpValue::Array(keys_arr)) = wm.value(WEAK_KEYS_PROP) else {
                     continue;
                 };
-                let values_arr = match wm.properties.get(WEAK_VALUES_PROP) {
+                let values_arr = match wm.value(WEAK_VALUES_PROP) {
                     Some(PhpValue::Array(a)) => Some(a),
                     _ => None,
                 };

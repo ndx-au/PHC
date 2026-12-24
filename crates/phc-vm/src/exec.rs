@@ -793,7 +793,6 @@ impl RequestIsolate {
         def.is_trait = *is_trait;
         def.is_enum = *is_enum;
         def.enum_backing = enum_backing.clone();
-        def.attributes = attributes.clone();
         def.ctx = Arc::clone(ctx);
         if *is_enum {
             def.is_final = true;
@@ -809,97 +808,144 @@ impl RequestIsolate {
             def.interfaces.push(resolve_dep(self, i)?);
         }
 
-        // Trait members are copied in first so the class's own members override them.
-        for trait_use in used_traits {
-            apply_trait_use(self, &mut def, trait_use, &fq, resolve_dep)?;
+        // Anonymous statements are temporary copies. Enums install request-specific cases.
+        let links = ctx
+            .links
+            .upgrade()
+            .filter(|_| !*is_enum && !name.starts_with("class@anonymous"));
+        if let Some(links) = &links {
+            def.identity = links.declaration(stmt, def.identity);
         }
+        let mut trait_ids = Vec::new();
+        for raw in used_traits.iter().flat_map(|t| &t.traits) {
+            let name = resolve_dep(self, raw)?;
+            if let Some(id) = self.dependency_id(&name) {
+                trait_ids.push(id);
+            }
+        }
+        let key = crate::layout::LinkKey {
+            unit: ctx.unit.id,
+            declaration: def.identity,
+            parent: def.parent.as_deref().and_then(|n| self.dependency_id(n)),
+            traits: trait_ids,
+            interfaces: def
+                .interfaces
+                .iter()
+                .filter_map(|n| self.dependency_id(n))
+                .collect(),
+        };
+        if let Some(layout) = links.as_ref().and_then(|links| links.get(&key)) {
+            def.template = layout.template.clone();
+            def.layout = Some(layout);
+            for t in &def.template.traits {
+                if let Some(td) = self.class_def(&t.to_ascii_lowercase()) {
+                    def.static_properties.extend(td.static_properties.clone());
+                    def.constants.extend(td.constants.clone());
+                }
+            }
+        } else {
+            def.attributes = attributes.clone();
+            // Trait members are copied in first so the class's own members override them.
+            for trait_use in used_traits {
+                apply_trait_use(self, &mut def, trait_use, &fq, resolve_dep)?;
+            }
 
-        for c in constants {
-            def.constant_metadata.insert(
-                c.name.clone(),
-                crate::registry::ClassConstantMetadata {
-                    is_final: c.is_final,
-                    type_hint: c.type_hint.clone(),
-                    attributes: c.attributes.clone(),
-                    ctx: Arc::clone(ctx),
-                    is_enum_case: false,
-                },
-            );
-            def.constant_visibilities
-                .insert(c.name.clone(), c.visibility);
-            def.pending_constants
-                .insert(c.name.clone(), c.value.clone());
-        }
-        let mut static_inits = Vec::new();
-        for p in properties {
-            def.property_contexts
-                .insert(p.name.clone(), Arc::clone(ctx));
-            def.properties.insert(p.name.clone(), p.clone());
-            if p.is_static {
-                if p.type_hint.is_none() || p.default.is_some() {
-                    def.static_properties.insert(p.name.clone(), PhpValue::Null);
-                }
-                if let Some(d) = &p.default {
-                    static_inits.push((p.name.clone(), d.clone()));
-                }
-            } else {
+            for c in constants {
+                def.constant_metadata.insert(
+                    c.name.clone(),
+                    crate::registry::ClassConstantMetadata {
+                        is_final: c.is_final,
+                        type_hint: c.type_hint.clone(),
+                        attributes: c.attributes.clone(),
+                        ctx: Arc::clone(ctx),
+                        is_enum_case: false,
+                    },
+                );
+                def.constant_visibilities
+                    .insert(c.name.clone(), c.visibility);
+                def.pending_constants
+                    .insert(c.name.clone(), c.value.clone());
+            }
+            // PHP places members imported from traits after the class's own declarations.
+            let imported = std::mem::take(&mut def.properties);
+            for p in properties {
+                def.property_contexts.insert(p.name.clone(), ctx.clone());
                 def.properties.insert(p.name.clone(), p.clone());
             }
-        }
-        for m in methods {
-            if m.name.eq_ignore_ascii_case("__construct") {
-                for parameter in m.params.iter() {
-                    if let Some(visibility) = parameter.promoted_visibility {
-                        def.property_contexts
-                            .insert(parameter.name.clone(), Arc::clone(ctx));
-                        def.properties.insert(
-                            parameter.name.clone(),
-                            phc_syntax::PropertyDecl {
-                                name: parameter.name.clone(),
-                                visibility,
-                                is_static: false,
-                                is_readonly: parameter.readonly,
-                                type_hint: parameter.type_hint.clone(),
-                                default: None,
-                                attributes: parameter.attributes.clone(),
-                            },
-                        );
+            for m in methods {
+                if m.name.eq_ignore_ascii_case("__construct") {
+                    for parameter in m.params.iter() {
+                        if let Some(visibility) = parameter.promoted_visibility {
+                            def.property_contexts
+                                .insert(parameter.name.clone(), Arc::clone(ctx));
+                            def.properties.insert(
+                                parameter.name.clone(),
+                                phc_syntax::PropertyDecl {
+                                    name: parameter.name.clone(),
+                                    visibility,
+                                    is_static: false,
+                                    is_readonly: parameter.readonly,
+                                    type_hint: parameter.type_hint.clone(),
+                                    default: None,
+                                    attributes: parameter.attributes.clone(),
+                                },
+                            );
+                        }
                     }
                 }
+                let decl = Arc::new(m.clone());
+                let bytecode = m
+                    .body
+                    .as_ref()
+                    .and_then(|body| {
+                        crate::bytecode::compile_function(&m.params, body, m.returns_reference).ok()
+                    })
+                    .map(Arc::new);
+                let integer_leaf = bytecode
+                    .as_deref()
+                    .and_then(|bc| crate::integer_leaf::IntegerLeaf::lower(&def, m, bc))
+                    .map(Arc::new);
+                def.methods.insert(
+                    m.name.to_ascii_lowercase(),
+                    UserMethod {
+                        bytecode,
+                        integer_leaf,
+                        yields: m
+                            .body
+                            .as_ref()
+                            .is_some_and(|body| crate::language::contains_yield_stmts(body)),
+                        params: Arc::clone(&m.params),
+                        body: m.body.clone(),
+                        decl,
+                        owner: fq.clone(),
+                        ctx: Arc::clone(ctx),
+                    },
+                );
             }
-            let decl = Arc::new(m.clone());
-            let bytecode = m
-                .body
-                .as_ref()
-                .and_then(|body| {
-                    crate::bytecode::compile_function(&m.params, body, m.returns_reference).ok()
-                })
-                .map(Arc::new);
-            let integer_leaf = bytecode
-                .as_deref()
-                .and_then(|bc| crate::integer_leaf::IntegerLeaf::lower(&def, m, bc))
-                .map(Arc::new);
-            def.methods.insert(
-                m.name.to_ascii_lowercase(),
-                UserMethod {
-                    bytecode,
-                    integer_leaf,
-                    yields: m
-                        .body
-                        .as_ref()
-                        .is_some_and(|body| crate::language::contains_yield_stmts(body)),
-                    params: Arc::clone(&m.params),
-                    body: m.body.clone(),
-                    decl,
-                    owner: fq.clone(),
-                    ctx: Arc::clone(ctx),
-                },
-            );
-        }
 
+            for (name, property) in imported {
+                def.properties.entry(name).or_insert(property);
+            }
+            let layout = self.link(&def, key.parent);
+            let layout = match links {
+                Some(links) => links.publish(key, layout),
+                None => layout,
+            };
+            def.template = layout.template.clone();
+            def.layout = Some(layout);
+        }
+        let mut static_inits = Vec::new();
+        for p in properties.iter().filter(|p| p.is_static) {
+            if p.type_hint.is_none() || p.default.is_some() {
+                def.static_properties.insert(p.name.clone(), PhpValue::Null);
+            }
+            if let Some(expr) = &p.default {
+                static_inits.push((p.name.clone(), expr));
+            }
+        }
         self.classes.insert(lower.clone(), def);
         for (prop, expr) in static_inits {
-            let v = self.eval_in_class_context(&expr, &fq, ctx)?;
+            let v = self.eval_in_class_context(expr, &fq, ctx)?;
             if let Some(c) = self.classes.get_mut(&lower) {
                 c.static_properties.insert(prop, v);
             }
