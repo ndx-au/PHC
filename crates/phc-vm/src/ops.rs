@@ -272,7 +272,7 @@ impl RequestIsolate {
                     return Err(self.throw_error("DivisionByZeroError", "Division by zero"));
                 }
                 match (x, y) {
-                    (Num::Int(i), Num::Int(j)) if j != 0 && i % j == 0 => i
+                    (Num::Int(i), Num::Int(j)) if i.checked_rem(j) == Some(0) => i
                         .checked_div(j)
                         .map(Num::Int)
                         .unwrap_or(Num::Float(i as f64 / j as f64)),
@@ -464,6 +464,17 @@ fn num_to_int(n: Num) -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn division_handles_integer_overflow_and_zero() {
+        let mut iso =
+            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
+        let min = PhpValue::Int(i64::MIN);
+        assert_eq!(
+            iso.arith(BinaryOp::Div, &min, &PhpValue::Int(-1)).unwrap(),
+            PhpValue::Float(-(i64::MIN as f64))
+        );
+        assert!(iso.arith(BinaryOp::Div, &min, &PhpValue::Int(0)).is_err());
+    }
     #[test]
     fn numeric_prefix_parsing() {
         assert_eq!(parse_numeric_prefix("42"), Some((Num::Int(42), true)));

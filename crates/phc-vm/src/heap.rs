@@ -441,7 +441,6 @@ impl<'a> Trace<'a> {
         for bc_frame in &iso.bytecode_frames {
             self.charge()?;
             self.values(&bc_frame.locals)?;
-            self.values(&bc_frame.stack)?;
         }
         self.values(iso.superglobals.values())?;
         self.values(iso.constants.values())?;

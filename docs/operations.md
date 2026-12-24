@@ -104,12 +104,16 @@ duration histograms, PHP failures/panics, queue/thread utilization, cache entrie
 idle PostgreSQL connections, concurrency and rate rejections, body/queue/execution
 stage totals and counts, timeouts/cancellations, and session-write/PG-reset failures.
 
-`phc_script_compiles_total` counts program parse attempts. Compare this with
-`phc_function_compile_attempts_total` to see repeated function lowering on warm requests.
+`phc_script_compiles_total` counts parse attempts including dynamic source.
+`phc_script_compilations_total` counts successfully built and verified file units.
+`phc_function_compile_attempts_total` includes methods and closure bodies.
+A warm file hit should add zero unit builds and zero callable compilations.
+`phc_script_cache_retained_bytes` estimates retained syntax, source, declarations,
+constant pools and code. It excludes allocator overhead and runtime class links.
 `phc_script_cache_total` separates hits, misses and capacity evictions.
 `phc_sandbox_fs_ops_total` counts sandbox open and metadata operations, including
 descriptor checks during script loading. `phc_lock_wait_seconds_total` measures time
-acquiring script cache and sandbox root locks. These counters span the process and
+loading script cache snapshots and acquiring sandbox root locks. These counters span the process and
 include deltas from supervised workers when their result frames arrive.
 With outbound NDX configured, `phc_ndx_stage_seconds` records connect and handshake,
 identity exchange, call through response body receipt, and decode as separate histograms.

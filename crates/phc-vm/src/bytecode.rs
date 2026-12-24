@@ -3,7 +3,7 @@
 //! Compact, pure safe-Rust bytecode IR, AST-to-bytecode compiler, and static verifier.
 //!
 //! Supported hot PHP functions and loops are lowered into [`Chunk`]s with indexed local
-//! slots and an explicit operand stack. Every [`Chunk`] must pass [`verify_chunk`] before
+//! slots and a transient operand stack. The verifier assigns registers once. Every [`Chunk`] must pass [`verify_chunk`] before
 //! execution, producing a [`VerifiedChunk`] that guarantees valid opcodes, in-bounds jump
 //! targets, in-bounds local/constant indices, and balanced stack depth without underflow
 //! or overflow.
@@ -80,6 +80,8 @@ pub enum Op {
     JumpIfTrue(u32),
     /// Loop back-edge hook to enforce execution deadline and memory limits.
     CheckLimits,
+    /// Preserve the request tick at a compiled file statement boundary.
+    Statement,
 
     GetProperty(u32),
     SetProperty(u32),
@@ -118,10 +120,57 @@ pub struct Chunk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedChunk {
     inner: Chunk,
+    pub(crate) instructions: Box<[Instruction]>,
+    pub(crate) frame_slots: usize,
+    handlers: Box<[Handler]>,
     frame_free: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Instruction {
+    pub op: Op,
+    pub line: u32,
+    pub dst: u32,
+    pub a: u32,
+    pub b: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Handler {
+    pub start: u32,
+    pub end: u32,
+    pub catch: Option<u32>,
+    pub finally: Option<u32>,
+}
+
 impl VerifiedChunk {
+    pub(crate) fn check_window(&self) -> Result<(), VerifyError> {
+        for (pc, ins) in self.instructions.iter().enumerate() {
+            if let Op::Jump(target) | Op::JumpIfTrue(target) | Op::JumpIfFalse(target) = ins.op
+                && target as usize >= self.instructions.len()
+            {
+                return Err(VerifyError::JumpOutOfBounds {
+                    pc,
+                    target,
+                    code_len: self.instructions.len(),
+                });
+            }
+            for slot in [ins.a, ins.b, ins.dst] {
+                if slot as usize >= self.frame_slots {
+                    return Err(VerifyError::BadRegister { pc, slot });
+                }
+            }
+            if let Op::CallMethod { argc, .. } | Op::CallNamed { argc, .. } = ins.op {
+                let count =
+                    usize::from(argc) + usize::from(matches!(ins.op, Op::CallMethod { .. }));
+                if ins.a != ins.dst || ins.a as usize + count > self.frame_slots {
+                    return Err(VerifyError::BadRegister { pc, slot: ins.a });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn frame_free(&self) -> bool {
         self.frame_free
     }
@@ -137,6 +186,8 @@ impl VerifiedChunk {
 pub enum CompileError {
     #[error("unsupported construct for bytecode lowering: {0}")]
     Unsupported(&'static str),
+    #[error(transparent)]
+    Verification(#[from] VerifyError),
     #[error("too many local variables in chunk")]
     TooManyLocals,
     #[error("too many constants in chunk")]
@@ -148,6 +199,14 @@ pub enum CompileError {
 /// Static bytecode verification failures. Every check fails closed without panic or UB.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VerifyError {
+    #[error("invalid frame size")]
+    InvalidFrame,
+    #[error("invalid register {slot} at {pc}")]
+    BadRegister { pc: usize, slot: u32 },
+    #[error("invalid handler {index}")]
+    BadHandler { index: usize },
+    #[error("invalid {table} reference {index}")]
+    BadReference { table: &'static str, index: usize },
     #[error("bytecode chunk is empty")]
     EmptyChunk,
     #[error("line table length ({lines}) does not match instruction count ({code})")]
@@ -196,6 +255,13 @@ pub enum VerifyError {
 
 /// Statically verify a [`Chunk`] before execution.
 pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
+    verify_with_handlers(chunk, Box::default())
+}
+
+pub fn verify_with_handlers(
+    chunk: Chunk,
+    handlers: Box<[Handler]>,
+) -> Result<VerifiedChunk, VerifyError> {
     let code_len = chunk.code.len();
     if code_len == 0 {
         return Err(VerifyError::EmptyChunk);
@@ -215,7 +281,32 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
     visited_depth[0] = Some(0);
     worklist.push_back((0, 0));
 
-    while let Some((pc, depth)) = worklist.pop_front() {
+    if usize::from(chunk.param_count) > local_count
+        || local_count > 65536
+        || usize::from(chunk.max_stack_depth) > MAX_BYTECODE_STACK_DEPTH
+    {
+        return Err(VerifyError::InvalidFrame);
+    }
+    for (index, h) in handlers.iter().enumerate() {
+        if h.start >= h.end
+            || h.end as usize > code_len
+            || h.catch.or(h.finally).is_none()
+            || h.catch.zip(h.finally).is_some_and(|(c, f)| c >= f)
+        {
+            return Err(VerifyError::BadHandler { index });
+        }
+        for target in [h.catch, h.finally].into_iter().flatten() {
+            if target < h.end || target as usize >= code_len {
+                return Err(VerifyError::BadHandler { index });
+            }
+            if visited_depth[target as usize].replace(0).is_none() {
+                worklist.push_back((target as usize, 0));
+            }
+        }
+    }
+    // Check operands even in unreachable compiler IR.
+    let mut effects = Vec::with_capacity(code_len);
+    for pc in 0..code_len {
         let op = chunk.code[pc];
         if let Op::CallMethod { receiver: slot, .. } = op
             && usize::from(slot) >= local_count
@@ -309,7 +400,7 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
             Op::Neg | Op::Not | Op::BitNot | Op::UnaryPlus => (1, 1, true, None),
             Op::Jump(target) => (0, 0, false, Some(target)),
             Op::JumpIfFalse(target) | Op::JumpIfTrue(target) => (1, 0, true, Some(target)),
-            Op::CheckLimits => (0, 0, true, None),
+            Op::CheckLimits | Op::Statement => (0, 0, true, None),
             Op::GetProperty(index) | Op::SetProperty(index) => {
                 if index as usize >= const_count {
                     return Err(VerifyError::ConstOutOfBounds {
@@ -357,6 +448,30 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
             }
         };
 
+        if let Some(target) = jump_target
+            && target as usize >= code_len
+        {
+            return Err(VerifyError::JumpOutOfBounds {
+                pc,
+                target,
+                code_len,
+            });
+        }
+        effects.push((pops, pushes, fallthrough, jump_target));
+    }
+    let mut instructions = vec![
+        Instruction {
+            op: Op::Halt,
+            line: 0,
+            dst: 0,
+            a: 0,
+            b: 0
+        };
+        code_len
+    ];
+    let mut frame_slots = local_count.max(1);
+    while let Some((pc, depth)) = worklist.pop_front() {
+        let (pops, pushes, fallthrough, jump_target) = effects[pc];
         if depth < pops {
             return Err(VerifyError::StackUnderflow {
                 pc,
@@ -373,15 +488,27 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
             });
         }
 
+        // A join has one verified depth, so every edge agrees on temporary registers.
+        frame_slots = frame_slots.max(local_count + next_depth);
+        let first = (local_count + depth - pops) as u32;
+        let op = chunk.code[pc];
+        instructions[pc] = Instruction {
+            op,
+            line: chunk.lines[pc],
+            a: if pops > 0 || matches!(op, Op::CallNamed { .. }) {
+                first
+            } else {
+                0
+            },
+            b: if pops > 1 { first + 1 } else { 0 },
+            dst: if pushes > 0 {
+                first + pushes as u32 - 1
+            } else {
+                0
+            },
+        };
         if let Some(target) = jump_target {
             let target_idx = target as usize;
-            if target_idx >= code_len {
-                return Err(VerifyError::JumpOutOfBounds {
-                    pc,
-                    target,
-                    code_len,
-                });
-            }
             match visited_depth[target_idx] {
                 None => {
                     visited_depth[target_idx] = Some(next_depth);
@@ -430,10 +557,62 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
                     | Op::CallNamed { .. }
             )
         });
-    Ok(VerifiedChunk {
+    if handlers.is_empty() {
+        fuse_arithmetic(&mut instructions);
+    }
+    let verified = VerifiedChunk {
         inner: chunk,
         frame_free,
-    })
+        frame_slots,
+        instructions: instructions.into(),
+        handlers,
+    };
+    verified.check_window()?;
+    Ok(verified)
+}
+
+// Fuse only within a basic block. Reads happen before the store even if
+// either source aliases the destination. Preserve IR PCs for handler chunks.
+fn fuse_arithmetic(code: &mut Vec<Instruction>) {
+    let mut targets = vec![false; code.len()];
+    for ins in code.iter() {
+        if let Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfTrue(t) = ins.op {
+            targets[t as usize] = true;
+        }
+    }
+    let mut remap = vec![0; code.len()];
+    let (mut read, mut write) = (0, 0);
+    while read < code.len() {
+        remap[read] = write as u32;
+        if let [x, y, op, store, ..] = &code[read..]
+            && let (
+                Op::LoadLocal(a),
+                Op::LoadLocal(b),
+                Op::Add | Op::Sub | Op::Mul,
+                Op::StoreLocalPop(dst),
+            ) = (x.op, y.op, op.op, store.op)
+            && !targets[read + 1..read + 4].contains(&true)
+        {
+            code[write] = Instruction {
+                op: op.op,
+                line: op.line,
+                a: a.into(),
+                b: b.into(),
+                dst: dst.into(),
+            };
+            read += 4;
+        } else {
+            code[write] = code[read];
+            read += 1;
+        }
+        write += 1;
+    }
+    code.truncate(write);
+    for ins in code {
+        if let Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfTrue(t) = &mut ins.op {
+            *t = remap[*t as usize];
+        }
+    }
 }
 
 struct LoopContext {
@@ -1134,17 +1313,27 @@ pub fn compile_function(
     compiler.emit(Op::Halt)?;
     compiler
         .finish(param_count)
-        .map_err(|_| CompileError::Unsupported("verification failed"))
+        .map_err(CompileError::Verification)
+}
+
+pub(crate) fn compile_entry(stmts: &[Stmt]) -> Result<VerifiedChunk, CompileError> {
+    let mut compiler = Compiler::new();
+    for stmt in stmts {
+        compiler.emit(Op::Statement)?;
+        compiler.compile_stmt(stmt)?;
+    }
+    compiler.emit(Op::Halt)?;
+    Ok(compiler.finish(0)?)
 }
 
 /// Compile and verify a standalone loop or statement block into a [`VerifiedChunk`].
 pub fn compile_stmt(stmt: &Stmt) -> Result<VerifiedChunk, CompileError> {
+    #[cfg(test)]
+    crate::telemetry::record_attempt(2);
     let mut compiler = Compiler::new();
     compiler.compile_stmt(stmt)?;
     compiler.emit(Op::Halt)?;
-    compiler
-        .finish(0)
-        .map_err(|_| CompileError::Unsupported("verification failed"))
+    compiler.finish(0).map_err(CompileError::Verification)
 }
 
 #[cfg(test)]
@@ -1290,5 +1479,87 @@ mod tests {
                 actual: 1
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod register_controls {
+    use super::*;
+    fn chunk(op: Op) -> Chunk {
+        Chunk {
+            code: vec![op, Op::Halt],
+            lines: vec![1, 1],
+            constants: vec![],
+            local_names: vec![],
+            param_count: 0,
+            max_stack_depth: 8,
+        }
+    }
+    #[test]
+    fn arithmetic_uses_local_registers() {
+        let mut source = chunk(Op::Halt);
+        source.local_names = vec!["a".into(), "b".into()];
+        source.code = vec![
+            Op::LoadLocal(0),
+            Op::LoadLocal(1),
+            Op::Add,
+            Op::StoreLocalPop(1),
+            Op::Jump(5),
+            Op::Halt,
+        ];
+        source.lines = vec![1; 6];
+        let verified = verify_chunk(source).unwrap();
+        let add = verified.instructions[0];
+        assert_eq!((add.op, add.dst, add.a, add.b), (Op::Add, 1, 0, 1));
+        assert_eq!(verified.instructions[1].op, Op::Jump(2));
+    }
+    #[test]
+    fn bad_operands_even_in_dead_code() {
+        assert!(matches!(
+            verify_chunk(chunk(Op::LoadLocal(0))),
+            Err(VerifyError::LocalOutOfBounds { .. })
+        ));
+        let mut dead = chunk(Op::Halt);
+        dead.code[1] = Op::PushConst(0);
+        assert!(matches!(
+            verify_chunk(dead),
+            Err(VerifyError::ConstOutOfBounds { .. })
+        ));
+        let mut verified = verify_chunk(chunk(Op::PushNull)).unwrap();
+        verified.instructions[0].dst = verified.frame_slots as u32;
+        assert!(matches!(
+            verified.check_window(),
+            Err(VerifyError::BadRegister { .. })
+        ));
+    }
+    #[test]
+    fn invalid_exception_regions() {
+        let good = Handler {
+            start: 0,
+            end: 1,
+            catch: None,
+            finally: Some(1),
+        };
+        for bad in [
+            Handler { end: 0, ..good },
+            Handler {
+                finally: Some(2),
+                ..good
+            },
+            Handler {
+                catch: Some(0),
+                ..good
+            },
+            Handler {
+                finally: None,
+                ..good
+            },
+        ] {
+            assert!(matches!(
+                verify_with_handlers(chunk(Op::Halt), Box::new([bad])),
+                Err(VerifyError::BadHandler { .. })
+            ));
+        }
+        verify_with_handlers(chunk(Op::Halt), Box::new([good])).unwrap();
     }
 }

@@ -143,7 +143,7 @@ pub fn contains_yield_expr(expr: &Expr) -> bool {
 }
 
 /// Visit direct expression children without crossing function boundaries.
-fn any_child(expr: &Expr, mut visit: impl FnMut(&Expr) -> bool) -> bool {
+pub(crate) fn any_child(expr: &Expr, mut visit: impl FnMut(&Expr) -> bool) -> bool {
     match expr {
         Expr::Yield { key, value, .. } => {
             key.as_deref().is_some_and(&mut visit) || value.as_deref().is_some_and(&mut visit)

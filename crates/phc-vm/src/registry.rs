@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::eval::{RequestIsolate, VmError, VmSignal};
+use arc_swap::ArcSwap;
 use indexmap::IndexMap;
 use phc_syntax::{
     Attribute, Expr, MethodDecl, Param, Program, PropertyDecl, Stmt, parse_php_source,
@@ -8,7 +9,7 @@ use phc_syntax::{
 use phc_value::{FreezeError, FrozenValue, ObjectId, PhpValue};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// Name-resolution context of a PHP source file (or braced namespace block).
 #[derive(Debug, Clone, Default)]
@@ -526,7 +527,7 @@ impl FileStamp {
         })
     }
 }
-type Script = (Arc<Program>, Arc<FileCtx>);
+type Script = Arc<crate::compiled::CompiledUnit>;
 use crate::sapi::SandboxPolicy;
 use crate::telemetry::Counter;
 use std::sync::{
@@ -551,8 +552,8 @@ struct CachedScript {
 
 #[derive(Debug, Default)]
 struct Shard {
-    scripts: RwLock<HashMap<Key, Arc<CachedScript>>>,
-    paths: RwLock<HashMap<Resolution, (PathBuf, u64)>>,
+    scripts: ArcSwap<HashMap<Key, Arc<CachedScript>>>,
+    paths: ArcSwap<HashMap<Resolution, (PathBuf, u64)>>,
     // Only misses and expired entries take these striped single-flight gates.
     refresh: Mutex<()>,
     resolve: Mutex<()>,
@@ -581,15 +582,21 @@ impl Cache {
         &self.shards[hash.finish() as usize % SHARDS]
     }
     fn remove(&self, key: &Key) {
-        if let Some(old) = self.shard(key).scripts.write().unwrap().remove(key) {
-            self.bytes.fetch_sub(old.stamp.len, Relaxed);
+        // All writers hold publication. Readers retain a consistent shard snapshot.
+        let scripts = &self.shard(key).scripts;
+        let current = scripts.load();
+        if let Some(old) = current.get(key) {
+            let mut next = HashMap::clone(&current);
+            next.remove(key);
+            scripts.store(Arc::new(next));
+            self.bytes.fetch_sub(old.script.retained_bytes(), Relaxed);
             self.count.fetch_sub(1, Relaxed);
         }
     }
     fn publish(&self, key: Key, entry: CachedScript) {
         let _guard = self.publication.lock().unwrap();
         self.remove(&key);
-        let len = entry.stamp.len;
+        let len = entry.script.retained_bytes();
         if len > self.budget || self.budget == 0 {
             return;
         }
@@ -599,7 +606,7 @@ impl Cache {
                 .shards
                 .iter()
                 .filter_map(|s| {
-                    let map = s.scripts.read().unwrap();
+                    let map = s.scripts.load();
                     map.iter()
                         .map(|(k, v)| (v.last_used.load(Relaxed), k))
                         .min_by_key(|v| v.0)
@@ -612,11 +619,10 @@ impl Cache {
         }
         self.bytes.fetch_add(len, Relaxed);
         self.count.fetch_add(1, Relaxed);
-        self.shard(&key)
-            .scripts
-            .write()
-            .unwrap()
-            .insert(key, Arc::new(entry));
+        let scripts = &self.shard(&key).scripts;
+        let mut next = HashMap::clone(&scripts.load());
+        next.insert(key, Arc::new(entry));
+        scripts.store(Arc::new(next));
     }
 }
 
@@ -632,7 +638,7 @@ impl ScriptCache {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Budget in source bytes, independent of allocator-dependent AST overhead.
+    /// Estimated retained bytes including syntax, declarations and verified code.
     pub fn with_limits(budget: u64, revalidate_ms: u64) -> Self {
         Self(Arc::new(Cache {
             shards: std::array::from_fn(|_| Shard::default()),
@@ -680,8 +686,7 @@ impl ScriptCache {
         let lookup = || {
             shard
                 .paths
-                .read()
-                .unwrap()
+                .load()
                 .get(&key)
                 .filter(|(_, until)| c.now() < *until)
                 .map(|(p, _)| p.clone())
@@ -702,12 +707,13 @@ impl ScriptCache {
             .fs_open_read(&path)
             .and_then(|f| FileStamp::read(&f))
             .map_err(|e| e.to_string())?;
-        let mut paths = shard.paths.write().unwrap();
+        let mut paths = HashMap::clone(&shard.paths.load());
         if paths.len() >= 4096 / SHARDS {
             let oldest = paths.iter().min_by_key(|(_, v)| v.1).unwrap().0.clone();
             paths.remove(&oldest);
         }
         paths.insert(key, (path.clone(), until));
+        shard.paths.store(Arc::new(paths));
         Ok(Some(path))
     }
 
@@ -719,13 +725,14 @@ impl ScriptCache {
         path: &Path,
         sandbox: &SandboxPolicy,
     ) -> Result<Arc<Program>, VmError> {
-        self.load_script(path, sandbox).map(|s| s.0)
+        self.load_script(path, sandbox).map(|s| s.program.clone())
     }
-    pub(crate) fn load_script(
+    /// Resolve through the sandbox before admitting or returning a unit.
+    pub fn load_script(
         &self,
         path: &Path,
         sandbox: &SandboxPolicy,
-    ) -> Result<Script, VmError> {
+    ) -> Result<Arc<crate::compiled::CompiledUnit>, VmError> {
         use std::io::Read;
         let canon = crate::sapi::normalize_lexically(path);
         let error = |message: String| VmError::RuntimeError { message, line: 0 };
@@ -741,7 +748,7 @@ impl ScriptCache {
                 None
             } else {
                 Counter::CacheWaitNs
-                    .timed(|| shard.scripts.read().unwrap())
+                    .timed(|| shard.scripts.load())
                     .get(&key)
                     .cloned()
             }
@@ -819,15 +826,10 @@ impl ScriptCache {
             parse_php_source(&source, Some(canon.clone()))
                 .map_err(|e| error(format!("{e} in {}", canon.display())))?,
         );
-        let mut ctx = crate::eval::scan_file_ctx(
-            &program.statements,
-            program.file_path.clone(),
-            program.strict_types,
-            None,
-        );
         let links = Arc::new(crate::layout::Links::default());
-        ctx.links = Arc::downgrade(&links);
-        let script = (program, Arc::new(ctx));
+        let script = crate::compiled::CompiledUnit::build(program, &links, stamp.len)
+            .map_err(|e| error(format!("Invalid bytecode in {}: {e}", canon.display())))?;
+        Counter::Unit.increment();
         if !upload {
             c.publish(
                 key,
@@ -892,9 +894,9 @@ mod cache_regressions {
                 (file, script)
             })
             .collect();
-        for (file, (program, ctx)) in &scripts {
+        for (file, unit) in &scripts {
             let hit = cache.load_script(file, &sandbox).unwrap();
-            assert!(Arc::ptr_eq(program, &hit.0) && Arc::ptr_eq(ctx, &hit.1));
+            assert!(Arc::ptr_eq(unit, &hit) && Arc::ptr_eq(&unit.ctx, &hit.ctx));
         }
         let other = tempfile::tempdir().unwrap();
         let restricted = crate::SandboxPolicy {
@@ -961,7 +963,7 @@ mod cache_regressions {
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("a.php");
         std::fs::write(&path, "<?php return 1;").unwrap();
-        let cache = ScriptCache::with_limits(1024, 50);
+        let cache = ScriptCache::with_limits(64 * 1024, 50);
         let sandbox = SandboxPolicy {
             allowed_roots: vec![root.clone()],
             ..Default::default()
@@ -969,8 +971,8 @@ mod cache_regressions {
         let old = cache.load_script(&path, &sandbox).unwrap();
         std::fs::write(&path, "<?php return 2;").unwrap();
         assert!(Arc::ptr_eq(
-            &old.0,
-            &cache.load_script(&path, &sandbox).unwrap().0
+            &old,
+            &cache.load_script(&path, &sandbox).unwrap()
         ));
         let other = tempfile::tempdir().unwrap();
         let mut restricted = SandboxPolicy {
@@ -979,15 +981,18 @@ mod cache_regressions {
         };
         assert!(cache.load_script(&path, &restricted).is_err());
         restricted.grant_upload_read(&path).unwrap();
-        assert_ne!(old.0, cache.load_script(&path, &restricted).unwrap().0);
+        assert_ne!(
+            old.unit_id(),
+            cache.load_script(&path, &restricted).unwrap().unit_id()
+        );
         assert_eq!(cache.len(), 1);
         std::thread::sleep(std::time::Duration::from_millis(60));
         std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..16)
-                .map(|_| scope.spawn(|| cache.load_script(&path, &sandbox).unwrap().0))
+                .map(|_| scope.spawn(|| cache.load_script(&path, &sandbox).unwrap()))
                 .collect();
             let programs: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
-            assert_ne!(old.0, programs[0]);
+            assert_ne!(old.unit_id(), programs[0].unit_id());
             assert!(programs.iter().all(|p| Arc::ptr_eq(p, &programs[0])));
         });
         #[cfg(unix)]
@@ -1008,13 +1013,20 @@ mod cache_regressions {
         let file = dir.path().join("large.php");
         let len = 2 * 1024 * 1024 + 1;
         std::fs::write(&file, " ".repeat(len)).unwrap();
-        let cache = ScriptCache::with_limits(len as u64, 0);
+        let sandbox = SandboxPolicy::default();
+        let budget = ScriptCache::new()
+            .load_script(&file, &sandbox)
+            .unwrap()
+            .retained_bytes();
+        assert!(budget > len as u64);
+        let cache = ScriptCache::with_limits(budget, 0);
         cache.load_or_parse(&file).unwrap();
-        assert_eq!(cache.retained_bytes(), len as u64);
+        assert_eq!(cache.retained_bytes(), budget);
         let small = dir.path().join("small.php");
         std::fs::write(&small, "<?php").unwrap();
         cache.load_or_parse(&small).unwrap();
-        assert_eq!(cache.retained_bytes(), 5);
+        assert_eq!(cache.len(), 1);
+        assert!((6..budget).contains(&cache.retained_bytes()));
     }
 
     #[test]
@@ -1049,12 +1061,12 @@ mod cache_regressions {
             assert_eq!(iso.included_files.len(), 201);
         };
         request();
-        // Holding all read guards throughout makes any attempted write stall.
+        // Hold both writer gates to detect unintended hot-path serialization.
         let _guards: Vec<_> = cache
             .0
             .shards
             .iter()
-            .map(|s| (s.scripts.read().unwrap(), s.paths.read().unwrap()))
+            .map(|s| (s.refresh.lock().unwrap(), s.resolve.lock().unwrap()))
             .collect();
         for workers in [4, 8, 16] {
             let start = std::time::Instant::now();
@@ -1087,5 +1099,65 @@ mod frozen_declarations {
         class.add_constant("BAD", handle);
         assert!(registry.try_register_class(class).is_err());
         assert!(registry.constants.is_empty() && registry.classes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod compilation_tests {
+    use super::*;
+    use crate::{core_registry, telemetry::attempts};
+    #[test]
+    fn workers_reuse_one_generation_and_recompile_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation.php");
+        let cache = ScriptCache::new();
+        let sandbox = SandboxPolicy::default();
+        sandbox.roots().unwrap();
+        let registry = Arc::new(core_registry());
+        let run = || {
+            let mut iso = RequestIsolate::new(registry.clone(), cache.clone());
+            iso.sandbox = sandbox.clone();
+            let before = attempts();
+            let outcome = iso.execute_main(&path);
+            assert!(
+                outcome.fatal.is_none() && outcome.uncaught.is_none(),
+                "{outcome:?}"
+            );
+            let after = attempts();
+            let delta: [u64; 3] = std::array::from_fn(|i| after[i] - before[i]);
+            (iso.take_output(), delta)
+        };
+        let mut previous = None;
+        for n in [1, 2] {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"<?php namespace App {{
+                function add($x) {{return $x+{n};}}
+                class C {{public int $x=3; function step(int $v):int {{return $this->x+$v;}}}}
+                $f=fn($v)=>$v+1;
+                for($i=0;$i<2;$i++){{}}
+                $o=new C;echo $f($o->step(add($i)));
+            }}"#
+                ),
+            )
+            .unwrap();
+            let expected = (6 + n).to_string().into_bytes();
+            assert_eq!(run(), (expected.clone(), [1, 3, 1]));
+            let unit = cache.load_script(&path, &sandbox).unwrap();
+            assert_ne!(previous, Some(unit.unit_id()));
+            previous = Some(unit.unit_id());
+            assert_eq!((unit.compiled_count(), unit.fallback_count()), (4, 1));
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..4).map(|_| scope.spawn(run)).collect();
+                for worker in workers {
+                    assert_eq!(worker.join().unwrap(), (expected.clone(), [0; 3]));
+                }
+            });
+            assert!(Arc::ptr_eq(
+                &unit,
+                &cache.load_script(&path, &sandbox).unwrap()
+            ));
+        }
     }
 }

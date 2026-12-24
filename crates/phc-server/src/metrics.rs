@@ -117,6 +117,7 @@ impl Metrics {
         use phc_vm::telemetry::Counter::*;
         for (name, counter) in [
             ("phc_script_compiles_total", Script),
+            ("phc_script_compilations_total", Unit),
             ("phc_function_compile_attempts_total", Function),
         ] {
             o.push_str(&format!(

@@ -1397,7 +1397,11 @@ impl RequestIsolate {
                 return Err(self.throw_error("ParseError", &e.to_string()));
             }
         };
-        self.exec_with_context(program.0, program.1)
+        self.exec_with_context(
+            program.program.clone(),
+            program.ctx.clone(),
+            Some(&program.entry),
+        )
     }
 
     pub fn exec_program(&mut self, program: Arc<Program>) -> Result<PhpValue, VmSignal> {
@@ -1407,13 +1411,14 @@ impl RequestIsolate {
             program.strict_types,
             None,
         ));
-        self.exec_with_context(program, ctx)
+        self.exec_with_context(program, ctx, None)
     }
 
     fn exec_with_context(
         &mut self,
         program: Arc<Program>,
         ctx: Arc<FileCtx>,
+        entry: Option<&crate::compiled::CompiledBody>,
     ) -> Result<PhpValue, VmSignal> {
         self.ctx_stack.push(ctx);
         self.hoist_declarations(&program.statements);
@@ -1421,7 +1426,19 @@ impl RequestIsolate {
             && self.ctx_stack.len() == 2
             && self.frames.len() == 1
             && !std::mem::replace(&mut self.plain_object_gc_claimed, true);
-        let result = self.exec_block_with_boundaries(&program.statements, main_boundary);
+        let result = if let Some(crate::compiled::CompiledBody::Verified(code)) = entry
+            && !main_boundary
+            && self.can_bind_chunk(code)
+            && !code
+                .chunk()
+                .local_names
+                .iter()
+                .any(|name| matches!(self.frame().vars.get(name), Some(crate::VarSlot::Ref(_))))
+        {
+            self.execute_verified_stmt_chunk(code)
+        } else {
+            self.exec_block_with_boundaries(&program.statements, main_boundary)
+        };
         self.ctx_stack.pop();
         match result {
             Ok(()) => Ok(PhpValue::Int(1)),

@@ -13,12 +13,19 @@ pub enum Counter {
     Open,
     CacheWaitNs,
     RootsWaitNs,
+    Unit,
 }
-pub type Counts = [u64; 9];
-static COUNTERS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+pub type Counts = [u64; 10];
+static COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 impl Counter {
     pub(crate) fn increment(self) {
+        #[cfg(test)]
+        match self {
+            Self::Unit => record_attempt(0),
+            Self::Function => record_attempt(1),
+            _ => {}
+        }
         COUNTERS[self as usize].fetch_add(1, Relaxed);
     }
     pub(crate) fn timed<T>(self, lock: impl FnOnce() -> T) -> T {
@@ -39,4 +46,20 @@ pub fn merge_worker(delta: Counts) {
     for (counter, n) in COUNTERS.iter().zip(delta) {
         counter.fetch_add(n, Relaxed);
     }
+}
+
+// Per-thread witnesses keep concurrent unit tests independent of process metrics.
+#[cfg(test)]
+thread_local! {
+    static ATTEMPTS: std::cell::Cell<[u64;3]> = const {std::cell::Cell::new([0;3])};
+}
+#[cfg(test)]
+pub(crate) fn attempts() -> [u64; 3] {
+    ATTEMPTS.get()
+}
+#[cfg(test)]
+pub(crate) fn record_attempt(index: usize) {
+    let mut counts = ATTEMPTS.get();
+    counts[index] += 1;
+    ATTEMPTS.set(counts);
 }

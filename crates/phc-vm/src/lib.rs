@@ -10,6 +10,7 @@ pub mod arena;
 pub mod builtins;
 pub mod bytecode;
 pub mod call;
+pub mod compiled;
 pub mod contracts;
 #[cfg(test)]
 mod encoding_experiment;

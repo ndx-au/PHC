@@ -26,6 +26,14 @@ fn loop_control(r: Result<(), VmSignal>) -> Result<LoopCtl, VmSignal> {
 }
 
 impl RequestIsolate {
+    fn statement_code(&self, stmt: &Stmt) -> Option<Arc<crate::bytecode::VerifiedChunk>> {
+        let ctx = self.current_ctx();
+        if ctx.unit.compiled.get().is_some() {
+            return ctx.unit.compiled().and_then(|unit| unit.loop_code(stmt));
+        }
+        crate::bytecode::compile_stmt(stmt).ok().map(Arc::new)
+    }
+
     pub fn exec_block(&mut self, stmts: &[Stmt]) -> Result<(), VmSignal> {
         self.exec_block_with_boundaries(stmts, false)
     }
@@ -99,18 +107,24 @@ impl RequestIsolate {
                     return Ok(());
                 };
                 let parent = self.current_ctx();
-                let ctx = Arc::new(scan_file_ctx(
-                    body,
-                    parent.file_path.clone(),
-                    parent.strict_types,
-                    Some(
-                        name.clone()
-                            .unwrap_or_default()
-                            .trim_start_matches('\\')
-                            .to_string(),
-                    )
-                    .filter(|n| !n.is_empty()),
-                ));
+                let ctx = parent
+                    .unit
+                    .compiled()
+                    .and_then(|unit| unit.namespace(stmt))
+                    .unwrap_or_else(|| {
+                        Arc::new(scan_file_ctx(
+                            body,
+                            parent.file_path.clone(),
+                            parent.strict_types,
+                            Some(
+                                name.clone()
+                                    .unwrap_or_default()
+                                    .trim_start_matches('\\')
+                                    .to_string(),
+                            )
+                            .filter(|n| !n.is_empty()),
+                        ))
+                    });
                 self.ctx_stack.push(ctx);
                 self.hoist_declarations(body);
                 let r = self.exec_block(body);
@@ -188,7 +202,7 @@ impl RequestIsolate {
                 Ok(())
             }
             Stmt::While { condition, body } => {
-                if let Ok(verified) = crate::bytecode::compile_stmt(stmt) {
+                if let Some(verified) = self.statement_code(stmt) {
                     match self.execute_verified_stmt_chunk(&verified) {
                         Ok(()) => return Ok(()),
                         Err(VmSignal::Error(crate::eval::VmError::RuntimeError {
@@ -209,7 +223,7 @@ impl RequestIsolate {
                 Ok(())
             }
             Stmt::DoWhile { body, condition } => {
-                if let Ok(verified) = crate::bytecode::compile_stmt(stmt) {
+                if let Some(verified) = self.statement_code(stmt) {
                     match self.execute_verified_stmt_chunk(&verified) {
                         Ok(()) => return Ok(()),
                         Err(VmSignal::Error(crate::eval::VmError::RuntimeError {
@@ -238,7 +252,7 @@ impl RequestIsolate {
                 update,
                 body,
             } => {
-                if let Ok(verified) = crate::bytecode::compile_stmt(stmt) {
+                if let Some(verified) = self.statement_code(stmt) {
                     match self.execute_verified_stmt_chunk(&verified) {
                         Ok(()) => return Ok(()),
                         Err(VmSignal::Error(crate::eval::VmError::RuntimeError {
@@ -698,37 +712,14 @@ impl RequestIsolate {
         if self.functions.contains_key(&key) {
             return;
         }
-        let address = Arc::as_ptr(body) as usize;
-        let cached = ctx.unit.functions.read().unwrap().get(&address).cloned();
-        let template = cached.unwrap_or_else(|| {
-            let yields = crate::language::contains_yield_stmts(body);
-            let bytecode = if yields {
-                None
-            } else {
-                crate::bytecode::compile_function(params, body, *returns_reference)
-                    .ok()
-                    .map(Arc::new)
-            };
-            let template = Arc::new(crate::registry::FunctionTemplate {
-                identity: crate::symbols::FunctionId::fresh(),
-                unit: ctx.unit.id,
-                symbol: ctx.unit.symbol(&key),
-                yields,
-                returns_reference: *returns_reference,
-                name: fq,
-                params: Arc::clone(params),
-                return_type: return_type.clone(),
-                body: Arc::clone(body),
-
-                bytecode,
+        let template = ctx
+            .unit
+            .compiled()
+            .and_then(|u| u.function(body))
+            .unwrap_or_else(|| {
+                let code = uncached_code(ctx, params, body, *returns_reference);
+                function_template(ctx, fq, params, body, *returns_reference, return_type, code)
             });
-            let mut functions = ctx.unit.functions.write().unwrap();
-            if functions.len() < 4096 {
-                functions.entry(address).or_insert(template).clone()
-            } else {
-                template
-            }
-        });
         let def = UserFunctionDef {
             template,
             ctx: ctx.clone(),
@@ -893,34 +884,18 @@ impl RequestIsolate {
                         }
                     }
                 }
-                let decl = Arc::new(m.clone());
-                let bytecode = m
-                    .body
-                    .as_ref()
-                    .and_then(|body| {
-                        crate::bytecode::compile_function(&m.params, body, m.returns_reference).ok()
-                    })
-                    .map(Arc::new);
-                let integer_leaf = bytecode
-                    .as_deref()
-                    .and_then(|bc| crate::integer_leaf::IntegerLeaf::lower(&def, m, bc))
-                    .map(Arc::new);
-                def.methods.insert(
-                    m.name.to_ascii_lowercase(),
-                    UserMethod {
-                        bytecode,
-                        integer_leaf,
-                        yields: m
-                            .body
-                            .as_ref()
-                            .is_some_and(|body| crate::language::contains_yield_stmts(body)),
-                        params: Arc::clone(&m.params),
-                        body: m.body.clone(),
-                        decl,
-                        owner: fq.clone(),
-                        ctx: Arc::clone(ctx),
-                    },
-                );
+                let mut method = ctx
+                    .unit
+                    .compiled()
+                    .and_then(|u| u.method(m))
+                    .unwrap_or_else(|| {
+                        let code = m.body.as_ref().and_then(|body| {
+                            uncached_code(ctx, &m.params, body, m.returns_reference)
+                        });
+                        compile_method(&def, m, ctx, code)
+                    });
+                method.owner = fq.clone();
+                def.methods.insert(m.name.to_ascii_lowercase(), method);
             }
 
             for (name, property) in imported {
@@ -1137,5 +1112,71 @@ fn simple_literal(expr: &Expr) -> Option<PhpValue> {
         Expr::Float(f) => f.parse::<f64>().ok().map(PhpValue::Float),
         Expr::ArrayLiteral(items) if items.is_empty() => Some(PhpValue::empty_array()),
         _ => None,
+    }
+}
+
+// Direct source/eval has no repository entry. A missing binding on a sealed
+// file generation must stay on AST fallback, never start another compiler.
+fn uncached_code(
+    ctx: &FileCtx,
+    params: &[phc_syntax::Param],
+    body: &[Stmt],
+    by_ref: bool,
+) -> Option<Arc<crate::bytecode::VerifiedChunk>> {
+    if ctx.unit.compiled.get().is_some() || crate::language::contains_yield_stmts(body) {
+        return None;
+    }
+    crate::bytecode::compile_function(params, body, by_ref)
+        .ok()
+        .map(Arc::new)
+}
+
+pub(crate) fn function_template(
+    ctx: &FileCtx,
+    name: String,
+    params: &Arc<Vec<phc_syntax::Param>>,
+    body: &Arc<Vec<Stmt>>,
+    returns_reference: bool,
+    return_type: &Option<String>,
+    bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
+) -> Arc<crate::registry::FunctionTemplate> {
+    let yields = bytecode.is_none() && crate::language::contains_yield_stmts(body);
+    Arc::new(crate::registry::FunctionTemplate {
+        identity: crate::symbols::FunctionId::fresh(),
+        unit: ctx.unit.id,
+        symbol: ctx.unit.symbol(&name.to_ascii_lowercase()),
+        yields,
+        returns_reference,
+        name,
+        params: params.clone(),
+        return_type: return_type.clone(),
+        body: body.clone(),
+        bytecode,
+    })
+}
+
+pub(crate) fn compile_method(
+    def: &ClassDef,
+    m: &phc_syntax::MethodDecl,
+    ctx: &Arc<FileCtx>,
+    bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
+) -> UserMethod {
+    let yields = bytecode.is_none()
+        && m.body
+            .as_ref()
+            .is_some_and(|body| crate::language::contains_yield_stmts(body));
+    let integer_leaf = bytecode
+        .as_deref()
+        .and_then(|bc| crate::integer_leaf::IntegerLeaf::lower(def, m, bc))
+        .map(Arc::new);
+    UserMethod {
+        bytecode,
+        integer_leaf,
+        yields,
+        params: m.params.clone(),
+        body: m.body.clone(),
+        decl: Arc::new(m.clone()),
+        owner: def.name.clone(),
+        ctx: ctx.clone(),
     }
 }

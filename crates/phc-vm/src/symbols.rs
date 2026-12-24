@@ -27,7 +27,7 @@ identity!(ClassId, u64, AtomicU64);
 identity!(FunctionId, u64, AtomicU64);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct SymbolId(u32);
+pub struct SymbolId(pub(crate) u32);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PropertySlot(pub(crate) u32);
 
@@ -52,7 +52,7 @@ pub(crate) struct Unit {
     pub id: UnitId,
     names: RwLock<IndexSet<String>>,
     captures: RwLock<std::collections::HashMap<usize, Arc<Capture>>>,
-    pub functions: RwLock<std::collections::HashMap<usize, Arc<crate::registry::FunctionTemplate>>>,
+    pub compiled: std::sync::OnceLock<std::sync::Weak<crate::compiled::CompiledUnit>>,
 }
 
 impl Default for Unit {
@@ -61,16 +61,27 @@ impl Default for Unit {
             id: UnitId::fresh(),
             names: Default::default(),
             captures: Default::default(),
-            functions: Default::default(),
+            compiled: Default::default(),
         }
     }
 }
 
+pub type SymbolTable = IndexSet<String>;
 impl Unit {
+    pub fn compiled(&self) -> Option<Arc<crate::compiled::CompiledUnit>> {
+        self.compiled.get()?.upgrade()
+    }
+    pub fn snapshot(&self) -> SymbolTable {
+        self.names.read().unwrap().clone()
+    }
+
     // Overflow falls back to the spelling already held by the declaration.
     pub fn symbol(&self, name: &str) -> Option<SymbolId> {
         if let Some(index) = self.names.read().unwrap().get_index_of(name) {
             return Some(SymbolId(index as u32));
+        }
+        if self.compiled.get().is_some() {
+            return None;
         }
         let mut names = self.names.write().unwrap();
         (names.len() < LIMIT).then(|| SymbolId(names.insert_full(name.to_owned()).0 as u32))
@@ -83,6 +94,9 @@ impl Unit {
         arrow: bool,
         uses: &[UseCapture],
     ) -> Arc<Capture> {
+        if let Some(capture) = self.compiled().and_then(|u| u.capture(body)) {
+            return capture;
+        }
         let key = Arc::as_ptr(body) as usize;
         if let Some(found) = self.captures.read().unwrap().get(&key)
             && Arc::ptr_eq(&found.body, body)

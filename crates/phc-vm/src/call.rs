@@ -1238,7 +1238,16 @@ impl RequestIsolate {
         self.invoke_user(
             Invocation {
                 is_generator_body: false,
-                bytecode: None,
+                bytecode: c
+                    .ctx
+                    .unit
+                    .compiled()
+                    .and_then(|u| u.closure_code(&c.body))
+                    .filter(|_| {
+                        !c.captured
+                            .values()
+                            .any(|slot| matches!(slot, crate::VarSlot::Ref(_)))
+                    }),
                 yields: c.yields,
                 returns_reference: c.returns_reference,
                 display_name: display,

@@ -2792,6 +2792,7 @@ dependencies = [
 name = "phc-vm"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "cap-std",
  "indexmap",
  "phc-syntax",
