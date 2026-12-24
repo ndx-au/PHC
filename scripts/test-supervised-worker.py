@@ -105,6 +105,8 @@ for ($i = 0; $i < 20; $i++) { $chunks[] = str_repeat('x', 8 * 1024 * 1024); }
 %s
 echo 'unexpected';
 """ % hold)
+    (public / "encoded.php").write_text(
+        "<?php echo $_POST['v'][0], ':', file_get_contents('php://input');")
     (public / "raw.php").write_text("<?php echo file_get_contents('php://input');")
 
     if PROCESS_GROUPS:
@@ -204,6 +206,16 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
             assert request(base + "/forms.php", multipart, headers) == (200, b"value:data.bin:\x00\xffdata")
             assert request(base + "/raw.php", b"\x00\xff", {"Content-Type": "application/octet-stream"}) == (
                 200, b"\x00\xff")
+
+            encoded = b"v%5B%5D=one+two&v[]=three"
+            assert request(base + "/encoded.php", encoded) == (200, b"one two:" + encoded)
+            status, samples = request(base + "/_phc/metrics")
+            assert status == 200
+            for stage in ("body_read", "queue", "materialize", "execution"):
+                key = f'phc_stage_seconds_count{{stage="{stage}"}} '.encode()
+                assert any(line.startswith(key) and int(line[len(key):]) > 0
+                           for line in samples.splitlines())
+            evidence.mark("form_transport_and_stages")
 
             evidence.mark("deadline_start", worker_pids=sorted(starting_pids))
             start = time.monotonic()

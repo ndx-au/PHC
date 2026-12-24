@@ -2,35 +2,120 @@
 //! response. Runs on a PHP pool thread (blocking).
 
 use crate::config::{AppConfig, ExecMode, ip_in};
-use crate::request::RequestHead;
+use crate::request::{RequestBody, RequestHead};
 use phc_value::{ArrayKey, PhpArray, PhpValue, string_from_bytes};
 use phc_vm::{ExtensionRegistry, RequestIsolate, ScriptCache, WarmState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[cfg(feature = "ndx")]
 use phc_ext::ndx::{BrokerClient, BrokerExecutor, NdxRequestContext};
 
-pub struct PhpJob {
-    #[cfg(feature = "ndx")]
-    pub wake: Arc<tokio::sync::Notify>,
-    pub script: PathBuf,
-    pub script_name: String,
-    pub path_info: Option<String>,
-    pub head: RequestHead,
-    pub post: PhpArray,
-    pub files: PhpArray,
-    pub raw_body: Vec<u8>,
-    pub uploads: Vec<PathBuf>,
-    pub request_id: String,
-    pub received_at: SystemTime,
-    pub deadline: Instant,
-    pub cancelled: Arc<std::sync::atomic::AtomicBool>,
+pub use crate::request::RequestEnvelope as PhpJob;
+
+/// Splits `a=1&b=2` at the `max`-th pair, matching PHP's `max_input_vars` truncation.
+fn truncate_pairs(body: &[u8], max: usize) -> (&[u8], bool) {
+    if max == 0 {
+        return (&[], !body.is_empty());
+    }
+    let mut seen = 0;
+    for (i, &c) in body.iter().enumerate() {
+        if c == b'&' {
+            seen += 1;
+            if seen >= max {
+                return (&body[..i], true);
+            }
+        }
+    }
+    (body, false)
+}
+
+fn parse_urlencoded(out: &mut PhpArray, body: &[u8], max_vars: usize, notes: &mut Vec<String>) {
+    let (kept, truncated) = truncate_pairs(body, max_vars);
+    if truncated {
+        notes.push(format!("PHP Warning:  Unknown: Input variables exceeded {max_vars}. To increase the limit change max_input_vars"));
+    }
+    phc_ext::http::parse_query_into(out, kept);
+}
+
+fn client_basename(name: &str) -> String {
+    name.rsplit(['/', '\\']).next().unwrap_or(name).to_string()
+}
+
+fn add_file_entry(files: &mut PhpArray, field: &str, entry: [(&str, PhpValue); 6]) {
+    let (base, rest) = match field.find('[') {
+        Some(p) => (&field[..p], &field[p..]),
+        None => (field, ""),
+    };
+    if base.is_empty() {
+        return;
+    }
+    for (attr, value) in entry {
+        phc_ext::http::insert_bracketed(files, &format!("{base}[{attr}]{rest}"), value);
+    }
+}
+
+#[derive(Default)]
+struct Materialized {
+    post: PhpArray,
+    files: PhpArray,
+    notes: Vec<String>,
+}
+
+fn materialize(body: &RequestBody, max: usize, max_files: usize) -> Materialized {
+    let mut out = Materialized::default();
+    match body {
+        RequestBody::Empty | RequestBody::Raw(_) => {}
+        RequestBody::UrlEncoded(bytes) => {
+            parse_urlencoded(&mut out.post, bytes, max, &mut out.notes);
+        }
+        RequestBody::Multipart(data) => {
+            for field in data.fields.iter().take(max) {
+                phc_ext::http::insert_bracketed(
+                    &mut out.post,
+                    &string_from_bytes(&field.name),
+                    PhpValue::from_string(string_from_bytes(&field.value)),
+                );
+            }
+            if data.vars_exceeded || data.fields.len() > max {
+                out.notes.push(format!(
+                    "PHP Warning:  Unknown: Input variables exceeded {max}"
+                ));
+            }
+            if data.files_exceeded {
+                out.notes.push(format!("PHP Warning:  Maximum number of allowable file uploads has been exceeded ({max_files})"));
+            }
+            for file in &data.files {
+                add_file_entry(
+                    &mut out.files,
+                    &file.field,
+                    [
+                        ("name", s(client_basename(&file.filename))),
+                        ("full_path", s(file.filename.clone())),
+                        ("type", s(file.ctype.clone())),
+                        ("tmp_name", s(file.tmp_name.clone())),
+                        ("error", PhpValue::Int(file.error)),
+                        ("size", PhpValue::Int(file.size)),
+                    ],
+                );
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_body(body: &RequestBody, max: usize) -> (String, String, Vec<String>) {
+    let out = materialize(body, max, 2);
+    let json = |a| PhpValue::from_array(a).to_json_value().to_string();
+    (json(out.post), json(out.files), out.notes)
 }
 
 #[derive(Debug, Default)]
 pub struct PhpResult {
+    pub materialize_us: u64,
+    pub execution_us: u64,
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -528,9 +613,16 @@ impl Engine {
         if let crate::request::RequestOrigin::Ndx { verified } = &job.head.origin {
             iso.set_service(Arc::new(verified.as_ref().clone()));
         }
+        let started = Instant::now();
+        let input = materialize(
+            &job.body,
+            self.cfg.server.max_input_vars,
+            self.cfg.server.max_file_uploads,
+        );
+        iso.diagnostics.extend(input.notes);
         let server = self.server_vars(&job, https, client);
         let mut get = PhpArray::new();
-        crate::request::parse_urlencoded(
+        parse_urlencoded(
             &mut get,
             job.head.query.as_bytes(),
             self.cfg.server.max_input_vars,
@@ -542,7 +634,7 @@ impl Engine {
             .map(parse_cookies)
             .unwrap_or_default();
         let mut request = get.clone();
-        for (k, v) in job.post.iter() {
+        for (k, v) in input.post.iter() {
             request.insert(k.clone(), v.clone());
         }
         iso.superglobals
@@ -550,14 +642,20 @@ impl Engine {
         iso.superglobals
             .insert("_GET".into(), PhpValue::from_array(get));
         iso.superglobals
-            .insert("_POST".into(), PhpValue::from_array(job.post));
+            .insert("_POST".into(), PhpValue::from_array(input.post));
         iso.superglobals
             .insert("_COOKIE".into(), PhpValue::from_array(cookie));
         iso.superglobals
-            .insert("_FILES".into(), PhpValue::from_array(job.files));
+            .insert("_FILES".into(), PhpValue::from_array(input.files));
         iso.superglobals
             .insert("_REQUEST".into(), PhpValue::from_array(request));
-        iso.raw_body = Arc::new(job.raw_body);
+        match job.body {
+            RequestBody::Raw(bytes) | RequestBody::UrlEncoded(bytes) => {
+                iso.raw_body = Arc::new(bytes.into())
+            }
+            RequestBody::Multipart(data) => drop(data),
+            RequestBody::Empty => {}
+        }
         for upload in &job.uploads {
             if iso.sandbox.grant_upload_read(upload).is_err() {
                 return PhpResult {
@@ -572,6 +670,8 @@ impl Engine {
             .paths
             .extend(job.uploads);
 
+        let materialize_us = started.elapsed().as_micros() as u64;
+        let run = Instant::now();
         let outcome = iso.execute_main(&job.script);
         let failed = outcome.fatal.is_some() || outcome.uncaught.is_some() || iso.request_failed;
         let body = iso.take_output();
@@ -593,6 +693,8 @@ impl Engine {
             status = 500;
         }
         PhpResult {
+            materialize_us,
+            execution_us: run.elapsed().as_micros() as u64,
             status,
             headers,
             body,

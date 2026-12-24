@@ -604,7 +604,7 @@ impl App {
             }
             Ok(bytes)
         });
-        let parsed = match tokio::time::timeout_at(
+        let mut parsed = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             parse_body(&head, body, self.limits(), &upload_dir),
         )
@@ -625,9 +625,11 @@ impl App {
             }
         };
         drop(body_timer);
-        for note in &parsed.notes {
-            eprintln!("[{request_id}] {note}");
-        }
+        // Only the parent owns unlink authority, including during IPC failure.
+        let uploads = match &mut parsed {
+            crate::request::RequestBody::Multipart(data) => std::mem::take(&mut data.uploads),
+            _ => Default::default(),
+        };
         let job = PhpJob {
             #[cfg(feature = "ndx")]
             wake: cancel.wake.clone(),
@@ -635,17 +637,13 @@ impl App {
             script_name,
             path_info,
             head,
-            post: parsed.post,
-            files: parsed.files,
-            raw_body: parsed.raw,
-            uploads: parsed.uploads.paths(),
+            body: parsed,
+            uploads: uploads.paths(),
             request_id: request_id.to_string(),
             received_at,
             deadline,
             cancelled,
         };
-        // Keeps staged uploads alive until PHP is done; dropping it unlinks unmoved files.
-        let uploads = parsed.uploads;
         self.metrics.php_executions.fetch_add(1, Ordering::Relaxed);
         let execution = Arc::clone(&self.execution);
         let queued_at = Instant::now();
@@ -656,8 +654,10 @@ impl App {
                 let _uploads = uploads;
                 let _admission = admission;
                 metrics.observe_stage(1, queued_at);
-                let _execution_timer = metrics.timer(2);
-                execution.run(runtime, job)
+                let result = execution.run(runtime, job)?;
+                metrics.record_us(2, result.materialize_us);
+                metrics.record_us(3, result.execution_us);
+                Ok(result)
             }),
         )
         .await

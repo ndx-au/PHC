@@ -6,10 +6,10 @@
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use phc_value::{PhpArray, PhpValue, string_from_bytes};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,13 +136,50 @@ impl UploadGuard {
     }
 }
 
+pub struct RequestEnvelope {
+    #[cfg(feature = "ndx")]
+    pub wake: std::sync::Arc<tokio::sync::Notify>,
+    pub script: PathBuf,
+    pub script_name: String,
+    pub path_info: Option<String>,
+    pub head: RequestHead,
+    pub body: RequestBody,
+    pub uploads: Vec<PathBuf>,
+    pub request_id: String,
+    pub received_at: SystemTime,
+    pub deadline: Instant,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub enum RequestBody {
+    Empty,
+    Raw(Bytes),
+    UrlEncoded(Bytes),
+    Multipart(MultipartData),
+}
+
 #[derive(Default)]
-pub struct ParsedBody {
-    pub post: PhpArray,
-    pub files: PhpArray,
-    pub raw: Vec<u8>,
+pub struct MultipartData {
+    pub fields: Vec<FormField>,
+    pub files: Vec<UploadedFile>,
     pub uploads: UploadGuard,
-    pub notes: Vec<String>,
+    pub vars_exceeded: bool,
+    pub files_exceeded: bool,
+}
+
+pub struct FormField {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UploadedFile {
+    pub field: String,
+    pub filename: String,
+    pub ctype: String,
+    pub tmp_name: String,
+    pub error: i64,
+    pub size: i64,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -163,34 +200,12 @@ where
     Ok(out)
 }
 
-/// Splits `a=1&b=2` at the `max`-th pair, matching PHP's `max_input_vars` truncation.
-fn truncate_pairs(body: &[u8], max: usize) -> (&[u8], bool) {
-    let mut seen = 0;
-    for (i, &c) in body.iter().enumerate() {
-        if c == b'&' {
-            seen += 1;
-            if seen >= max {
-                return (&body[..i], true);
-            }
-        }
-    }
-    (body, false)
-}
-
-pub fn parse_urlencoded(out: &mut PhpArray, body: &[u8], max_vars: usize, notes: &mut Vec<String>) {
-    let (kept, truncated) = truncate_pairs(body, max_vars);
-    if truncated {
-        notes.push(format!("PHP Warning:  Unknown: Input variables exceeded {max_vars}. To increase the limit change max_input_vars"));
-    }
-    phc_ext::http::parse_query_into(out, kept);
-}
-
 pub async fn parse_body<S, E>(
     head: &RequestHead,
     stream: S,
     limits: BodyLimits,
     upload_dir: &std::path::Path,
-) -> Result<ParsedBody, BodyError>
+) -> Result<RequestBody, BodyError>
 where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: Into<BoxError> + std::fmt::Display + 'static,
@@ -204,36 +219,23 @@ where
     }
     let ctype = head.header("content-type").unwrap_or("").to_string();
     let lower = ctype.to_ascii_lowercase();
-    let mut parsed = ParsedBody::default();
     let method_has_form = !matches!(head.method.as_str(), "GET" | "HEAD");
     if method_has_form && lower.starts_with("multipart/form-data") {
+        let mut parsed = MultipartData::default();
         let boundary =
             multer::parse_boundary(&ctype).map_err(|e| BodyError::Malformed(e.to_string()))?;
         parse_multipart(stream, boundary, limits, upload_dir, &mut parsed).await?;
-        return Ok(parsed);
+        return Ok(RequestBody::Multipart(parsed));
     }
     let raw = collect(stream, limits.max_body).await?;
+
+    if raw.is_empty() {
+        return Ok(RequestBody::Empty);
+    }
     if method_has_form && lower.starts_with("application/x-www-form-urlencoded") {
-        parse_urlencoded(&mut parsed.post, &raw, limits.max_vars, &mut parsed.notes);
-    }
-    parsed.raw = raw;
-    Ok(parsed)
-}
-
-fn client_basename(name: &str) -> String {
-    name.rsplit(['/', '\\']).next().unwrap_or(name).to_string()
-}
-
-fn add_file_entry(files: &mut PhpArray, field: &str, entry: [(&str, PhpValue); 6]) {
-    let (base, rest) = match field.find('[') {
-        Some(p) => (&field[..p], &field[p..]),
-        None => (field, ""),
-    };
-    if base.is_empty() {
-        return;
-    }
-    for (attr, value) in entry {
-        phc_ext::http::insert_bracketed(files, &format!("{base}[{attr}]{rest}"), value);
+        Ok(RequestBody::UrlEncoded(raw.into()))
+    } else {
+        Ok(RequestBody::Raw(raw.into()))
     }
 }
 
@@ -242,7 +244,7 @@ async fn parse_multipart<S, E>(
     boundary: String,
     limits: BodyLimits,
     upload_dir: &std::path::Path,
-    parsed: &mut ParsedBody,
+    parsed: &mut MultipartData,
 ) -> Result<(), BodyError>
 where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
@@ -266,36 +268,27 @@ where
             .map(|m| m.to_string())
             .unwrap_or_default();
         let Some(filename) = filename else {
+            vars += 1;
+            if vars > limits.max_vars {
+                parsed.vars_exceeded = true;
+                while field.chunk().await.map_err(map_err)?.is_some() {}
+                continue;
+            }
             let mut value = Vec::new();
             while let Some(chunk) = field.chunk().await.map_err(map_err)? {
                 value.extend_from_slice(&chunk);
             }
-            vars += 1;
-            if vars > limits.max_vars {
-                if vars == limits.max_vars + 1 {
-                    parsed.notes.push(format!(
-                        "PHP Warning:  Unknown: Input variables exceeded {}",
-                        limits.max_vars
-                    ));
-                }
-                continue;
-            }
-            phc_ext::http::insert_bracketed(
-                &mut parsed.post,
-                &name,
-                PhpValue::from_string(string_from_bytes(&value)),
-            );
+
+            parsed.fields.push(FormField {
+                name: name.into_bytes(),
+                value,
+            });
             continue;
         };
         file_count += 1;
         if file_count > limits.max_files {
+            parsed.files_exceeded = true;
             while field.chunk().await.map_err(map_err)?.is_some() {}
-            if file_count == limits.max_files + 1 {
-                parsed.notes.push(format!(
-                    "PHP Warning:  Maximum number of allowable file uploads has been exceeded ({})",
-                    limits.max_files
-                ));
-            }
             continue;
         }
         let tmp = tempfile::Builder::new()
@@ -329,21 +322,15 @@ where
         } else {
             String::new()
         };
-        add_file_entry(
-            &mut parsed.files,
-            &name,
-            [
-                ("name", PhpValue::from_string(client_basename(&filename))),
-                ("full_path", PhpValue::from_string(filename.clone())),
-                (
-                    "type",
-                    PhpValue::from_string(if keep { ctype } else { String::new() }),
-                ),
-                ("tmp_name", PhpValue::from_string(tmp_name)),
-                ("error", PhpValue::Int(error)),
-                ("size", PhpValue::Int(if keep { size as i64 } else { 0 })),
-            ],
-        );
+
+        parsed.files.push(UploadedFile {
+            field: name,
+            filename,
+            ctype: if keep { ctype } else { String::new() },
+            tmp_name,
+            error,
+            size: if keep { size as i64 } else { 0 },
+        });
         if keep {
             parsed.uploads.files.push(path);
         }
@@ -401,21 +388,55 @@ mod tests {
         )
         .await
         .unwrap();
-        let json =
-            serde_json::to_string(&PhpValue::from_array(parsed.files.clone()).to_json_value())
-                .unwrap();
+
+        let (post, json, _) = crate::engine::inspect_body(&parsed, LIMITS.max_vars);
+        let RequestBody::Multipart(parsed) = parsed else {
+            panic!()
+        };
         assert!(json.contains("\"name\":[\"a.txt\",\"\"]"), "{json}");
         assert!(json.contains("\"error\":[0,4]"), "{json}");
         assert!(json.contains("\"size\":[5,0]"), "{json}");
-        let post =
-            serde_json::to_string(&PhpValue::from_array(parsed.post.clone()).to_json_value())
-                .unwrap();
         assert_eq!(post, "{\"user\":{\"name\":\"Ada\"}}");
         let paths = parsed.uploads.paths();
         assert_eq!(paths.len(), 1);
         assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "hello");
         drop(parsed);
         assert!(!paths[0].exists(), "upload guard must unlink staged files");
+    }
+
+    #[tokio::test]
+    async fn multipart_truncates_variables_and_unlinks_on_oversized_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefix = multipart_body();
+        prefix.truncate(prefix.len() - 8);
+        prefix.extend_from_slice(b"--XX\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\n");
+        for size in [8, LIMITS.max_body as usize] {
+            let chunks = vec![
+                Ok::<_, std::io::Error>(Bytes::from(prefix.clone())),
+                Ok(Bytes::from(vec![b'x'; size])),
+                Ok(Bytes::from_static(b"\r\n--XX--\r\n")),
+            ];
+            let result = parse_body(
+                &head("multipart/form-data; boundary=XX"),
+                futures_util::stream::iter(chunks),
+                BodyLimits {
+                    max_vars: 1,
+                    ..LIMITS
+                },
+                dir.path(),
+            )
+            .await;
+            if size == 8 {
+                let body = result.unwrap();
+                let (post, _, notes) = crate::engine::inspect_body(&body, 1);
+                assert_eq!(post, r#"{"user":{"name":"Ada"}}"#);
+                assert_eq!(notes.len(), 1);
+                assert!(notes[0].contains("Input variables exceeded"));
+            } else {
+                assert!(matches!(result, Err(BodyError::TooLarge)));
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
     }
 
     #[tokio::test]
@@ -464,9 +485,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let json =
-            serde_json::to_string(&PhpValue::from_array(parsed.files.clone()).to_json_value())
-                .unwrap();
+
+        let (_, json, _) = crate::engine::inspect_body(&parsed, LIMITS.max_vars);
+        let RequestBody::Multipart(parsed) = parsed else {
+            panic!()
+        };
         assert!(json.contains("\"error\":1"), "{json}");
         assert!(parsed.uploads.is_empty());
         let tiny = BodyLimits {
@@ -505,11 +528,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let post =
-            serde_json::to_string(&PhpValue::from_array(parsed.post.clone()).to_json_value())
-                .unwrap();
+
+        let (post, _, notes) = crate::engine::inspect_body(&parsed, 2);
         assert_eq!(post, "{\"a\":\"1\",\"b\":[\"2\"]}");
-        assert_eq!(parsed.raw, b"a=1&b[]=2&c=3");
-        assert_eq!(parsed.notes.len(), 1);
+        let RequestBody::UrlEncoded(raw) = parsed else {
+            panic!()
+        };
+        assert_eq!(raw.as_ref(), b"a=1&b[]=2&c=3");
+        assert_eq!(notes.len(), 1);
     }
 }

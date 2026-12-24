@@ -2,8 +2,7 @@
 
 use crate::config::AppConfig;
 use crate::engine::{Engine, PhpJob, PhpResult};
-use crate::request::RequestHead;
-use phc_value::{ArrayKey, PhpArray, PhpValue};
+use crate::request::{FormField, MultipartData, RequestBody, RequestHead, UploadedFile};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -460,8 +459,9 @@ impl Supervisor {
                 .max(1) as u64;
             let (meta, body) = JobMeta::from_job(job, remaining);
             send_json(&mut ipc, &meta, METADATA_LIMIT)?;
-            send_frame(&mut ipc, &body)?;
-            drop(body);
+            for frame in body {
+                send_frame(&mut ipc, &frame)?;
+            }
             drop(meta);
             let meta: ResultMeta = recv_json(&mut ipc, METADATA_LIMIT)?;
             meta.validate()?;
@@ -475,6 +475,8 @@ impl Supervisor {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "worker deadline"));
             }
             Ok(PhpResult {
+                materialize_us: meta.materialize_us,
+                execution_us: meta.execution_us,
                 status: meta.status,
                 headers: meta.headers,
                 diagnostics: meta.diagnostics,
@@ -571,46 +573,83 @@ impl Write for Transfer<'_> {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Input {
-    Int(i64),
-    String(Arc<String>),
-    Array(Vec<(ArrayKey, Input)>),
+enum BodyMeta {
+    Empty,
+    Raw,
+    UrlEncoded,
+    Multipart {
+        count: usize,
+        files: Vec<UploadedFile>,
+        vars_exceeded: bool,
+        files_exceeded: bool,
+    },
 }
 
-impl Input {
-    fn array(array: &PhpArray) -> Self {
-        Self::Array(
-            array
-                .iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        PhpValue::Int(value) => Self::Int(*value),
-                        PhpValue::String(value) => Self::String(Arc::clone(value)),
-                        PhpValue::Array(value) => Self::array(value),
-                        _ => unreachable!(
-                            "request parser only constructs strings, integers and arrays"
-                        ),
-                    };
-                    (key.clone(), value)
-                })
-                .collect(),
-        )
+impl BodyMeta {
+    fn split(body: RequestBody) -> (Self, Vec<bytes::Bytes>) {
+        match body {
+            RequestBody::Empty => (Self::Empty, vec![]),
+            RequestBody::Raw(b) => (Self::Raw, vec![b]),
+            RequestBody::UrlEncoded(b) => (Self::UrlEncoded, vec![b]),
+            RequestBody::Multipart(data) => {
+                let meta = Self::Multipart {
+                    count: data.fields.len(),
+                    files: data.files,
+                    vars_exceeded: data.vars_exceeded,
+                    files_exceeded: data.files_exceeded,
+                };
+                (
+                    meta,
+                    data.fields
+                        .into_iter()
+                        .flat_map(|f| [f.name.into(), f.value.into()])
+                        .collect(),
+                )
+            }
+        }
     }
 
-    fn into_array(self) -> io::Result<PhpArray> {
-        let Self::Array(items) = self else {
-            return Err(io::Error::other("invalid request array"));
-        };
-        let mut array = PhpArray::with_capacity(items.len());
-        for (key, value) in items {
-            let value = match value {
-                Self::Int(value) => PhpValue::Int(value),
-                Self::String(value) => PhpValue::String(value),
-                value @ Self::Array(_) => PhpValue::from_array(value.into_array()?),
-            };
-            array.insert(key, value);
-        }
-        Ok(array)
+    fn read(
+        self,
+        input: &mut impl Read,
+        mut remaining: usize,
+        max_vars: usize,
+        max_files: usize,
+    ) -> io::Result<RequestBody> {
+        Ok(match self {
+            Self::Empty => RequestBody::Empty,
+            Self::Raw => RequestBody::Raw(recv_frame(input, remaining)?.into()),
+            Self::UrlEncoded => RequestBody::UrlEncoded(recv_frame(input, remaining)?.into()),
+            Self::Multipart {
+                count,
+                files,
+                vars_exceeded,
+                files_exceeded,
+            } => {
+                if count > max_vars || files.len() > max_files {
+                    return Err(io::Error::other("multipart count exceeds limit"));
+                }
+                let mut fields = Vec::new();
+                let mut next = || -> io::Result<Vec<u8>> {
+                    let bytes = recv_frame(input, remaining)?;
+                    remaining -= bytes.len();
+                    Ok(bytes)
+                };
+                for _ in 0..count {
+                    fields.push(FormField {
+                        name: next()?,
+                        value: next()?,
+                    });
+                }
+                RequestBody::Multipart(MultipartData {
+                    fields,
+                    files,
+                    vars_exceeded,
+                    files_exceeded,
+                    uploads: Default::default(),
+                })
+            }
+        })
     }
 }
 
@@ -620,8 +659,7 @@ struct JobMeta {
     script_name: String,
     path_info: Option<String>,
     head: RequestHead,
-    post: Input,
-    files: Input,
+    body: BodyMeta,
     uploads: Vec<PathBuf>,
     request_id: String,
     received_at: SystemTime,
@@ -629,25 +667,30 @@ struct JobMeta {
 }
 
 impl JobMeta {
-    fn from_job(job: PhpJob, remaining_ms: u64) -> (Self, Vec<u8>) {
+    fn from_job(job: PhpJob, remaining_ms: u64) -> (Self, Vec<bytes::Bytes>) {
+        let (body, frames) = BodyMeta::split(job.body);
         (
             Self {
                 script: job.script,
                 script_name: job.script_name,
                 path_info: job.path_info,
                 head: job.head,
-                post: Input::array(&job.post),
-                files: Input::array(&job.files),
+                body,
                 uploads: job.uploads,
                 request_id: job.request_id,
                 received_at: job.received_at,
                 remaining_ms,
             },
-            job.raw_body,
+            frames,
         )
     }
 
-    fn into_job(self, raw_body: Vec<u8>, frame_started: Instant) -> io::Result<PhpJob> {
+    fn into_job(
+        self,
+        input: &mut impl Read,
+        cfg: &AppConfig,
+        frame_started: Instant,
+    ) -> io::Result<PhpJob> {
         #[cfg(feature = "ndx-ingress")]
         if let crate::request::RequestOrigin::Ndx { verified } = &self.head.origin
             && (!verified.valid(&self.head.method)
@@ -663,9 +706,12 @@ impl JobMeta {
             script_name: self.script_name,
             path_info: self.path_info,
             head: self.head,
-            post: self.post.into_array()?,
-            files: self.files.into_array()?,
-            raw_body,
+            body: self.body.read(
+                input,
+                cfg.server.max_body_mb as usize * MIB,
+                cfg.server.max_input_vars,
+                cfg.server.max_file_uploads,
+            )?,
             uploads: self.uploads,
             request_id: self.request_id,
             received_at: self.received_at,
@@ -677,6 +723,8 @@ impl JobMeta {
 
 #[derive(Serialize, Deserialize)]
 struct ResultMeta {
+    materialize_us: u64,
+    execution_us: u64,
     counters: phc_vm::telemetry::Counts,
     #[cfg(feature = "ndx")]
     ndx: phc_ext::ndx::NdxMetrics,
@@ -771,7 +819,6 @@ pub fn run_supervised_worker() -> io::Result<()> {
 }
 
 fn worker_loop(cfg: AppConfig) -> io::Result<()> {
-    let max_body = cfg.server.max_body_mb as usize * MIB;
     let engine = Engine::new(Arc::new(cfg)).map_err(io::Error::other)?;
     let mut input = io::stdin().lock();
     let mut output = io::BufWriter::new(io::stdout().lock());
@@ -785,21 +832,30 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
         let frame_started = Instant::now();
         let input = &mut first.as_slice().chain(&mut input);
         let meta: JobMeta = recv_json(input, METADATA_LIMIT)?;
-        let body = recv_frame(input, max_body)?;
+        let job = meta.into_job(input, &engine.cfg, frame_started)?;
         #[cfg(feature = "ndx-ingress")]
-        if let crate::request::RequestOrigin::Ndx { verified } = &meta.head.origin {
-            let (script, name) = crate::ingress::handler(&engine.cfg, &meta.head)
+        if let crate::request::RequestOrigin::Ndx { verified } = &job.head.origin {
+            let (script, name) = crate::ingress::handler(&engine.cfg, &job.head)
                 .ok_or_else(|| io::Error::other("unbound ingress job"))?;
-            if script != meta.script
-                || name != meta.script_name
-                || body.len() > 256 << 10
-                || (verified.service.consequence == 1 && !body.is_empty())
+            let len = match &job.body {
+                RequestBody::Empty => 0,
+                RequestBody::Raw(b) | RequestBody::UrlEncoded(b) => b.len(),
+                RequestBody::Multipart(_) => {
+                    return Err(io::Error::other("invalid ingress multipart"));
+                }
+            };
+            if script != job.script
+                || name != job.script_name
+                || len > 256 << 10
+                || (verified.service.consequence == 1 && len != 0)
             {
                 return Err(io::Error::other("invalid ingress script or body"));
             }
         }
-        let result = engine.execute(meta.into_job(body, frame_started)?);
+        let result = engine.execute(job);
         let meta = ResultMeta {
+            materialize_us: result.materialize_us,
+            execution_us: result.execution_us,
             counters: phc_vm::telemetry::drain_worker(),
             #[cfg(feature = "ndx")]
             ndx: engine
@@ -821,6 +877,28 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+    #[test]
+    fn form_payloads_stay_out_of_metadata() {
+        let raw = bytes::Bytes::from_static(b"v[]=first&v[]=second");
+        let (meta, frames) = BodyMeta::split(RequestBody::UrlEncoded(raw.clone()));
+        assert_eq!(frames, [raw]);
+        assert_eq!(serde_json::to_string(&meta).unwrap(), r#""UrlEncoded""#);
+
+        let (meta, frames) = BodyMeta::split(RequestBody::Multipart(MultipartData {
+            fields: vec![FormField {
+                name: b"v[]".to_vec(),
+                value: vec![255; 1 << 20],
+            }],
+            ..Default::default()
+        }));
+        assert!(serde_json::to_vec(&meta).unwrap().len() < 128);
+        let mut wire = Vec::new();
+        for frame in frames {
+            send_frame(&mut wire, &frame).unwrap();
+        }
+        assert!(meta.read(&mut wire.as_slice(), 1 << 20, 1, 0).is_err());
+    }
+
     #[test]
     fn checked_frame_reads() {
         let mut data = Vec::new();

@@ -19,8 +19,8 @@ pub struct Metrics {
     #[cfg(feature = "ndx-ingress")]
     pub ingress_disconnects: AtomicU64,
     pub cancelled: AtomicU64,
-    stages_us: [AtomicU64; 3],
-    stages_count: [AtomicU64; 3],
+    stages_us: [AtomicU64; 4],
+    stages_count: [AtomicU64; 4],
     timeouts: AtomicU64,
     duration_buckets: [AtomicU64; BUCKETS_MS.len()],
     duration_sum_us: AtomicU64,
@@ -83,7 +83,11 @@ impl Metrics {
     }
 
     pub fn observe_stage(&self, stage: usize, started: Instant) {
-        self.stages_us[stage].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.record_us(stage, started.elapsed().as_micros() as u64);
+    }
+
+    pub(crate) fn record_us(&self, stage: usize, us: u64) {
+        self.stages_us[stage].fetch_add(us, Ordering::Relaxed);
         self.stages_count[stage].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -173,7 +177,10 @@ impl Metrics {
         o.push_str(
             "# TYPE phc_stage_seconds_sum counter\n# TYPE phc_stage_seconds_count counter\n",
         );
-        for (i, stage) in ["body", "queue", "execution"].iter().enumerate() {
+        for (i, stage) in ["body_read", "queue", "materialize", "execution"]
+            .iter()
+            .enumerate()
+        {
             o.push_str(&format!("phc_stage_seconds_sum{{stage=\"{stage}\"}} {}\nphc_stage_seconds_count{{stage=\"{stage}\"}} {}\n", g(&self.stages_us[i]) as f64 / 1e6, g(&self.stages_count[i])));
         }
         for (name, kind, v) in [
