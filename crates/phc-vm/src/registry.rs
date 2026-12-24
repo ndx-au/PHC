@@ -6,7 +6,7 @@ use phc_syntax::{
     Attribute, Expr, MethodDecl, Param, Program, PropertyDecl, Stmt, parse_php_source,
 };
 use phc_value::{ObjectId, PhpValue};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -24,6 +24,13 @@ pub struct FileCtx {
 }
 
 impl FileCtx {
+    pub fn display_file(&self) -> std::borrow::Cow<'_, str> {
+        self.file_path
+            .as_deref()
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_else(|| "Standard input code".into())
+    }
+
     /// Import each PHP symbol kind into its independent namespace.
     pub fn add_import(&mut self, kind: phc_syntax::ImportKind, full: &str, alias: &str) {
         let (map, alias) = match kind {
@@ -172,6 +179,8 @@ pub struct UserFunctionDef {
 
 #[derive(Debug, Clone)]
 pub struct UserMethod {
+    pub(crate) integer_leaf: Option<Arc<crate::integer_leaf::IntegerLeaf>>,
+    pub bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
     pub yields: bool,
     pub decl: Arc<MethodDecl>,
     pub params: Arc<Vec<Param>>,
@@ -211,6 +220,7 @@ pub struct ClassDef {
     pub native_methods: IndexMap<String, NativeMethodFn>,
     pub static_native_methods: Vec<String>,
     pub ctx: Arc<FileCtx>,
+    pub(crate) defaults_throwable: bool,
     pub resolved_defaults: Option<IndexMap<String, PhpValue>>,
     pub is_enum: bool,
     pub enum_backing: Option<String>,
@@ -248,6 +258,7 @@ impl ClassDef {
             native_methods: IndexMap::new(),
             static_native_methods: Vec::new(),
             ctx: Arc::new(FileCtx::default()),
+            defaults_throwable: false,
             resolved_defaults: None,
             is_enum: false,
             enum_backing: None,
@@ -378,101 +389,216 @@ pub trait PhcExtension: Send + Sync + 'static {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+impl FileStamp {
+    // Coarse clocks can give consecutive in-place writes identical timestamps.
+    // Recheck newly changed files until one read is outside that clock window.
+    fn recent(&self) -> bool {
+        #[cfg(unix)]
+        let changed = std::time::UNIX_EPOCH
+            + std::time::Duration::new(self.identity.2.max(0) as u64, self.identity.3 as u32);
+        #[cfg(not(unix))]
+        let changed = self.modified;
+        changed.elapsed().is_ok_and(|age| age.as_secs() < 2)
+    }
+
+    fn read(file: &std::fs::File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > phc_syntax::MAX_SOURCE_BYTES as u64 {
+            return Err(std::io::Error::other(
+                "invalid script or source exceeds read budget",
+            ));
+        }
+        Ok(Self {
+            modified: meta.modified()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+type Script = (Arc<Program>, Arc<FileCtx>);
+#[derive(Debug)]
 struct CachedScript {
     generation: u64,
-    source: Vec<u8>,
-    program: Arc<Program>,
+    stamp: FileStamp,
+    recent_source: Option<Arc<str>>,
+    script: Script,
 }
 
-/// Shared parsed-script cache. Requests share immutable `Arc<Program>` ASTs; entries are
-/// validated by bounded source content on each load; cache capacity is bounded.
+#[derive(Debug, Default)]
+struct Entries {
+    scripts: HashMap<PathBuf, CachedScript>,
+    order: BTreeMap<u64, PathBuf>,
+    bytes: u64,
+}
+impl Entries {
+    fn remove(&mut self, path: &Path) {
+        if let Some(old) = self.scripts.remove(path) {
+            self.order.remove(&old.generation);
+            self.bytes -= old.stamp.len;
+        }
+    }
+    fn hit(
+        &mut self,
+        path: &Path,
+        stamp: &FileStamp,
+        generation: u64,
+    ) -> Option<(Script, Option<Arc<str>>)> {
+        let cached = self.scripts.get_mut(path)?;
+        if &cached.stamp != stamp {
+            return None;
+        }
+        if generation > cached.generation {
+            let key = self.order.remove(&cached.generation).unwrap();
+            cached.generation = generation;
+            self.order.insert(generation, key);
+        }
+        Some((cached.script.clone(), cached.recent_source.clone()))
+    }
+}
+
+/// Share immutable programs and name resolution across isolates.
 #[derive(Debug, Clone, Default)]
 pub struct ScriptCache {
-    entries: Arc<RwLock<HashMap<PathBuf, CachedScript>>>,
+    entries: Arc<RwLock<Entries>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
 }
-
 impl ScriptCache {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn load_or_parse(&self, path: &Path) -> Result<Arc<Program>, VmError> {
         self.load_or_parse_sandbox(path, &crate::sapi::SandboxPolicy::default())
     }
-
-    /// I/O and parsing do not hold global locks. Publication generations prevent an older
-    /// load from replacing a newer load; every hit also validates exact content.
     pub fn load_or_parse_sandbox(
         &self,
         path: &Path,
         sandbox: &crate::sapi::SandboxPolicy,
     ) -> Result<Arc<Program>, VmError> {
+        self.load_script(path, sandbox).map(|script| script.0)
+    }
+    pub(crate) fn load_script(
+        &self,
+        path: &Path,
+        sandbox: &crate::sapi::SandboxPolicy,
+    ) -> Result<Script, VmError> {
+        use std::io::Read;
         let canon = crate::sapi::normalize_lexically(path);
         let error = |message: String| VmError::RuntimeError { message, line: 0 };
         let generation = self
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let source = match sandbox.fs_read(&canon, phc_syntax::MAX_SOURCE_BYTES) {
-            Ok(s) => s,
-            Err(e) => {
+        // Authorize every hit and inspect the same descriptor we would parse.
+        let (file, stamp) = sandbox
+            .fs_open_read(&canon)
+            .and_then(|file| {
+                let stamp = FileStamp::read(&file)?;
+                Ok((file, stamp))
+            })
+            .map_err(|e| {
                 if let Ok(mut entries) = self.entries.write()
                     && entries
+                        .scripts
                         .get(&canon)
                         .is_some_and(|c| c.generation <= generation)
                 {
                     entries.remove(&canon);
                 }
-                return Err(error(format!(
+                error(format!(
                     "Failed opening required '{}': {e}",
                     canon.display()
-                )));
-            }
+                ))
+            })?;
+        let hit = self
+            .entries
+            .write()
+            .ok()
+            .and_then(|mut entries| entries.hit(&canon, &stamp, generation));
+        let pending = match hit {
+            Some((script, None)) => return Ok(script),
+            Some((script, Some(source))) => Some((script, source)),
+            None => None,
         };
-        if let Ok(entries) = self.entries.read()
-            && let Some(cached) = entries.get(&canon)
-            && cached.source == source
+        let recent = stamp.recent();
+        let mut source = String::with_capacity(stamp.len as usize);
+        (&file)
+            .take(phc_syntax::MAX_SOURCE_BYTES as u64 + 1)
+            .read_to_string(&mut source)
+            .map_err(|e| error(e.to_string()))?;
+        if source.len() as u64 != stamp.len || FileStamp::read(&file).ok().as_ref() != Some(&stamp)
         {
-            return Ok(Arc::clone(&cached.program));
+            return Err(error("Script changed during read".into()));
         }
-        let text = std::str::from_utf8(&source)
-            .map_err(|_| error("PHP source must be valid UTF-8".into()))?;
+        if let Some((script, previous)) = pending
+            && previous.as_ref() == source
+        {
+            if !recent
+                && let Ok(mut entries) = self.entries.write()
+                && let Some(entry) = entries.scripts.get_mut(&canon)
+                && entry.generation == generation
+            {
+                entry.recent_source = None;
+            }
+            return Ok(script);
+        }
         let program = Arc::new(
-            parse_php_source(text, Some(canon.clone()))
+            parse_php_source(&source, Some(canon.clone()))
                 .map_err(|e| error(format!("{e} in {}", canon.display())))?,
         );
+        let ctx = Arc::new(crate::eval::scan_file_ctx(
+            &program.statements,
+            program.file_path.clone(),
+            program.strict_types,
+            None,
+        ));
+        let script = (program, ctx);
         let mut entries = self
             .entries
             .write()
             .map_err(|_| error("script cache unavailable".into()))?;
         if entries
+            .scripts
             .get(&canon)
             .is_some_and(|c| c.generation > generation)
         {
-            return Ok(program);
+            return Ok(script);
         }
-        let charge = source.len().saturating_mul(32);
-        let total: usize = entries
-            .values()
-            .map(|c| c.source.len().saturating_mul(32))
-            .sum();
-        if entries.len() >= 128 || total.saturating_add(charge) > 64 * 1024 * 1024 {
-            entries.clear();
+        // Retain the existing estimated AST budget as well as the count bound.
+        const SOURCE_BUDGET: u64 = 64 * 1024 * 1024 / 32;
+        entries.remove(&canon);
+        if stamp.len <= SOURCE_BUDGET {
+            while entries.scripts.len() >= 4096 || entries.bytes + stamp.len > SOURCE_BUDGET {
+                let oldest = entries.order.first_key_value().unwrap().1.clone();
+                entries.remove(&oldest);
+            }
+            entries.bytes += stamp.len;
+            entries.order.insert(generation, canon.clone());
+            entries.scripts.insert(
+                canon,
+                CachedScript {
+                    generation,
+                    stamp,
+                    recent_source: recent.then(|| Arc::from(source)),
+                    script: script.clone(),
+                },
+            );
         }
-        entries.insert(
-            canon,
-            CachedScript {
-                generation,
-                source,
-                program: Arc::clone(&program),
-            },
-        );
-        Ok(program)
+        Ok(script)
     }
-
     pub fn len(&self) -> usize {
-        self.entries.try_read().map(|g| g.len()).unwrap_or(0)
+        self.entries
+            .try_read()
+            .map(|g| g.scripts.len())
+            .unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -511,5 +637,75 @@ mod cache_regressions {
         std::fs::remove_file(&file).unwrap();
         assert!(cache.load_or_parse(&file).is_err());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn autoload_keeps_programs_and_contexts_hot_and_rechecks_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ScriptCache::new();
+        let sandbox = crate::SandboxPolicy::default();
+        let scripts: Vec<_> = (0..320)
+            .map(|i| {
+                let file = dir.path().join(format!("{i}.php"));
+                std::fs::write(&file, format!("<?php class C{i} {{}}")).unwrap();
+                let script = cache.load_script(&file, &sandbox).unwrap();
+                (file, script)
+            })
+            .collect();
+        for (file, (program, ctx)) in &scripts {
+            let hit = cache.load_script(file, &sandbox).unwrap();
+            assert!(Arc::ptr_eq(program, &hit.0) && Arc::ptr_eq(ctx, &hit.1));
+        }
+        let other = tempfile::tempdir().unwrap();
+        let restricted = crate::SandboxPolicy {
+            allowed_roots: vec![other.path().to_owned()],
+            ..Default::default()
+        };
+        assert!(cache.load_script(&scripts[0].0, &restricted).is_err());
+    }
+
+    #[test]
+    fn fresh_requests_execute_changed_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.php");
+        let cache = ScriptCache::new();
+        let registry = Arc::new(crate::core_registry());
+        for (i, value) in ["one", "two", "longer"].iter().enumerate() {
+            std::fs::write(&path, format!("<?php echo '{value}';")).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(100 + i as u64),
+                )
+                .unwrap();
+            let mut iso = RequestIsolate::new(registry.clone(), cache.clone());
+            iso.execute_main(&path);
+            assert_eq!(iso.take_output(), value.as_bytes());
+        }
+    }
+
+    #[test]
+    fn capacity_evicts_only_the_least_recently_used_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ScriptCache::new();
+        let load = |n: usize| {
+            let file = dir.path().join(format!("{n}.php"));
+            if !file.exists() {
+                std::fs::write(&file, "<?php return 1;").unwrap();
+            }
+            cache.load_or_parse(&file).unwrap()
+        };
+        let first = load(0);
+        let second = load(1);
+        for n in 2..4096 {
+            load(n);
+        }
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        load(4096);
+        assert_eq!(cache.len(), 4096);
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        assert!(!Arc::ptr_eq(&second, &load(1)));
     }
 }

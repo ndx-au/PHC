@@ -302,12 +302,18 @@ impl RequestIsolate {
             return Ok(());
         }
         let alloc_threshold = if self.limits.max_memory_bytes > 0 {
-            self.gc.threshold.min(2048)
+            // Keep the normal collection interval for roomy isolates and
+            // shorten it for small quotas (2,048 objects at 16 MiB).
+            self.gc
+                .threshold
+                .min((self.limits.max_memory_bytes / 8192).max(256))
         } else {
             self.gc.threshold
         };
         let near_memory_limit = self.limits.max_memory_bytes > 0
-            && self.current_estimated_bytes() >= (self.limits.max_memory_bytes * 3) / 4;
+            && self.gc_alloc_count >= 256
+            && self.current_estimated_bytes()
+                >= self.limits.max_memory_bytes - self.limits.max_memory_bytes / 4;
         if self.gc_alloc_count >= alloc_threshold || near_memory_limit {
             self.collect_cycles()?;
         }
@@ -405,6 +411,7 @@ impl<'a> Trace<'a> {
             self.charge()?;
             self.slots(frame.vars.values())?;
             self.values(&frame.args)?;
+            self.values(&frame.named_variadic)?;
             self.reference_ids(frame.returned_reference)?;
             if let Some(object) = frame.this_obj {
                 self.push(Edge::Object(object))?;
@@ -431,6 +438,9 @@ impl<'a> Trace<'a> {
         for (callable, args) in &iso.shutdown_functions {
             self.push(Edge::Value(callable))?;
             self.values(args)?;
+        }
+        for values in iso.static_props.values() {
+            self.values(values.values())?;
         }
         for class in iso.classes.values().chain(&iso.declared_classes) {
             self.charge()?;

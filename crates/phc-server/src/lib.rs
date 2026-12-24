@@ -15,9 +15,9 @@ mod rate_limit;
 pub mod request;
 pub mod router;
 pub mod static_files;
-#[cfg(any(target_os = "linux", target_os = "openbsd"))]
+#[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
 mod supervised;
-#[cfg(any(target_os = "linux", target_os = "openbsd"))]
+#[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
 pub use supervised::run_supervised_worker;
 
 pub use app::App;

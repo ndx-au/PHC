@@ -248,7 +248,7 @@ impl Default for SessionState {
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
     pub(crate) fs_roots: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<cap_std::fs::Dir>>>,
+        std::sync::Mutex<std::collections::HashMap<PathBuf, crate::filesystem::PinnedRoot>>,
     >,
     pub(crate) upload_reads:
         std::collections::HashMap<PathBuf, (std::sync::Arc<cap_std::fs::Dir>, std::ffi::OsString)>,
@@ -303,10 +303,8 @@ impl SandboxPolicy {
         if self.allowed_roots.is_empty() {
             return Ok(resolved);
         }
-        for root in &self.allowed_roots {
-            if resolved.starts_with(normalize_lexically(root)) {
-                return Ok(resolved);
-            }
+        if self.cap_path(&resolved).is_ok() {
+            return Ok(resolved);
         }
         Err(format!(
             "open_basedir restriction in effect. File({}) is not within the allowed path(s)",

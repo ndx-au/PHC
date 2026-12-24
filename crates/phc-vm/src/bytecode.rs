@@ -13,7 +13,6 @@ use crate::fast_hash::FxHashMap;
 use phc_syntax::{AssignOp, BinaryOp, Expr, Param, Stmt, UnaryOp};
 use phc_value::PhpValue;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use thiserror::Error;
 
 /// Maximum operand stack depth allowed for a single verified bytecode chunk.
@@ -77,6 +76,14 @@ pub enum Op {
     /// Loop back-edge hook to enforce execution deadline and memory limits.
     CheckLimits,
 
+    GetProperty(u32),
+    SetProperty(u32),
+    CallMethod {
+        receiver: u16,
+        name_const: u32,
+        argc: u16,
+        line: u32,
+    },
     CallNamed {
         name_const: u32,
         argc: u16,
@@ -106,9 +113,13 @@ pub struct Chunk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedChunk {
     inner: Chunk,
+    frame_free: bool,
 }
 
 impl VerifiedChunk {
+    pub(crate) fn frame_free(&self) -> bool {
+        self.frame_free
+    }
     #[inline]
     pub fn chunk(&self) -> &Chunk {
         &self.inner
@@ -201,6 +212,15 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
 
     while let Some((pc, depth)) = worklist.pop_front() {
         let op = chunk.code[pc];
+        if let Op::CallMethod { receiver: slot, .. } = op
+            && usize::from(slot) >= local_count
+        {
+            return Err(VerifyError::LocalOutOfBounds {
+                pc,
+                slot,
+                local_count,
+            });
+        }
         let (pops, pushes, fallthrough, jump_target): (usize, usize, bool, Option<u32>) = match op {
             Op::PushNull | Op::PushBool(_) | Op::PushInt(_) => (0, 1, true, None),
             Op::PushConst(idx) => {
@@ -285,7 +305,29 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
             Op::Jump(target) => (0, 0, false, Some(target)),
             Op::JumpIfFalse(target) | Op::JumpIfTrue(target) => (1, 0, true, Some(target)),
             Op::CheckLimits => (0, 0, true, None),
-            Op::CallNamed {
+            Op::GetProperty(index) | Op::SetProperty(index) => {
+                if index as usize >= const_count {
+                    return Err(VerifyError::ConstOutOfBounds {
+                        pc,
+                        index,
+                        const_count,
+                    });
+                }
+                (
+                    if matches!(op, Op::SetProperty(_)) {
+                        2
+                    } else {
+                        1
+                    },
+                    1,
+                    true,
+                    None,
+                )
+            }
+            Op::CallMethod {
+                name_const, argc, ..
+            }
+            | Op::CallNamed {
                 name_const, argc, ..
             } => {
                 if (name_const as usize) >= const_count {
@@ -295,7 +337,12 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
                         const_count,
                     });
                 }
-                (usize::from(argc), 1, true, None)
+                (
+                    usize::from(argc) + usize::from(matches!(op, Op::CallMethod { .. })),
+                    1,
+                    true,
+                    None,
+                )
             }
             Op::Echo => (1, 0, true, None),
             Op::Return => (1, 0, false, None),
@@ -368,7 +415,20 @@ pub fn verify_chunk(chunk: Chunk) -> Result<VerifiedChunk, VerifyError> {
         }
     }
 
-    Ok(VerifiedChunk { inner: chunk })
+    let frame_free = !chunk.local_names.iter().any(|n| n == "this")
+        && !chunk.code.iter().any(|op| {
+            matches!(
+                op,
+                Op::CallMethod { .. }
+                    | Op::GetProperty(_)
+                    | Op::SetProperty(_)
+                    | Op::CallNamed { .. }
+            )
+        });
+    Ok(VerifiedChunk {
+        inner: chunk,
+        frame_free,
+    })
 }
 
 struct LoopContext {
@@ -377,6 +437,7 @@ struct LoopContext {
 }
 
 struct Compiler {
+    bound: bool,
     code: Vec<Op>,
     lines: Vec<u32>,
     constants: Vec<PhpValue>,
@@ -389,6 +450,7 @@ struct Compiler {
 impl Compiler {
     fn new() -> Self {
         Self {
+            bound: false,
             code: Vec::new(),
             lines: Vec::new(),
             constants: Vec::new(),
@@ -431,6 +493,9 @@ impl Compiler {
         if name == "this" || is_superglobal_name(name) {
             return Err(CompileError::Unsupported("superglobal or $this"));
         }
+        self.allocate_slot(name)
+    }
+    fn allocate_slot(&mut self, name: &str) -> Result<u16, CompileError> {
         if let Some(&slot) = self.local_map.get(name) {
             return Ok(slot);
         }
@@ -644,7 +709,9 @@ impl Compiler {
                     self.emit(Op::StoreLocalPop(slot))?;
                     return Ok(());
                 }
-                Err(CompileError::Unsupported("non-local assignment"))
+                self.compile_expr(expr)?;
+                self.emit(Op::Pop)?;
+                Ok(())
             }
             Expr::Assign { op, target, value } => {
                 let Some(bin_op) = compound_assign_op(*op) else {
@@ -713,8 +780,58 @@ impl Compiler {
                 Ok(())
             }
             Expr::String(s) => {
-                let idx = self.add_const(PhpValue::String(Arc::clone(s)))?;
+                let idx = self.add_const(PhpValue::from_string(s))?;
                 self.emit(Op::PushConst(idx))?;
+                Ok(())
+            }
+            Expr::Variable(name) if self.bound && name == "this" => {
+                let slot = self.allocate_slot("this")?;
+                self.emit(Op::LoadLocal(slot))?;
+                Ok(())
+            }
+            Expr::PropertyFetch {
+                target,
+                property,
+                nullsafe: false,
+            } if self.bound => {
+                let Expr::String(name) = property.as_ref() else {
+                    return Err(CompileError::Unsupported("dynamic property"));
+                };
+                self.compile_expr(target)?;
+                let index = self.add_const(PhpValue::from_string(name))?;
+                self.emit(Op::GetProperty(index))?;
+                Ok(())
+            }
+            Expr::MethodCall {
+                target,
+                method,
+                args,
+                line,
+                nullsafe: false,
+            } if self.bound => {
+                let Expr::String(name) = method.as_ref() else {
+                    return Err(CompileError::Unsupported("dynamic method"));
+                };
+                let Expr::Variable(var) = target.as_ref() else {
+                    return Err(CompileError::Unsupported("dynamic receiver"));
+                };
+                let receiver = self.allocate_slot(var)?;
+                self.compile_expr(target)?;
+                for arg in args {
+                    if arg.name.is_some() || arg.unpack {
+                        return Err(CompileError::Unsupported("complex method argument"));
+                    }
+                    self.compile_expr(&arg.value)?;
+                }
+                let argc = u16::try_from(args.len())
+                    .map_err(|_| CompileError::Unsupported("argument count"))?;
+                let name_const = self.add_const(PhpValue::from_string(name))?;
+                self.emit(Op::CallMethod {
+                    receiver,
+                    name_const,
+                    argc,
+                    line: *line,
+                })?;
                 Ok(())
             }
             Expr::Variable(name) => {
@@ -850,6 +967,22 @@ impl Compiler {
                 Ok(())
             }
             Expr::Assign { op, target, value } => {
+                if self.bound
+                    && *op == AssignOp::Assign
+                    && let Expr::PropertyFetch {
+                        target: receiver,
+                        property,
+                        nullsafe: false,
+                    } = target.as_ref()
+                    && matches!(receiver.as_ref(),Expr::Variable(n) if n=="this")
+                    && let Expr::String(name) = property.as_ref()
+                {
+                    self.compile_expr(receiver)?;
+                    self.compile_expr(value)?;
+                    let index = self.add_const(PhpValue::from_string(name))?;
+                    self.emit(Op::SetProperty(index))?;
+                    return Ok(());
+                }
                 let Expr::Variable(name) = target.as_ref() else {
                     return Err(CompileError::Unsupported("non-local assignment"));
                 };
@@ -891,6 +1024,22 @@ impl Compiler {
                 let Expr::Constant(fn_name) = callee.as_ref() else {
                     return Err(CompileError::Unsupported("dynamic callee"));
                 };
+                if matches!(
+                    fn_name
+                        .trim_start_matches('\\')
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "eval"
+                        | "extract"
+                        | "compact"
+                        | "get_defined_vars"
+                        | "func_get_args"
+                        | "func_get_arg"
+                        | "func_num_args"
+                        | "debug_backtrace"
+                ) {
+                    return Err(CompileError::Unsupported("frame inspection"));
+                }
                 for arg in args {
                     if arg.name.is_some() || arg.unpack {
                         return Err(CompileError::Unsupported("named or unpacked call arg"));
@@ -901,7 +1050,7 @@ impl Compiler {
                 for arg in args {
                     self.compile_expr(&arg.value)?;
                 }
-                let name_const = self.add_const(PhpValue::String(Arc::from(fn_name.as_str())))?;
+                let name_const = self.add_const(PhpValue::from_string(fn_name))?;
                 self.current_line = *line;
                 self.emit(Op::CallNamed {
                     name_const,
@@ -956,17 +1105,17 @@ pub fn compile_function(
         return Err(CompileError::Unsupported("by-ref return"));
     }
     let mut compiler = Compiler::new();
+    compiler.bound = true;
     for p in params {
-        if p.by_ref || p.variadic || p.default.is_some() || p.type_hint.is_some() {
+        if p.by_ref || p.variadic {
             return Err(CompileError::Unsupported("complex parameter"));
         }
         compiler.intern_local(&p.name)?;
     }
     let param_count = u16::try_from(params.len()).map_err(|_| CompileError::TooManyLocals)?;
     compiler.compile_stmts(body)?;
-    // Implicit `return null;` if function falls off the end.
-    compiler.emit(Op::PushNull)?;
-    compiler.emit(Op::Return)?;
+    // Distinguish falling off the end from explicitly returning null.
+    compiler.emit(Op::Halt)?;
     compiler
         .finish(param_count)
         .map_err(|_| CompileError::Unsupported("verification failed"))

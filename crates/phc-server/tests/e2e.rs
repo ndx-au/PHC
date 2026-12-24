@@ -621,3 +621,91 @@ path="/v1"
         r#"["policy",false]"#
     );
 }
+
+#[test]
+fn sixteen_bodyless_clients_on_both_transports() {
+    let srv = start(ExecMode::Isolate, |cfg| cfg.server.workers = 4);
+    for fast in [false, true] {
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    if !fast {
+                        assert_eq!(get(srv.addr, "/index.php").status, 200);
+                        return;
+                    }
+                    let mut socket = TcpStream::connect(srv.fcgi).unwrap();
+                    let params = phc_server::fastcgi::encode_params(&[
+                        ("REQUEST_METHOD", "GET"),
+                        ("REQUEST_URI", "/index.php"),
+                    ]);
+                    for record in [
+                        fcgi_record(1, 1, &[0, 1, 0, 0, 0, 0, 0, 0]),
+                        fcgi_record(4, 1, &params),
+                        fcgi_record(4, 1, &[]),
+                        fcgi_record(5, 1, &[]),
+                    ] {
+                        socket.write_all(&record).unwrap();
+                    }
+                    let mut raw = Vec::new();
+                    socket.read_to_end(&mut raw).unwrap();
+                    assert!(String::from_utf8_lossy(&raw).contains("Status: 200 OK"));
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn transports_share_a_bounded_body_budget() {
+    let srv = start(ExecMode::Isolate, |cfg| {
+        cfg.server.max_body_mb = 1;
+        cfg.server.max_static_mb = 1;
+        cfg.server.max_upload_mb = 1;
+        cfg.server.max_buffered_body_mb = 1;
+        cfg.server.request_timeout_secs = 10;
+    });
+    let post = |len: usize| {
+        let mut socket = TcpStream::connect(srv.addr).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        write!(socket,"POST /index.php HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut status = [0; 12];
+        socket.read_exact(&mut status).unwrap();
+        (socket, status)
+    };
+    let fast = |len: &str| {
+        let mut socket = TcpStream::connect(srv.fcgi).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let params = phc_server::fastcgi::encode_params(&[
+            ("REQUEST_METHOD", "POST"),
+            ("REQUEST_URI", "/index.php"),
+            ("CONTENT_LENGTH", len),
+        ]);
+        for record in [
+            fcgi_record(1, 1, &[0, 1, 0, 0, 0, 0, 0, 0]),
+            fcgi_record(4, 1, &params),
+            fcgi_record(4, 1, &[]),
+            fcgi_record(5, 1, &[]),
+        ] {
+            socket.write_all(&record).unwrap();
+        }
+        let mut raw = Vec::new();
+        socket.read_to_end(&mut raw).unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+    assert_eq!(&post(1048577).1, b"HTTP/1.1 413");
+    assert!(fast("1048577").contains("Status: 413"));
+    // Continue is sent when Hyper first polls the body, after admission.
+    let (held, status) = post(1048576);
+    assert_eq!(&status, b"HTTP/1.1 100");
+    assert_eq!(&post(1048576).1, b"HTTP/1.1 503");
+    assert!(fast("1048576").contains("Status: 503"));
+    assert_eq!(get(srv.addr, "/index.php").status, 200);
+    assert_eq!(req(srv.addr, "HEAD", "/index.php", &[], b"").status, 200);
+    drop(held);
+}

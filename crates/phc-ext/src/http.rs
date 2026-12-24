@@ -1440,7 +1440,10 @@ fn getrusage(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult 
     Ok(PhpValue::empty_array())
 }
 
-fn memory_get_usage(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
+fn memory_get_usage(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    if arg_bool(ctx, 0, false) {
+        iso.reconcile_memory_accounting();
+    }
     Ok(PhpValue::Int(
         iso.reported_memory_usage() as i64 + 2 * 1024 * 1024,
     ))
@@ -1520,13 +1523,9 @@ fn debug_backtrace(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
             e.insert("object", PhpValue::Object(id));
         }
         if !ignore_args {
-            let mut args = PhpArray::new();
-            for a in &f.args {
-                args.push(a.clone());
-            }
-            e.insert("args", arr_val(args));
+            e.insert("args", arr_val(iso.trace_arguments(f)));
         }
-        e.insert("file", str_val(&f.caller_file));
+        e.insert("file", str_val(f.caller.display_file().as_ref()));
         e.insert("line", PhpValue::Int(f.caller_line.into()));
         out.push(arr_val(e));
     }

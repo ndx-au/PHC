@@ -1825,6 +1825,34 @@ fn compat_file_uri() {
     compat("file_uri");
 }
 
+#[cfg(unix)]
+#[test]
+fn sandbox_resolves_root_alias_but_blocks_escape() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("public");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&root).unwrap();
+    symlink(&root, &alias).unwrap();
+    let outside = dir.path().join("secret");
+    std::fs::write(&outside, b"secret").unwrap();
+    symlink(outside, root.join("leaf")).unwrap();
+    symlink(dir.path(), root.join("escape")).unwrap();
+    let mut iso = isolate();
+    iso.sandbox.allowed_roots = vec![alias.clone()];
+    std::fs::write(root.join("ok"), b"inside").unwrap();
+    let checked = iso.sandbox.check_path(&alias.join("ok")).unwrap();
+    assert_eq!(iso.sandbox.fs_read(&checked, 32).unwrap(), b"inside");
+    assert!(iso.sandbox.check_path(&alias.join("new")).is_ok());
+    for name in ["leaf", "escape/secret", "escape/new"] {
+        assert!(iso.sandbox.check_path(&alias.join(name)).is_err());
+    }
+    std::fs::remove_file(&alias).unwrap();
+    symlink(dir.path(), &alias).unwrap();
+    assert!(iso.sandbox.check_path(&alias.join("secret")).is_err());
+    assert_eq!(iso.sandbox.fs_read(&checked, 32).unwrap(), b"inside");
+}
+
 #[test]
 fn file_uri_does_not_bypass_filesystem_roots() {
     let dir = tempfile::tempdir().unwrap();

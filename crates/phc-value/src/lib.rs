@@ -181,7 +181,7 @@ impl ArrayKey {
     pub fn to_php_value(&self) -> PhpValue {
         match self {
             ArrayKey::Int(i) => PhpValue::Int(*i),
-            ArrayKey::Str(s) => PhpValue::String(Arc::clone(s)),
+            ArrayKey::Str(s) => PhpValue::from_string(s),
         }
     }
 }
@@ -524,7 +524,7 @@ pub enum PhpValue {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(Arc<str>),
+    String(Arc<String>),
     Array(Arc<PhpArray>),
     #[serde(skip)]
     Object(ObjectId),
@@ -542,7 +542,7 @@ impl PartialEq for PhpValue {
 
 impl PhpValue {
     pub fn from_string(s: impl AsRef<str>) -> Self {
-        PhpValue::String(Arc::from(s.as_ref()))
+        PhpValue::String(Arc::new(s.as_ref().to_owned()))
     }
 
     pub fn from_array(arr: PhpArray) -> Self {

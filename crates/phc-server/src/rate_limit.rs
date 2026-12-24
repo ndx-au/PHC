@@ -1,6 +1,6 @@
 //! Bounded, process-local per-client token buckets, shared by both transports.
 use crate::config::ServerSection;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -19,7 +19,12 @@ pub(crate) struct RateLimiter {
     rate: f64,
     burst: f64,
     capacity: usize,
-    clients: Mutex<HashMap<RateLimitKey, Bucket>>,
+    clients: Mutex<Clients>,
+}
+#[derive(Default)]
+struct Clients {
+    buckets: HashMap<RateLimitKey, Bucket>,
+    sweep: VecDeque<RateLimitKey>,
 }
 struct Bucket {
     tokens: f64,
@@ -31,7 +36,7 @@ impl RateLimiter {
             rate: cfg.requests_per_second as f64,
             burst: cfg.request_burst as f64,
             capacity: cfg.rate_limit_clients,
-            clients: Mutex::new(HashMap::new()),
+            clients: Mutex::default(),
         }
     }
     pub fn check(&self, ip: RateLimitKey, now: Instant) -> Result<(), u64> {
@@ -46,17 +51,29 @@ impl RateLimiter {
             _ => ip,
         };
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if !clients.contains_key(&ip) && clients.len() >= self.capacity {
-            // Only fully refilled clients can be forgotten without granting extra tokens.
-            clients.retain(|_, b| {
-                b.tokens + now.saturating_duration_since(b.updated).as_secs_f64() * self.rate
-                    < self.burst
-            });
-            if clients.len() >= self.capacity {
-                return Err((self.burst / self.rate).ceil().max(1.0) as u64);
+        let Clients { buckets, sweep } = &mut *clients;
+        if !buckets.contains_key(&ip) {
+            if buckets.len() >= self.capacity {
+                // Rotate a bounded sample. Keep indebted clients even if that
+                // means rejecting a new client until the next sweep.
+                for _ in 0..sweep.len().min(8) {
+                    let candidate = sweep.pop_front().unwrap();
+                    let b = &buckets[&candidate];
+                    if b.tokens + now.saturating_duration_since(b.updated).as_secs_f64() * self.rate
+                        >= self.burst
+                    {
+                        buckets.remove(&candidate);
+                        break;
+                    }
+                    sweep.push_back(candidate);
+                }
+                if buckets.len() >= self.capacity {
+                    return Err((self.burst / self.rate).ceil().max(1.0) as u64);
+                }
             }
+            sweep.push_back(ip);
         }
-        let b = clients.entry(ip).or_insert(Bucket {
+        let b = buckets.entry(ip).or_insert(Bucket {
             tokens: self.burst,
             updated: now,
         });
@@ -96,7 +113,7 @@ mod tests {
                 .check(RateLimitKey::Ip("192.0.2.1".parse().unwrap()), now)
                 .is_err()
         );
-        assert_eq!(limiter.clients.lock().unwrap().len(), 1);
+        assert_eq!(limiter.clients.lock().unwrap().buckets.len(), 1);
         assert_eq!(limiter.check(ip, now + Duration::from_millis(500)), Ok(()));
         assert_eq!(
             limiter.check(
@@ -105,6 +122,30 @@ mod tests {
             ),
             Ok(())
         );
-        assert_eq!(limiter.clients.lock().unwrap().len(), 1);
+        assert_eq!(limiter.clients.lock().unwrap().buckets.len(), 1);
+    }
+    #[test]
+    fn churn_never_resets_unpaid_buckets_or_grows_the_ring() {
+        let limiter = RateLimiter::new(&ServerSection {
+            requests_per_second: 1,
+            request_burst: 1,
+            rate_limit_clients: 16,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        let key = |i: u32| RateLimitKey::Ip(std::net::Ipv4Addr::from(i).into());
+        for i in 0..16 {
+            assert_eq!(limiter.check(key(i), now), Ok(()));
+        }
+        for i in 16..2016 {
+            assert_eq!(limiter.check(key(i), now), Err(1));
+        }
+        assert_eq!(limiter.check(key(0), now), Err(1));
+        for i in 16..32 {
+            assert_eq!(limiter.check(key(i), now + Duration::from_secs(1)), Ok(()));
+        }
+        let clients = limiter.clients.lock().unwrap();
+        assert_eq!(clients.sweep.len(), 16);
+        assert_eq!(clients.buckets.len(), 16);
     }
 }

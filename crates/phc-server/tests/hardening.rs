@@ -232,7 +232,7 @@ fn worker_rejects_reference_bearing_autoloaders() {
 #[cfg(feature = "ndx")]
 mod ndx {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{UnixListener, UnixStream},
@@ -243,7 +243,10 @@ mod ndx {
         memory: usize,
         max: usize,
     ) -> (tempfile::TempDir, Arc<App>, UnixListener) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let root = dir.path().join("public");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("index.php"), script).unwrap();
@@ -613,4 +616,35 @@ async fn ingress_never_inherits_ip_privileges_or_resets_on_rotation() {
             if n == 1 { 404 } else { 429 }
         );
     }
+}
+
+#[tokio::test]
+async fn body_leases_cover_declared_and_streamed_input() {
+    let (_dir, old) = app();
+    let mut cfg = (*old.cfg).clone();
+    cfg.server.max_in_flight = 4;
+    drop(old);
+    let app = App::new(cfg).unwrap();
+    let post = |len: &str| {
+        let mut h = head("/index.php");
+        h.method = "POST".into();
+        h.headers.push(("content-length".into(), len.into()));
+        h
+    };
+    let stream =
+        |bytes| futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![0; bytes]))]);
+    assert_eq!(app.dispatch(post("1048577"), stream(0)).await.status, 413);
+    let first = app.dispatch(post("1048576"), stream(1 << 20)).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(get(&app, "/index.php").await.status, 200);
+    assert_eq!(app.dispatch(post("1"), stream(1)).await.status, 503);
+    assert_eq!(
+        app.dispatch(head("/index.php"), stream(1)).await.status,
+        503
+    );
+    drop(first);
+    assert_eq!(
+        app.dispatch(head("/index.php"), stream(1)).await.status,
+        200
+    );
 }

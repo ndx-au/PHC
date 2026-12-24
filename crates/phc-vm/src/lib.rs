@@ -18,6 +18,7 @@ pub mod fast_hash;
 pub mod fiber;
 pub mod filesystem;
 pub mod heap;
+mod integer_leaf;
 pub mod language;
 pub mod ops;
 pub mod properties;
@@ -1009,5 +1010,29 @@ mod tests {
             "{outcome:?}"
         );
         assert!(iso.take_output().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn shared_definitions_have_request_local_static_values() {
+        let mut registry = core_registry();
+        let mut class = ClassDef::new("Shared");
+        class
+            .static_properties
+            .insert("n".into(), phc_value::PhpValue::Int(7));
+        registry.register_class(class);
+        let registry = Arc::new(registry);
+        for _ in 0..2 {
+            let mut iso = RequestIsolate::new(registry.clone(), ScriptCache::new());
+            assert!(iso.classes.is_empty());
+            assert!(iso.class_def("local").is_none());
+            iso.execute_source("<?php class Local extends Shared {public static $m=1;} echo Local::$n++, Local::$m++, Shared::$n, Local::$m;",None);
+            assert_eq!(String::from_utf8_lossy(&iso.take_output()), "7182");
+            assert_eq!(iso.classes.len(), 1);
+        }
     }
 }

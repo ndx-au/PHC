@@ -21,8 +21,11 @@ for those cases only. PHC executes a PHP subset and does not provide the Zend AB
 | Worker mode | Declaration snapshots, constants and named autoloaders, fresh request state | Bootstrap globals/statics, resources, arena objects and request closures cannot be shared |
 
 Default parser limits are 16 MiB source, 1,048,576 tokens, nesting 256 and expression chains
-128, with a thirty-second parse budget and a 1 MiB stack-growth guard. The script cache retains at most 128 entries and
-64 MiB estimated charge; it validates source bytes rather than trusting mtime alone.
+128, with a thirty-second parse budget and a 1 MiB stack-growth guard. The script cache evicts least recently used entries at
+4,096 scripts or 64 MiB estimated charge. Every lookup opens the file through
+the sandbox and validates modification time and size. Unix builds also check
+device, inode and change time. Deploy by atomic replacement on filesystems
+where timestamp precision could hide rapid same-size edits.
 These intentional limits may reject programs accepted by PHP. Test the actual app
 with both runtimes before deployment.
 

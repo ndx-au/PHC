@@ -12,7 +12,7 @@ fn entries(iso: &RequestIsolate, class: &str) -> Vec<(String, String)> {
         if !seen_classes.insert(owner.clone()) {
             continue;
         }
-        let Some(def) = iso.classes.get(&owner) else {
+        let Some(def) = iso.class_def(&owner) else {
             continue;
         };
         for name in def
@@ -55,16 +55,14 @@ fn owner_of(iso: &RequestIsolate, class: &str, name: &str) -> Option<String> {
 fn metadata(iso: &RequestIsolate, this: Option<ObjectId>) -> Option<ClassConstantMetadata> {
     let class = prop_str(iso, this, "class").to_ascii_lowercase();
     let key = iso.canonical_class_key(&class);
-    iso.classes
-        .get(&key)?
+    iso.class_def(&key)?
         .constant_metadata
         .get(&prop_str(iso, this, "name"))
         .cloned()
 }
 fn modifiers(iso: &RequestIsolate, owner: &str, name: &str) -> i64 {
     let visibility = iso
-        .classes
-        .get(owner)
+        .class_def(owner)
         .and_then(|c| c.constant_visibilities.get(name))
         .copied()
         .unwrap_or(Visibility::Public);
@@ -74,8 +72,7 @@ fn modifiers(iso: &RequestIsolate, owner: &str, name: &str) -> i64 {
         Visibility::Private => 4,
     };
     bits | if iso
-        .classes
-        .get(owner)
+        .class_def(owner)
         .and_then(|c| c.constant_metadata.get(name))
         .is_some_and(|m| m.is_final)
     {

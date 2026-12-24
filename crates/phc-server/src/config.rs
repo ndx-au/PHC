@@ -40,7 +40,7 @@ pub struct ServerSection {
     /// Requests allowed to wait for a PHP thread before the server answers 503.
     pub queue: usize,
     pub php_stack_mb: usize,
-    /// Enable per-process supervision on OpenBSD.
+    /// Enable process groups on OpenBSD or macOS. Darwin monitors RSS without a hard cap.
     pub supervised: bool,
     /// Absolute path to a delegated Linux cgroup v2 parent with memory enabled.
     pub supervised_cgroup: Option<PathBuf>,
@@ -398,9 +398,12 @@ impl AppConfig {
                 "supervised_cgroup requires Linux and an absolute cgroup v2 path".into(),
             ));
         }
-        if s.supervised && !cfg!(target_os = "openbsd") && s.supervised_cgroup.is_none() {
+        if s.supervised
+            && !cfg!(any(target_os = "openbsd", target_os = "macos"))
+            && s.supervised_cgroup.is_none()
+        {
             return Err(ConfigError::Invalid(
-                "supervised = true requires OpenBSD or a supervised_cgroup on Linux".into(),
+                "supervised = true requires OpenBSD, macOS or a supervised_cgroup on Linux".into(),
             ));
         }
         if s.is_supervised() && !(32..=4096).contains(&s.supervised_memory_mb) {
@@ -408,6 +411,13 @@ impl AppConfig {
                 "supervised_memory_mb must be 32–4096 MiB per worker".into(),
             ));
         }
+        // OpenBSD charges anonymous thread stacks against RLIMIT_DATA.
+        // Leave room for the runtime, request buffers and allocator overhead.
+        #[cfg(target_os = "openbsd")]
+        if s.is_supervised() && s.supervised_memory_mb.saturating_sub(s.php_stack_mb) < 48 {
+            return Err(ConfigError::Invalid("OpenBSD supervised_memory_mb must exceed php_stack_mb by at least 48 MiB; lower php_stack_mb or raise the worker limit".into()));
+        }
+
         if !(1..=128).contains(&s.workers)
             || s.requests_per_second > 100000
             || !(1..=100000).contains(&s.request_burst)
@@ -756,7 +766,10 @@ fn supervision_requires_native_isolation() {
     let mut cfg = AppConfig::default();
     assert!(!cfg.server.is_supervised());
     cfg.server.supervised = true;
-    assert_eq!(cfg.validate_limits().is_ok(), cfg!(target_os = "openbsd"));
+    assert_eq!(
+        cfg.validate_limits().is_ok(),
+        cfg!(any(target_os = "openbsd", target_os = "macos"))
+    );
     cfg.server.supervised_cgroup = Some("relative".into());
     assert!(cfg.validate_limits().is_err());
     cfg.server.supervised_cgroup = Some("/sys/fs/cgroup/delegated".into());
@@ -767,6 +780,13 @@ fn supervision_requires_native_isolation() {
     if cfg!(target_os = "openbsd") {
         cfg.server.supervised_cgroup = None;
         cfg.server.supervised = true;
+        for cap in [64, 96] {
+            cfg.server.supervised_memory_mb = cap;
+            cfg.server.php_stack_mb = 64;
+            assert!(cfg.validate_limits().is_err());
+            cfg.server.php_stack_mb = 8;
+            assert!(cfg.validate_limits().is_ok());
+        }
     }
     for limit in [0, 31, 4097] {
         cfg.server.supervised_memory_mb = limit;

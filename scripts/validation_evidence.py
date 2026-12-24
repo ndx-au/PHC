@@ -11,9 +11,17 @@ import time
 
 
 OPENBSD = sys.platform.startswith("openbsd")
+DARWIN = sys.platform == "darwin"
+PROCESS_GROUPS = OPENBSD or DARWIN
 
 
 def child_pids(pid):
+    if DARWIN:
+        # The RSS watchdog also spawns short-lived ps children.
+        rows = subprocess.check_output(["/bin/ps", "-axww", "-o", "pid=,ppid=,args="], text=True)
+        return {int(child) for child, parent, command in
+                (line.split(None, 2) for line in rows.splitlines())
+                if int(parent) == pid and command.endswith(" supervised-worker")}
     if OPENBSD:
         rows = subprocess.check_output(["ps", "-ax", "-o", "pid=,ppid="], text=True)
         return {int(child) for child, parent in map(str.split, rows.splitlines())
@@ -33,11 +41,11 @@ def openbsd_fds(pid):
 
 class Supervision:
     def __init__(self):
-        self.cgroup = None if OPENBSD else delegate_memory()
-        self.config = 'supervised = true' if OPENBSD else f'supervised_cgroup = "{self.cgroup}"'
+        self.cgroup = None if PROCESS_GROUPS else delegate_memory()
+        self.config = 'supervised = true' if PROCESS_GROUPS else f'supervised_cgroup = "{self.cgroup}"'
 
     def pids(self, parent):
-        if OPENBSD:
+        if PROCESS_GROUPS:
             children = child_pids(parent)
             assert all(os.getpgid(pid) == pid for pid in children)
             return children
@@ -58,7 +66,7 @@ def counters(path):
 
 
 def process_memory(pid):
-    if OPENBSD:
+    if PROCESS_GROUPS:
         rss = subprocess.check_output(["ps", "-p", str(pid), "-o", "rss="])
         return {"VmRSS": int(rss)}
     memory = {}

@@ -47,6 +47,26 @@ pub async fn serve(
     fs: &phc_vm::sapi::SandboxPolicy,
     max_bytes: usize,
 ) -> Response {
+    serve_bounded(None, head, path, fs, max_bytes).await
+}
+
+struct StaticBody {
+    data: Vec<u8>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+impl AsRef<[u8]> for StaticBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+pub(crate) async fn serve_bounded(
+    buffers: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    head: &RequestHead,
+    path: &Path,
+    fs: &phc_vm::sapi::SandboxPolicy,
+    max_bytes: usize,
+) -> Response {
     if !matches!(head.method.as_str(), "GET" | "HEAD") {
         return Response::text(405, "Method Not Allowed\n").header("Allow", "GET, HEAD");
     }
@@ -100,21 +120,34 @@ pub async fn serve(
             .push(("Content-Length".into(), meta.len().to_string()));
         return r;
     }
+    // Static response memory has its own budget. Hold it through the blocking
+    // read and through the final Bytes clone, including cancellation.
+    let size = meta.len();
+    let Ok(permit) = buffers
+        .map(|pool| pool.try_acquire_many_owned(size.div_ceil(1 << 20) as u32))
+        .transpose()
+    else {
+        return Response::text(503, "Service Unavailable: static buffer capacity\n")
+            .header("Retry-After", "1");
+    };
     let read = tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let mut data = Vec::new();
-        file.take(max_bytes as u64 + 1).read_to_end(&mut data)?;
-        if data.len() > max_bytes {
-            return Err(std::io::Error::other("static asset exceeds limit"));
+        let mut data = Vec::with_capacity(size as usize);
+        file.take(size).read_to_end(&mut data)?;
+        if data.len() as u64 != size {
+            return Err(std::io::Error::other("static asset changed"));
         }
-        Ok::<_, std::io::Error>(data)
+        Ok::<_, std::io::Error>(StaticBody {
+            data,
+            _permit: permit,
+        })
     })
     .await;
     match read {
         Ok(Ok(data)) => Response {
             status: 200,
             headers: validators,
-            body: Bytes::from(data),
+            body: Bytes::from_owner(data),
         },
         _ => Response::text(404, "Not Found\n"),
     }

@@ -178,3 +178,45 @@ fn xsl_extension_remains_opt_in_by_default() {
     let out = run_php(r#"echo extension_loaded('xsl') ? 'loaded' : 'absent';"#);
     assert_eq!(out, "absent");
 }
+
+#[test]
+fn xpath_tracks_mutations_through_results_and_lazy_children() {
+    let out = run_php(
+        r#"
+$d = new DOMDocument();
+$d->loadXML('<root><item>one</item><item>two</item></root>');
+$x = new DOMXPath($d);
+echo $x->query('//item')->length, "\n";
+$second = $x->query('//item')->item(1);
+$second->setAttribute('flag', 'on');
+echo $x->query('//item[@flag="on"]')->item(0)->textContent, "\n";
+$root = $d->documentElement;
+echo $root->firstChild->nextSibling->textContent, "\n";
+$extra = $d->createElement('item', 'three');
+$root->appendChild($extra);
+echo $x->evaluate('count(//item)'), ':', $root->textContent, "\n";
+$root->removeChild($extra);
+echo $x->query('//item')->length, "\n";
+$d->loadXML('<new><leaf/></new>');
+echo $d->documentElement->nodeName, ':', $x->query('//item')->length, "\n";
+"#,
+    );
+    assert_eq!(out, "2\ntwo\ntwo\n3:onetwothree\n2\nnew:0\n");
+}
+
+#[test]
+fn loading_and_counting_do_not_wrap_descendants() {
+    let mut iso = RequestIsolate::new(Arc::new(phc_ext::default_registry()), ScriptCache::new());
+    let outcome = iso.execute_source(
+        r#"<?php
+$d = new DOMDocument();
+$d->loadXML('<root>' . str_repeat('<item>text</item>', 1000) . '</root>');
+$x = new DOMXPath($d);
+echo $x->evaluate('count(//item)'), ':', $x->evaluate('count(//item)');
+"#,
+        None,
+    );
+    assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+    assert_eq!(iso.take_output(), b"1000:1000");
+    assert!(iso.arena.len() < 10);
+}

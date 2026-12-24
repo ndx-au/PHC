@@ -107,6 +107,7 @@ impl PhpResource for FiberState {
         if let Some(saved) = &self.saved {
             for frame in &saved.frames {
                 values.extend(frame.args.iter());
+                values.extend(frame.named_variadic.iter());
                 for slot in frame.vars.values() {
                     if let VarSlot::Value(v) = slot {
                         values.push(v);

@@ -475,10 +475,10 @@ pub enum Expr {
         #[serde(default)]
         returns_reference: bool,
         is_static: bool,
-        params: Vec<Param>,
+        params: Arc<Vec<Param>>,
         uses: Vec<UseCapture>,
         return_type: Option<String>,
-        body: Vec<Stmt>,
+        body: Arc<Vec<Stmt>>,
         is_arrow: bool,
     },
     Isset(Vec<Expr>),

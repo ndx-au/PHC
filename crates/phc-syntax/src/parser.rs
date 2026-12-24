@@ -2018,10 +2018,10 @@ impl Parser {
             return Ok(Expr::Closure {
                 returns_reference,
                 is_static,
-                params,
+                params: Arc::new(params),
                 uses: Vec::new(),
                 return_type,
-                body: vec![Stmt::Return(Some(body_expr))],
+                body: Arc::new(vec![Stmt::Return(Some(body_expr))]),
                 is_arrow: true,
             });
         }
@@ -2050,10 +2050,10 @@ impl Parser {
         Ok(Expr::Closure {
             returns_reference,
             is_static,
-            params,
+            params: Arc::new(params),
             uses,
             return_type,
-            body,
+            body: Arc::new(body),
             is_arrow: false,
         })
     }

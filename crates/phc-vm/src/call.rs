@@ -24,6 +24,7 @@ pub enum MethodRef {
 
 #[derive(Clone)]
 pub struct Invocation {
+    pub bytecode: Option<Arc<crate::bytecode::VerifiedChunk>>,
     pub yields: bool,
     pub is_generator_body: bool,
     pub returns_reference: bool,
@@ -42,6 +43,27 @@ pub struct Invocation {
 const SCALAR_TYPES: &[&str] = &[
     "null", "int", "float", "string", "bool", "array", "false", "true", "void", "never",
 ];
+
+// PHP prints union members in canonical order in diagnostics, regardless
+// of their order in the declaration.
+fn diagnostic_type(hint: &str) -> String {
+    let mut parts: Vec<_> = hint.split('|').map(str::trim).collect();
+    parts.sort_by_key(|part| match part.to_ascii_lowercase().as_str() {
+        "callable" => 1,
+        "object" => 2,
+        "array" => 3,
+        "string" => 4,
+        "int" => 5,
+        "float" => 6,
+        "bool" | "true" | "false" => 7,
+        "null" => 8,
+        _ => 0,
+    });
+    if let [ty, "null"] = parts.as_slice() {
+        return format!("?{ty}");
+    }
+    parts.join("|")
+}
 
 impl RequestIsolate {
     // ----- arguments -----
@@ -184,20 +206,45 @@ impl RequestIsolate {
         args: &[CallArg],
         params: Option<&[Param]>,
     ) -> Result<EvaluatedArgs, VmSignal> {
+        self.eval_call_args(args, params, None)
+    }
+
+    pub(crate) fn eval_call_args(
+        &mut self,
+        args: &[CallArg],
+        params: Option<&[Param]>,
+        callee: Option<&str>,
+    ) -> Result<EvaluatedArgs, VmSignal> {
         let mut positional = Vec::new();
         let mut named = IndexMap::new();
         let mut paths = Vec::new();
         for arg in args {
-            let by_ref = params
-                .and_then(|ps| {
-                    arg.name
-                        .as_ref()
-                        .and_then(|n| ps.iter().find(|p| &p.name == n))
-                        .or_else(|| ps.get(positional.len()))
-                        .or_else(|| ps.last().filter(|p| p.variadic))
-                })
-                .is_some_and(|p| p.by_ref);
-            let (value, path) = if by_ref && !arg.unpack {
+            let parameter = params.and_then(|ps| {
+                arg.name
+                    .as_ref()
+                    .and_then(|n| ps.iter().find(|p| &p.name == n))
+                    .or_else(|| ps.get(positional.len()))
+                    .or_else(|| ps.last().filter(|p| p.variadic))
+            });
+            let (value, path) = if let Some(param) = parameter.filter(|p| p.by_ref && !arg.unpack) {
+                if let Some(name) = callee
+                    && !self.is_lvalue_expr(&arg.value)
+                    && !matches!(
+                        arg.value,
+                        Expr::MethodCall { .. }
+                            | Expr::FunctionCall { .. }
+                            | Expr::StaticCall { .. }
+                    )
+                {
+                    return Err(self.throw_error(
+                        "Error",
+                        &format!(
+                            "{name}(): Argument #{} (${}) could not be passed by reference",
+                            positional.len() + 1,
+                            param.name
+                        ),
+                    ));
+                }
                 let path = self.resolve_lpath(&arg.value)?;
                 let id = self.make_path_ref(&path)?;
                 (
@@ -241,7 +288,7 @@ impl RequestIsolate {
                     let param = params.and_then(|ps| match &key {
                         PhpValue::String(name) => ps
                             .iter()
-                            .find(|p| p.name == name.as_ref())
+                            .find(|p| p.name == name.as_str())
                             .or_else(|| ps.last().filter(|p| p.variadic)),
                         _ => ps
                             .get(positional.len())
@@ -333,7 +380,7 @@ impl RequestIsolate {
 
     pub fn invoke_user(
         &mut self,
-        inv: Invocation,
+        mut inv: Invocation,
         positional: Vec<PhpValue>,
         mut named: IndexMap<String, PhpValue>,
     ) -> CallResult {
@@ -366,8 +413,9 @@ impl RequestIsolate {
         }
         let incoming = self.argument_paths.take();
         let direct_refs = incoming.is_some();
-        let mut parameter_refs = IndexMap::new();
-        let mut variadic_arrays = IndexMap::new();
+        // Build the final variable table directly, while paths still refer to the caller.
+        let mut vars: crate::fast_hash::FxIndexMap<String, VarSlot> =
+            inv.captured.take().into_iter().flatten().collect();
         if let Some(paths) = &incoming {
             for (i, param) in inv.params.iter().enumerate().filter(|(_, p)| p.by_ref) {
                 if param.variadic {
@@ -392,7 +440,10 @@ impl RequestIsolate {
                         rest.insert(key.clone(), self.refs.get(id).cloned().unwrap_or_default());
                         rest.bind_reference(key, id);
                     }
-                    variadic_arrays.insert(param.name.clone(), PhpValue::from_array(rest));
+                    vars.insert(
+                        param.name.clone(),
+                        VarSlot::Value(PhpValue::from_array(rest)),
+                    );
                     self.has_container_refs = true;
                     continue;
                 }
@@ -406,48 +457,34 @@ impl RequestIsolate {
                         );
                     };
                     let id = self.make_path_ref(path)?;
-                    parameter_refs.insert(param.name.clone(), id);
+                    vars.insert(param.name.clone(), VarSlot::Ref(id));
                 }
             }
         }
-        let caller_strict = self.current_ctx().strict_types;
+        let caller = self.current_ctx();
         let caller_line = self.current_line;
-        let caller_file = self.current_file();
-        let frame = CallFrame {
-            caller_file: caller_file.clone(),
+        let positional_count = positional.len();
+        self.frames.push(CallFrame {
+            caller: Arc::clone(&caller),
             caller_line,
-            argument_names: inv
-                .params
-                .iter()
-                .take_while(|p| !p.variadic)
-                .map(|p| p.name.clone())
-                .collect(),
+            parameters: Arc::clone(&inv.params),
+            named_variadic: None,
             returns_reference: inv.returns_reference,
             returned_reference: None,
-            vars: inv
-                .captured
-                .clone()
-                .map(|m| m.into_iter().collect())
-                .unwrap_or_default(),
+            vars,
             this_obj: inv.this,
-            class: inv.class.clone(),
-            static_class: inv.static_class.clone(),
-            function_name: Some(inv.func_name.clone()),
-            args: positional.clone(),
-        };
-        self.frames.push(frame);
-        for (name, id) in parameter_refs {
-            self.bind_ref(&name, id);
-        }
-        for (name, array) in variadic_arrays {
-            self.set_var(&name, array);
-        }
+            class: inv.class.take(),
+            static_class: inv.static_class.take(),
+            function_name: Some(std::mem::take(&mut inv.func_name)),
+            args: positional,
+        });
         self.ctx_stack.push(Arc::clone(&inv.ctx));
+        let caller_file = caller.display_file();
         let mut result = self.bind_and_run(
             &inv,
-            &positional,
+            positional_count,
             &mut named,
-            caller_strict,
+            caller.strict_types,
             caller_line,
             &caller_file,
         );
@@ -484,7 +521,7 @@ impl RequestIsolate {
     fn bind_and_run(
         &mut self,
         inv: &Invocation,
-        positional: &[PhpValue],
+        positional_count: usize,
         named: &mut IndexMap<String, PhpValue>,
         caller_strict: bool,
         caller_line: u32,
@@ -497,7 +534,25 @@ impl RequestIsolate {
             .map(|i| i + 1)
             .unwrap_or(0);
         let has_variadic = params.iter().any(|p| p.variadic);
-        let passed = positional.len() + named.len();
+        if !has_variadic
+            && let Some(k) = named
+                .keys()
+                .find(|key| !params.iter().any(|p| &p.name == *key))
+        {
+            return Err(self.throw_error("Error", &format!("Unknown named parameter ${k}")));
+        }
+        if !named.is_empty()
+            && let Some(p) = params
+                .iter()
+                .take(positional_count)
+                .find(|p| !p.variadic && named.contains_key(&p.name))
+        {
+            return Err(self.throw_error(
+                "Error",
+                &format!("Named parameter ${} overwrites previous argument", p.name),
+            ));
+        }
+        let passed = positional_count + named.len();
         let actual_count = params
             .iter()
             .enumerate()
@@ -505,7 +560,7 @@ impl RequestIsolate {
             .map(|(i, _)| i + 1)
             .max()
             .unwrap_or(0)
-            .max(positional.len());
+            .max(positional_count);
         self.frame_mut().args.resize(actual_count, PhpValue::Null);
 
         for (i, p) in params.iter().enumerate() {
@@ -519,7 +574,7 @@ impl RequestIsolate {
                     PhpArray::new()
                 };
                 if !p.by_ref {
-                    for v in positional.iter().skip(i) {
+                    for v in self.frame().args.iter().take(positional_count).skip(i) {
                         rest.push(v.clone());
                     }
                     for (k, v) in named.drain(..) {
@@ -556,17 +611,22 @@ impl RequestIsolate {
                 }
                 for (offset, value) in rest
                     .values()
-                    .take(positional.len().saturating_sub(i))
+                    .take(positional_count.saturating_sub(i))
                     .enumerate()
                 {
                     self.frame_mut().args[i + offset] = value.clone();
                 }
-                self.set_var(&p.name, PhpValue::from_array(rest));
+                let has_named = rest.len() > positional_count.saturating_sub(i);
+                let value = PhpValue::from_array(rest);
+                if has_named {
+                    self.frame_mut().named_variadic = Some(value.clone());
+                }
+                self.set_var(&p.name, value);
                 break;
             }
             let mut from_default = false;
-            let value = if i < positional.len() {
-                positional[i].clone()
+            let value = if i < positional_count {
+                self.frame().args[i].clone()
             } else if let Some(v) = named.shift_remove(&p.name) {
                 v
             } else if let Some(d) = &p.default {
@@ -625,10 +685,6 @@ impl RequestIsolate {
                 value,
             )?;
         }
-        if !has_variadic && let Some((k, _)) = named.first() {
-            let msg = format!("Unknown named parameter ${k}");
-            return Err(self.throw_error("Error", &msg));
-        }
         for (i, p) in params.iter().enumerate().take_while(|(_, p)| !p.variadic) {
             if i < self.frame().args.len()
                 && let Some(value) = self.read_var(&p.name)
@@ -637,14 +693,34 @@ impl RequestIsolate {
             }
         }
 
-        let returned = match self.exec_block(&inv.body) {
-            Ok(()) => PhpValue::Null,
-            Err(VmSignal::Return(v)) => v,
-            Err(VmSignal::Goto(label)) => {
-                return Err(self.fatal(format!("'goto' to undefined label '{label}'")));
+        let returned = if let Some(bc) = &inv.bytecode
+            && self.can_bind_chunk(bc)
+        {
+            self.execute_bound_chunk(bc)?
+        } else {
+            match self.exec_block(&inv.body) {
+                Ok(()) => None,
+                Err(VmSignal::Return(v)) => Some(v),
+                Err(VmSignal::Goto(label)) => {
+                    return Err(self.fatal(format!("'goto' to undefined label '{label}'")));
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
+        if !inv.is_generator_body
+            && returned.is_none()
+            && let Some(rt) = &inv.return_type
+            && !rt.eq_ignore_ascii_case("void")
+        {
+            return Err(self.throw_error(
+                "TypeError",
+                &format!(
+                    "{}(): Return value must be of type {rt}, none returned",
+                    inv.display_name
+                ),
+            ));
+        }
+        let returned = returned.unwrap_or_default();
         if inv.is_generator_body {
             return Ok(returned);
         }
@@ -670,6 +746,7 @@ impl RequestIsolate {
         match coerced {
             Some(v) => Ok(v),
             None => {
+                let hint = diagnostic_type(hint);
                 let given = self.value_type_for_error(&value);
                 Err(self.throw_error(
                     "TypeError",
@@ -699,6 +776,7 @@ impl RequestIsolate {
         {
             return Ok(v);
         }
+        let rt = diagnostic_type(rt);
         let given = self.value_type_for_error(&value);
         Err(self.throw_error(
             "TypeError",
@@ -712,6 +790,13 @@ impl RequestIsolate {
         hint: &str,
         strict: bool,
     ) -> Result<Option<PhpValue>, VmSignal> {
+        if matches!(
+            value,
+            PhpValue::Int(_) | PhpValue::Bool(_) | PhpValue::String(_) | PhpValue::Float(_)
+        ) && hint.eq_ignore_ascii_case(value.type_name())
+        {
+            return Ok(Some(value.clone()));
+        }
         if value.is_null() && hint.starts_with('?') {
             return Ok(Some(PhpValue::Null));
         }
@@ -743,7 +828,22 @@ impl RequestIsolate {
         {
             return Ok(Some(PhpValue::Float(value.to_float())));
         }
-        if !strict {
+        if !strict
+            && !matches!(
+                value,
+                PhpValue::Null | PhpValue::Closure(_) | PhpValue::Resource(_)
+            )
+        {
+            // A decimal numeric string selects float in an int|float union.
+            if let PhpValue::String(text) = value
+                && parts.iter().any(|p| p.eq_ignore_ascii_case("int"))
+                && parts.iter().any(|p| p.eq_ignore_ascii_case("float"))
+                && text.trim().parse::<i64>().is_err()
+                && let Ok(number) = text.trim().parse::<f64>()
+                && number.is_finite()
+            {
+                return Ok(Some(PhpValue::Float(number)));
+            }
             for preferred in ["int", "float", "string", "bool"] {
                 if preferred == "string"
                     && parts.iter().any(|p| p.eq_ignore_ascii_case("string"))
@@ -800,7 +900,7 @@ impl RequestIsolate {
                             .map(|s| s.to_ascii_lowercase())
                             .or(owner),
                         "parent" => owner
-                            .and_then(|c| self.classes.get(&c).and_then(|c| c.parent.clone()))
+                            .and_then(|c| self.class_def(&c).and_then(|c| c.parent.clone()))
                             .map(|s| s.to_ascii_lowercase()),
                         _ => owner,
                     };
@@ -851,7 +951,9 @@ impl RequestIsolate {
                     && !def.yields
                     && !def.returns_reference
                     && def.return_type.is_none()
+                    && def.params.iter().all(|p| p.type_hint.is_none())
                     && let Some(bc) = &def.bytecode
+                    && bc.frame_free()
                     && positional.len() == usize::from(bc.chunk().param_count)
                 {
                     let v = self.execute_verified_chunk(bc, &positional)?;
@@ -860,6 +962,7 @@ impl RequestIsolate {
                 return self.invoke_user(
                     Invocation {
                         is_generator_body: false,
+                        bytecode: def.bytecode,
                         yields: def.yields,
                         returns_reference: def.returns_reference,
                         display_name: def.name.clone(),
@@ -940,8 +1043,7 @@ impl RequestIsolate {
                         if let Some(m) = method.strip_prefix("parent::") {
                             let class = self.object_class_lower(id);
                             let parent = self
-                                .classes
-                                .get(&class)
+                                .class_def(&class)
                                 .and_then(|c| c.parent.clone())
                                 .unwrap_or_default()
                                 .to_ascii_lowercase();
@@ -1028,8 +1130,7 @@ impl RequestIsolate {
             let is_static = match &method {
                 MethodRef::User(m) => m.decl.is_static,
                 MethodRef::Native(_) => self
-                    .classes
-                    .get(&owner)
+                    .class_def(&owner)
                     .is_some_and(|c| c.static_native_methods.contains(&name)),
             };
             if !object && !is_static {
@@ -1078,7 +1179,7 @@ impl RequestIsolate {
                                 .frame()
                                 .class
                                 .as_ref()
-                                .and_then(|c| self.classes.get(&c.to_ascii_lowercase()))
+                                .and_then(|c| self.class_def(&c.to_ascii_lowercase()))
                                 .and_then(|c| c.parent.clone())
                                 .unwrap_or_default()
                                 .to_ascii_lowercase(),
@@ -1122,6 +1223,7 @@ impl RequestIsolate {
         self.invoke_user(
             Invocation {
                 is_generator_body: false,
+                bytecode: None,
                 yields: c.yields,
                 returns_reference: c.returns_reference,
                 display_name: display,
@@ -1314,6 +1416,7 @@ impl RequestIsolate {
                 self.invoke_user(
                     Invocation {
                         is_generator_body: false,
+                        bytecode: m.bytecode,
                         yields: m.yields,
                         returns_reference: m.decl.returns_reference,
                         display_name: display,
@@ -1366,8 +1469,7 @@ impl RequestIsolate {
             let is_static = match &m {
                 MethodRef::User(u) => u.decl.is_static,
                 MethodRef::Native(_) => self
-                    .classes
-                    .get(&owner)
+                    .class_def(&owner)
                     .is_some_and(|c| c.static_native_methods.contains(&method_lower)),
             };
             let this = if is_static {
@@ -1438,7 +1540,7 @@ impl RequestIsolate {
             if guard > 64 {
                 return None;
             }
-            let def = self.classes.get(&c)?;
+            let def = self.class_def(&c)?;
             if let Some(m) = def.methods.get(method_lower) {
                 return Some((MethodRef::User(m.clone()), c));
             }
@@ -1460,8 +1562,7 @@ impl RequestIsolate {
     }
 
     pub fn class_display_name(&self, lower: &str) -> String {
-        self.classes
-            .get(lower)
+        self.class_def(lower)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| lower.to_string())
     }
@@ -1479,7 +1580,7 @@ impl RequestIsolate {
         if class_lower == target {
             return true;
         }
-        let Some(def) = self.classes.get(class_lower) else {
+        let Some(def) = self.class_def(class_lower) else {
             return false;
         };
         if target == "stringable" && def.methods.contains_key("__tostring") {
@@ -1499,7 +1600,7 @@ impl RequestIsolate {
     pub fn find_static_owner(&self, class_lower: &str, prop: &str) -> Option<String> {
         let mut current = Some(class_lower.to_string());
         while let Some(c) = current {
-            let def = self.classes.get(&c)?;
+            let def = self.class_def(&c)?;
             if def.properties.get(prop).is_some_and(|p| p.is_static)
                 || def.static_properties.contains_key(prop)
             {
@@ -1514,7 +1615,7 @@ impl RequestIsolate {
     pub fn ensure_class(&mut self, name: &str) -> Result<Option<String>, VmSignal> {
         let fq = name.trim_start_matches('\\');
         let lower = self.canonical_class_key(&fq.to_ascii_lowercase());
-        if self.classes.contains_key(&lower) {
+        if self.class_def(&lower).is_some() {
             return Ok(Some(lower));
         }
         if fq.is_empty() || fq.contains("@anonymous") || self.autoloading.contains(&lower) {
@@ -1528,13 +1629,13 @@ impl RequestIsolate {
                 result = Err(e);
                 break;
             }
-            if self.classes.contains_key(&lower) {
+            if self.class_def(&lower).is_some() {
                 break;
             }
         }
         self.autoloading.remove(&lower);
         result?;
-        Ok(self.classes.contains_key(&lower).then_some(lower))
+        Ok(self.class_def(&lower).is_some().then_some(lower))
     }
 
     pub fn resolve_class_name_to_lower(&mut self, raw: &str) -> Result<String, VmSignal> {
@@ -1562,7 +1663,7 @@ impl RequestIsolate {
                     .frame()
                     .class
                     .as_ref()
-                    .and_then(|c| self.classes.get(&c.to_ascii_lowercase()))
+                    .and_then(|c| self.class_def(&c.to_ascii_lowercase()))
                     .and_then(|d| d.parent.clone());
                 return match parent {
                     Some(p) => Ok(p.to_ascii_lowercase()),
@@ -1624,7 +1725,7 @@ impl RequestIsolate {
             if seen > 128 {
                 break;
             }
-            let Some(def) = self.classes.get(&c) else {
+            let Some(def) = self.class_def(&c) else {
                 continue;
             };
             if check_visibility
@@ -1690,20 +1791,13 @@ impl RequestIsolate {
         &mut self,
         class_lower: &str,
     ) -> Result<IndexMap<String, PhpValue>, VmSignal> {
-        if let Some(d) = self
-            .classes
-            .get(class_lower)
-            .and_then(|c| c.resolved_defaults.clone())
-        {
-            return Ok(d);
-        }
         let mut chain = Vec::new();
         let mut current = Some(class_lower.to_string());
         while let Some(c) = current {
             if chain.len() > 64 {
                 break;
             }
-            let Some(def) = self.classes.get(&c) else {
+            let Some(def) = self.class_def(&c) else {
                 break;
             };
             current = def.parent.as_ref().map(|p| p.to_ascii_lowercase());
@@ -1711,7 +1805,7 @@ impl RequestIsolate {
         }
         let mut defaults = IndexMap::new();
         for c in chain.iter().rev() {
-            let Some(def) = self.classes.get(c) else {
+            let Some(def) = self.class_def(c) else {
                 continue;
             };
             let props: Vec<_> = def
@@ -1749,19 +1843,29 @@ impl RequestIsolate {
                 }
             }
         }
-        if let Some(def) = self.classes.get_mut(class_lower) {
-            def.resolved_defaults = Some(defaults.clone());
-        }
         Ok(defaults)
     }
 
     /// Allocates an object with declared property defaults, without running its constructor.
     pub fn create_object(&mut self, class_lower: &str) -> Result<ObjectId, VmSignal> {
-        let defaults = self.class_defaults(class_lower)?;
-        let name = self.class_display_name(class_lower);
+        // An instance owns its property map. Reuse the resolved layout and
+        // Throwable ancestry without repeating class hierarchy searches.
+        let (name, defaults, throwable) = if let Some(def) = self.class_def(class_lower)
+            && let Some(defaults) = &def.resolved_defaults
+        {
+            (def.name.clone(), defaults.clone(), def.defaults_throwable)
+        } else {
+            let defaults = self.class_defaults(class_lower)?;
+            let throwable = self.instance_of(class_lower, "throwable");
+            if let Some(def) = self.classes.get_mut(class_lower) {
+                def.defaults_throwable = throwable;
+                def.resolved_defaults = Some(defaults.clone());
+            }
+            (self.class_display_name(class_lower), defaults, throwable)
+        };
         let mut obj = PhpObject::new(name);
         obj.properties = defaults;
-        if self.instance_of(class_lower, "throwable") {
+        if throwable {
             obj.properties
                 .insert("trace".into(), self.exception_trace());
             let file = self.current_file();
@@ -1779,10 +1883,7 @@ impl RequestIsolate {
                 .entry("previous".into())
                 .or_insert(PhpValue::Null);
         }
-        let alloc =
-            std::mem::size_of::<PhpObject>() + obj.class_name.len() + obj.properties.len() * 48;
         self.gc_alloc_count = self.gc_alloc_count.saturating_add(1);
-        self.record_alloc(alloc);
         Ok(self.arena.insert(obj))
     }
 
@@ -1793,9 +1894,7 @@ impl RequestIsolate {
         named: IndexMap<String, PhpValue>,
     ) -> Result<ObjectId, VmSignal> {
         let class_key = self.canonical_class_key(class_lower);
-        let (is_abstract, is_interface, is_trait, is_enum, name) = match self
-            .classes
-            .get(&class_key)
+        let (is_abstract, is_interface, is_trait, is_enum, name) = match self.class_def(&class_key)
         {
             Some(c) => (
                 c.is_abstract,

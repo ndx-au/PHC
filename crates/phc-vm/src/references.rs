@@ -183,12 +183,7 @@ impl RequestIsolate {
                     }
                 }
             }
-            LBase::StaticProp(owner, prop) => self
-                .classes
-                .get(owner)?
-                .static_properties
-                .get(prop)?
-                .clone(),
+            LBase::StaticProp(owner, prop) => self.static_value(owner, prop)?.clone(),
             LBase::Prop(id, prop) => self.arena.get(*id)?.properties.get(prop)?.clone(),
         };
         for dim in &path.dims {
@@ -270,10 +265,7 @@ impl RequestIsolate {
                         })
                 }
                 LBase::Prop(id, name) => self.arena.get(*id).and_then(|o| o.properties.get(name)),
-                LBase::StaticProp(class, name) => self
-                    .classes
-                    .get(class)
-                    .and_then(|c| c.static_properties.get(name)),
+                LBase::StaticProp(class, name) => self.static_value(class, name),
                 LBase::Reference(id) => self.refs.get(*id),
             }
         };
@@ -455,10 +447,11 @@ impl RequestIsolate {
             }
         }
         for ((class, name), rid) in &self.static_refs {
-            if *rid == id
-                && let Some(c) = self.classes.get_mut(class)
-            {
-                c.static_properties.insert(name.clone(), value.clone());
+            if *rid == id {
+                self.static_props
+                    .entry(class.clone())
+                    .or_default()
+                    .insert(name.clone(), value.clone());
             }
         }
     }

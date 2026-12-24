@@ -10,6 +10,31 @@ use phc_vm::{ClassDef, ExtensionRegistry, RequestIsolate, VmSignal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+/// Resolve directory aliases once, retaining the leaf for a no-follow check or bind.
+pub fn socket_path(path: &std::path::Path, owner: u32) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let deny = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let parent = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(deny)?;
+    let leaf = path.file_name().ok_or_else(deny)?;
+    if parent.join(leaf).as_os_str() != path.as_os_str() {
+        return Err(deny());
+    }
+    let dir = parent.canonicalize()?;
+    for ancestor in dir.ancestors() {
+        let m = ancestor.symlink_metadata()?;
+        // A root-owned sticky temporary directory protects an already trusted
+        // child from replacement. Never bind directly in a writable directory.
+        let sticky = ancestor != dir && m.uid() == 0 && m.mode() & 0o1000 != 0;
+        if !m.is_dir() || (m.uid() != 0 && m.uid() != owner) || (m.mode() & 0o022 != 0 && !sticky) {
+            return Err(deny());
+        }
+    }
+    Ok(dir.join(leaf))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Summary {

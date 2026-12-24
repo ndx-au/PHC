@@ -70,7 +70,15 @@ pub fn register(reg: &mut ExtensionRegistry) {
         };
         iso.set_prop(id, "version", ctx.arg_or_null(0).and_nonempty("1.0"));
         iso.set_prop(id, "encoding", ctx.arg_or_null(1).and_nonempty("UTF-8"));
-        attach_node(iso, id, XmlNode::default());
+        attach_node(
+            iso,
+            id,
+            XmlNode {
+                name: "#document".into(),
+                ..Default::default()
+            },
+        );
+        apply_dom_view(iso, id)?;
         Ok(PhpValue::Null)
     });
     doc.add_native_method("loadXML", load_xml);
@@ -116,6 +124,10 @@ pub fn register(reg: &mut ExtensionRegistry) {
     reg.register_class(doc);
 
     let mut node = ClassDef::new("DOMNode");
+    node.add_native_method("__get", dom_property);
+    node.add_native_method("__isset", |iso, this, ctx| {
+        Ok(PhpValue::Bool(!dom_property(iso, this, ctx)?.is_null()))
+    });
     node.add_native_method("appendChild", append_child);
     node.add_native_method("removeChild", remove_child);
     node.add_native_method("hasChildNodes", |iso, this, _| {
@@ -155,6 +167,9 @@ pub fn register(reg: &mut ExtensionRegistry) {
     el.add_native_method("setAttribute", |iso, this, ctx| {
         let name = arg_str(iso, ctx, 0)?;
         let value = arg_str(iso, ctx, 1)?;
+        if let Some(id) = this {
+            publish_ancestors(iso, id)?;
+        }
         if let Some(n) = node_of_mut(iso, this) {
             n.attributes.insert(name, value);
         }
@@ -167,6 +182,9 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ctx.args.remove(0);
         let name = arg_str(iso, ctx, 0)?;
         let value = arg_str(iso, ctx, 1)?;
+        if let Some(id) = this {
+            publish_ancestors(iso, id)?;
+        }
         if let Some(n) = node_of_mut(iso, this) {
             n.attributes.insert(name, value);
         }
@@ -536,21 +554,80 @@ impl ArgExt for PhpValue {
     }
 }
 
+// Documents contains thread-local state. Retain only its movable Xot arena
+// and root handle between calls, scoped to the owning PHP resource.
+struct XPathTree {
+    xot: Xot,
+    root: xot::Node,
+    bytes: usize,
+}
+
+struct XmlResource {
+    node: XmlNode,
+    size: std::cell::OnceCell<usize>,
+    xpath: Option<XPathTree>,
+    // Weak handles for XPath hits before a full child list is requested.
+    hits: IndexMap<usize, ObjectId>,
+}
+
+impl PhpResource for XmlResource {
+    fn estimated_bytes(&self) -> usize {
+        *self.size.get_or_init(|| self.node.estimated_bytes())
+            + self.xpath.as_ref().map_or(0, |tree| tree.bytes)
+    }
+    fn resource_type(&self) -> &'static str {
+        "xml-node"
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 fn attach_node(iso: &mut RequestIsolate, id: ObjectId, node: XmlNode) {
-    let rid = iso.resources.insert(node);
-    if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+    let rid = iso.resources.insert(XmlResource {
+        node,
+        size: Default::default(),
+        xpath: None,
+        hits: IndexMap::new(),
+    });
+    if let Some(o) = iso.arena.get_mut(id)
+        && let Some(old) = o.native_resource.replace(rid)
+    {
+        iso.resources.remove(old);
     }
 }
 
 fn node_of(iso: &RequestIsolate, this: Option<ObjectId>) -> Option<&XmlNode> {
     let rid = iso.arena.get(this?)?.native_resource?;
-    iso.resources.get_downcast::<XmlNode>(rid)
+    Some(&iso.resources.get_downcast::<XmlResource>(rid)?.node)
+}
+
+fn resource_mut(iso: &mut RequestIsolate, id: ObjectId) -> Option<&mut XmlResource> {
+    let rid = iso.arena.get(id)?.native_resource?;
+    iso.resources.get_downcast_mut::<XmlResource>(rid)
+}
+
+fn invalidate_xpath(iso: &mut RequestIsolate, mut id: ObjectId) {
+    for _ in 0..=128 {
+        if let Some(resource) = resource_mut(iso, id) {
+            resource.xpath = None;
+        }
+        let PhpValue::Object(parent) = iso.get_prop(id, "parentNode") else {
+            break;
+        };
+        id = parent;
+    }
 }
 
 fn node_of_mut(iso: &mut RequestIsolate, this: Option<ObjectId>) -> Option<&mut XmlNode> {
-    let rid = iso.arena.get(this?)?.native_resource?;
-    iso.resources.get_downcast_mut::<XmlNode>(rid)
+    let id = this?;
+    invalidate_xpath(iso, id);
+    let resource = resource_mut(iso, id)?;
+    resource.size.take();
+    Some(&mut resource.node)
 }
 
 fn node_type_of(name: &str) -> i64 {
@@ -606,20 +683,30 @@ fn collect_node_text(node: &XmlNode) -> String {
 }
 
 fn apply_dom_view(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal> {
-    let Some(node) = node_of(iso, Some(id)).cloned() else {
+    let Some(node) = node_of(iso, Some(id)) else {
         return Ok(());
     };
     let name = node.name.clone();
     let text = node.text.clone();
-    let full_text = collect_node_text(&node);
     let node_type = node_type_of(&name);
-    let children = node.children.clone();
+    if let Some(obj) = iso.arena.get_mut(id) {
+        for key in [
+            "firstChild",
+            "lastChild",
+            "childNodes",
+            "documentElement",
+            "attributes",
+            "textContent",
+        ] {
+            obj.properties.shift_remove(key);
+        }
+    }
     iso.set_prop(id, "nodeName", PhpValue::from_string(&name));
     iso.set_prop(id, "tagName", PhpValue::from_string(&name));
     iso.set_prop(id, "localName", PhpValue::from_string(&name));
     iso.set_prop(id, "nodeType", PhpValue::Int(node_type));
     iso.set_prop(id, "namespaceURI", PhpValue::Null);
-    iso.set_prop(id, "textContent", PhpValue::from_string(&full_text));
+
     iso.set_prop(id, "parentNode", PhpValue::Null);
     iso.set_prop(id, "nextSibling", PhpValue::Null);
     iso.set_prop(id, "previousSibling", PhpValue::Null);
@@ -627,14 +714,54 @@ fn apply_dom_view(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal
         iso.set_prop(id, "data", PhpValue::from_string(&text));
         iso.set_prop(id, "nodeValue", PhpValue::from_string(&text));
     }
+    Ok(())
+}
+
+fn dom_property(
+    iso: &mut RequestIsolate,
+    this: Option<ObjectId>,
+    ctx: &mut CallContext,
+) -> NativeResult {
+    let Some(id) = this else {
+        return Ok(PhpValue::Null);
+    };
+    let name = arg_str(iso, ctx, 0)?;
+    match name.as_str() {
+        "textContent" => {
+            return Ok(materialize_live_xml_node(iso, id, 0)
+                .map(|n| PhpValue::from_string(collect_node_text(&n)))
+                .unwrap_or_default());
+        }
+        "attributes" => refresh_attributes(iso, id)?,
+        "childNodes" | "firstChild" | "lastChild" | "documentElement" => ensure_children(iso, id)?,
+        _ => return Ok(PhpValue::Null),
+    }
+    Ok(iso.get_prop(id, &name))
+}
+
+fn ensure_children(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal> {
+    if !iso.get_prop(id, "childNodes").is_null() {
+        return Ok(());
+    }
+    let Some(node) = node_of(iso, Some(id)) else {
+        return Ok(());
+    };
+    let node_type = node_type_of(&node.name);
+    let children = node.children.clone();
     let mut list = PhpArray::new();
     let mut first = PhpValue::Null;
     let mut last = PhpValue::Null;
     let mut document_element = PhpValue::Null;
     let mut prev: Option<ObjectId> = None;
-    for child in children {
+    let hits = resource_mut(iso, id)
+        .map(|r| std::mem::take(&mut r.hits))
+        .unwrap_or_default();
+    for (index, child) in children.into_iter().enumerate() {
         let is_el = node_type_of(&child.name) == 1;
-        let wrapped = wrap(iso, element_class(&child.name), child)?;
+        let wrapped = match hits.get(&index) {
+            Some(cid) if iso.arena.contains_key(*cid) => PhpValue::Object(*cid),
+            _ => wrap(iso, element_class(&child.name), child)?,
+        };
         if let PhpValue::Object(cid) = &wrapped {
             iso.set_prop(*cid, "parentNode", PhpValue::Object(id));
             if let Some(pid) = prev {
@@ -659,7 +786,6 @@ fn apply_dom_view(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal
     }
     let child_nodes = node_list(iso, list)?;
     iso.set_prop(id, "childNodes", child_nodes);
-    refresh_attributes(iso, id)?;
     Ok(())
 }
 
@@ -1199,10 +1325,22 @@ fn load_xml(
     ctx: &mut CallContext,
 ) -> NativeResult {
     let xml = arg_str(iso, ctx, 0)?;
+    if xml.len() > 16 * 1024 * 1024 {
+        return Ok(PhpValue::Bool(false));
+    }
+    iso.reserve_native(xml.len().saturating_mul(4).max(256))?;
     match parse_xml(&xml) {
         Some(node) => {
             if let Some(id) = this {
-                attach_node(iso, id, node);
+                attach_node(
+                    iso,
+                    id,
+                    XmlNode {
+                        name: "#document".into(),
+                        children: vec![node],
+                        ..Default::default()
+                    },
+                );
                 apply_dom_view(iso, id)?;
             }
             Ok(PhpValue::Bool(true))
@@ -1233,8 +1371,8 @@ fn save_xml(
 ) -> NativeResult {
     let expand_empty = ctx.arg(1).is_some_and(|v| v.to_int() & 4 != 0);
     let node = match ctx.arg(0) {
-        Some(PhpValue::Object(id)) => node_of(iso, Some(*id)).cloned(),
-        _ => node_of(iso, this).cloned(),
+        Some(PhpValue::Object(id)) => materialize_live_xml_node(iso, *id, 0),
+        _ => this.and_then(|id| materialize_live_xml_node(iso, id, 0)),
     };
     let body = node
         .as_ref()
@@ -1264,8 +1402,8 @@ fn save_html(
 ) -> NativeResult {
     // Enough for Drupal/Masterminds diagnostics; FilterHtml uses XPath, not this.
     let node = match ctx.arg(0) {
-        Some(PhpValue::Object(id)) => node_of(iso, Some(*id)).cloned(),
-        _ => node_of(iso, this).cloned(),
+        Some(PhpValue::Object(id)) => materialize_live_xml_node(iso, *id, 0),
+        _ => this.and_then(|id| materialize_live_xml_node(iso, id, 0)),
     };
     let html = node
         .as_ref()
@@ -1429,10 +1567,9 @@ fn materialize_live_xml_node(iso: &RequestIsolate, id: ObjectId, depth: usize) -
     if depth > 128 {
         return None;
     }
-    let mut node = node_of(iso, Some(id))?.clone();
+    let original = node_of(iso, Some(id))?;
     if let PhpValue::Object(lid) = iso.get_prop(id, "childNodes")
         && let PhpValue::Array(arr) = iso.get_prop(lid, "nodes")
-        && !arr.is_empty()
     {
         let mut live_children = Vec::with_capacity(arr.len());
         for (_, v) in arr.iter() {
@@ -1442,9 +1579,15 @@ fn materialize_live_xml_node(iso: &RequestIsolate, id: ObjectId, depth: usize) -
                 live_children.push(child);
             }
         }
-        node.children = live_children;
+        Some(XmlNode {
+            name: original.name.clone(),
+            text: original.text.clone(),
+            attributes: original.attributes.clone(),
+            children: live_children,
+        })
+    } else {
+        Some(original.clone())
     }
-    Some(node)
 }
 
 fn extract_ns_map(iso: &RequestIsolate, id: ObjectId, prop: &str) -> Vec<(String, String)> {
@@ -1478,14 +1621,78 @@ fn collect_in_scope_ns(node: &XmlNode, out: &mut Vec<(String, String)>) {
     }
 }
 
+// Resolve only the ancestors of selected elements. On mutation, publish
+// their child lists so changed nodes remain reachable after the result drops.
+fn publish_ancestors(iso: &mut RequestIsolate, mut id: ObjectId) -> Result<(), VmSignal> {
+    for _ in 0..128 {
+        let PhpValue::Object(parent) = iso.get_prop(id, "parentNode") else {
+            break;
+        };
+        ensure_children(iso, parent)?;
+        id = parent;
+    }
+    Ok(())
+}
+
+fn live_element(
+    iso: &mut RequestIsolate,
+    mut parent: ObjectId,
+    path: &[usize],
+    doc: ObjectId,
+) -> Result<Option<PhpValue>, VmSignal> {
+    for &index in path {
+        if let PhpValue::Object(list) = iso.get_prop(parent, "childNodes") {
+            let PhpValue::Array(items) = iso.get_prop(list, "nodes") else {
+                return Ok(None);
+            };
+            let Some(PhpValue::Object(id)) = items.get_index(index).map(|(_, v)| v) else {
+                return Ok(None);
+            };
+            parent = *id;
+            continue;
+        }
+        let Some(resource) = resource_mut(iso, parent) else {
+            return Ok(None);
+        };
+        if let Some(id) = resource.hits.get(&index).copied()
+            && iso.arena.contains_key(id)
+        {
+            parent = id;
+            continue;
+        }
+        let Some(child) = node_of(iso, Some(parent))
+            .and_then(|n| n.children.get(index))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let PhpValue::Object(id) = wrap_for_doc(iso, "domelement", child, Some(doc))? else {
+            return Ok(None);
+        };
+        iso.set_prop(id, "parentNode", PhpValue::Object(parent));
+        if let Some(resource) = resource_mut(iso, parent) {
+            resource.hits.insert(index, id);
+        }
+        parent = id;
+    }
+    Ok(Some(PhpValue::Object(parent)))
+}
+
+struct XPathHit {
+    node: XmlNode,
+    class: &'static str,
+    path: Option<Vec<usize>>,
+}
+
 enum XPathEvalOutcome {
-    Nodes(Vec<(XmlNode, &'static str)>),
+    Nodes(Vec<XPathHit>),
     Scalar(PhpValue),
     Error(String),
 }
 
 fn eval_xpath_with_xee(
     iso: &mut RequestIsolate,
+    target: Option<ObjectId>,
     xml: &str,
     expr: &str,
     namespaces: &[(String, String)],
@@ -1512,16 +1719,90 @@ fn eval_xpath_with_xee(
         .max(256);
     iso.reserve_native(budget)?;
 
+    let cached = target.and_then(|id| resource_mut(iso, id)?.xpath.take());
     let mut documents = Documents::new();
-    let doc_handle = match documents.add_string_without_uri(xml) {
-        Ok(h) => h,
-        Err(e) => {
-            return Ok(XPathEvalOutcome::Error(format!(
-                "XML parse error in XPath evaluation: {e}"
-            )));
-        }
+    let (root, bytes) = if let Some(tree) = cached {
+        *documents.xot_mut() = tree.xot;
+        (tree.root, tree.bytes)
+    } else {
+        let root = match documents.xot_mut().parse(xml) {
+            Ok(root) => root,
+            Err(e) => {
+                return Ok(XPathEvalOutcome::Error(format!(
+                    "XML parse error in XPath evaluation: {e}"
+                )));
+            }
+        };
+        (root, xml.len().saturating_mul(4))
     };
+    let result = execute_xpath(
+        iso,
+        &mut documents,
+        root,
+        expr,
+        namespaces,
+        context_is_root_element,
+        allow_scalar,
+    );
+    if let Some(resource) = target.and_then(|id| resource_mut(iso, id)) {
+        resource.xpath = Some(XPathTree {
+            xot: std::mem::take(documents.xot_mut()),
+            root,
+            bytes,
+        });
+    }
+    result
+}
 
+/// A validated, unqualified descendant name test with one literal
+/// attribute predicate needs only a document-order scan of interned names.
+/// Delegate all other XPath semantics to the general evaluator.
+fn descendant_matches(xot: &Xot, root: xot::Node, expr: &str) -> Option<Vec<Item>> {
+    let (element, predicate) = expr
+        .strip_prefix("//")?
+        .strip_suffix(']')?
+        .split_once("[@")?;
+    let (attr, literal) = predicate.split_once('=')?;
+    if ![element, attr].iter().all(|name| {
+        name.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    }) {
+        return None;
+    }
+    let quote = literal.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let value = literal.strip_prefix(quote)?.strip_suffix(quote)?;
+    if value.contains([quote, '&', '\r', '\n']) {
+        return None;
+    }
+    let (Some(tag), Some(key)) = (xot.name(element), xot.name(attr)) else {
+        return Some(Vec::new());
+    };
+    Some(
+        xot.descendants(root)
+            .filter(|&n| {
+                matches!(xot.value(n),xot::Value::Element(el) if el.name() == tag)
+                    && xot
+                        .attributes(n)
+                        .iter()
+                        .any(|(k, v)| k == key && v == value)
+            })
+            .map(Item::Node)
+            .collect(),
+    )
+}
+
+fn execute_xpath(
+    iso: &mut RequestIsolate,
+    documents: &mut Documents,
+    root: xot::Node,
+    expr: &str,
+    namespaces: &[(String, String)],
+    context_is_root_element: bool,
+    allow_scalar: bool,
+) -> Result<XPathEvalOutcome, VmSignal> {
     let mut builder = StaticContextBuilder::default();
     for (prefix, uri) in namespaces {
         builder.add_namespace(prefix.as_str(), uri.as_str());
@@ -1536,32 +1817,23 @@ fn eval_xpath_with_xee(
         }
     };
 
-    let context_item: Item = if context_is_root_element {
-        let doc_node = match documents.document_node(doc_handle) {
-            Some(n) => n,
-            None => return Ok(XPathEvalOutcome::Nodes(Vec::new())),
-        };
-        match documents.xot().document_element(doc_node) {
-            Ok(el) => Item::Node(el),
-            Err(_) => Item::Node(doc_node),
-        }
+    let context_item = if context_is_root_element {
+        Item::Node(documents.xot().document_element(root).unwrap_or(root))
     } else {
-        match documents.document_node(doc_handle) {
-            Some(n) => Item::Node(n),
-            None => return Ok(XPathEvalOutcome::Nodes(Vec::new())),
+        Item::Node(root)
+    };
+    let items: Vec<Item> = if let Some(matches) = descendant_matches(documents.xot(), root, expr) {
+        matches
+    } else {
+        match query.execute(documents, &context_item) {
+            Ok(seq) => seq.iter().collect(),
+            Err(e) => {
+                return Ok(XPathEvalOutcome::Error(format!(
+                    "XPath evaluation error: {e}"
+                )));
+            }
         }
     };
-
-    let seq = match query.execute(&mut documents, &context_item) {
-        Ok(s) => s,
-        Err(e) => {
-            return Ok(XPathEvalOutcome::Error(format!(
-                "XPath evaluation error: {e}"
-            )));
-        }
-    };
-
-    let items: Vec<Item> = seq.iter().collect();
     if items.len() == 1
         && let Item::Atomic(atomic) = &items[0]
     {
@@ -1578,6 +1850,7 @@ fn eval_xpath_with_xee(
     }
 
     let xot = documents.xot();
+    let mut positions = std::collections::HashMap::new();
     let mut nodes = Vec::with_capacity(items.len());
     let mut result_bytes: usize = 0;
     for item in items {
@@ -1585,7 +1858,33 @@ fn eval_xpath_with_xee(
             Item::Node(n) => {
                 if let Some((xnode, class)) = xot_node_to_xml_node(xot, n) {
                     result_bytes = result_bytes.saturating_add(xnode.estimated_bytes().max(64));
-                    nodes.push((xnode, class));
+                    let path = if class == "domelement" {
+                        let mut path = Vec::new();
+                        let mut cursor = n;
+                        while let Some(parent) = xot.parent(cursor) {
+                            if parent == root && context_is_root_element {
+                                break;
+                            }
+                            if !positions.contains_key(&cursor) {
+                                positions
+                                    .extend(xot.children(parent).enumerate().map(|(i, c)| (c, i)));
+                            }
+                            let Some(&index) = positions.get(&cursor) else {
+                                break;
+                            };
+                            path.push(index);
+                            cursor = parent;
+                        }
+                        path.reverse();
+                        Some(path)
+                    } else {
+                        None
+                    };
+                    nodes.push(XPathHit {
+                        node: xnode,
+                        class,
+                        path,
+                    });
                 }
             }
             Item::Atomic(_) | Item::Function(_) => {
@@ -1626,21 +1925,37 @@ fn xpath_exec(
     };
     let register_node_ns = ctx.arg(2).is_none_or(|v| v.is_truthy());
 
-    let Some(target_node) = node_of(iso, Some(target_id)).cloned() else {
+    let Some(target_node) = node_of(iso, Some(target_id)) else {
         return Ok(PhpValue::Bool(false));
     };
-    let xml = serialize_node_for_xpath(&target_node);
-    if xml.trim().is_empty() {
-        return node_list(iso, PhpArray::new());
-    }
-
     let mut namespaces = extract_ns_map(iso, xpath_id, "__namespaces");
     if register_node_ns {
-        collect_in_scope_ns(&target_node, &mut namespaces);
+        collect_in_scope_ns(target_node, &mut namespaces);
+    }
+    let mut xml = String::new();
+    if iso
+        .arena
+        .get(target_id)
+        .and_then(|o| o.native_resource)
+        .and_then(|rid| iso.resources.get_downcast::<XmlResource>(rid))
+        .is_none_or(|r| r.xpath.is_none())
+    {
+        xml = if iso.get_prop(target_id, "childNodes").is_null() {
+            serialize_node_for_xpath(target_node)
+        } else {
+            let Some(live) = materialize_live_xml_node(iso, target_id, 0) else {
+                return Ok(PhpValue::Bool(false));
+            };
+            serialize_node_for_xpath(&live)
+        };
+        if xml.trim().is_empty() {
+            return node_list(iso, PhpArray::new());
+        }
     }
 
     match eval_xpath_with_xee(
         iso,
+        Some(target_id),
         &xml,
         &expr,
         &namespaces,
@@ -1654,7 +1969,18 @@ fn xpath_exec(
         XPathEvalOutcome::Scalar(val) => Ok(val),
         XPathEvalOutcome::Nodes(nodes) => {
             let mut out = PhpArray::new();
-            for (xnode, class) in nodes {
+            for XPathHit {
+                node: xnode,
+                class,
+                path,
+            } in nodes
+            {
+                if let Some(path) = path
+                    && let Some(live) = live_element(iso, target_id, &path, doc_id)?
+                {
+                    out.push(live);
+                    continue;
+                }
                 let is_attr = class == "domattr";
                 let attr_name = if is_attr {
                     Some(xnode.name.clone())
@@ -1772,6 +2098,9 @@ fn create_element_ns(
     this: Option<ObjectId>,
     ctx: &mut CallContext,
 ) -> NativeResult {
+    if let Some(doc) = this {
+        invalidate_xpath(iso, doc);
+    }
     let ns_arg = match ctx.arg(0) {
         Some(PhpValue::Null) | None => None,
         Some(_) => Some(arg_str(iso, ctx, 0)?),
@@ -1817,6 +2146,9 @@ fn create_element(
     this: Option<ObjectId>,
     ctx: &mut CallContext,
 ) -> NativeResult {
+    if let Some(doc) = this {
+        invalidate_xpath(iso, doc);
+    }
     let name = arg_str(iso, ctx, 0)?;
     let text = arg_str(iso, ctx, 1).unwrap_or_default();
     wrap_for_doc(
@@ -1896,6 +2228,8 @@ fn remove_child(
     let Some(parent_id) = this else {
         return Ok(PhpValue::Bool(false));
     };
+    publish_ancestors(iso, parent_id)?;
+    ensure_children(iso, parent_id)?;
     if let PhpValue::Object(lid) = iso.get_prop(parent_id, "childNodes")
         && let PhpValue::Array(a) = iso.get_prop(lid, "nodes")
     {
@@ -2355,6 +2689,8 @@ fn append_child(
     let Some(parent_id) = this else {
         return Ok(PhpValue::Bool(false));
     };
+    publish_ancestors(iso, parent_id)?;
+    ensure_children(iso, parent_id)?;
     {
         let Some(parent) = node_of_mut(iso, Some(parent_id)) else {
             return Ok(PhpValue::Bool(false));
@@ -2428,6 +2764,7 @@ fn collect_php_tag(
     let Some(id) = this else {
         return Ok(());
     };
+    ensure_children(iso, id)?;
     let node_type = iso.get_prop(id, "nodeType").to_int();
     let name = iso.get_prop(id, "tagName").to_php_string();
     if include_self && node_type == 1 && (tag == "*" || name.eq_ignore_ascii_case(tag)) {
@@ -2561,11 +2898,16 @@ fn simplexml_import_dom(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nati
     let Some(rid) = iso.object_resource(oid) else {
         return Ok(PhpValue::Null);
     };
-    let Some(node) = iso.resources.get_downcast::<XmlNode>(rid).cloned() else {
+    let Some(node) = iso
+        .resources
+        .get_downcast::<XmlResource>(rid)
+        .map(|r| r.node.clone())
+    else {
         return Ok(PhpValue::Null);
     };
     // If DOMDocument root wrapper has a single child element, unwrap to the root element.
-    let target = if node.name.is_empty() && !node.children.is_empty() {
+    let target = if (node.name.is_empty() || node.name == "#document") && !node.children.is_empty()
+    {
         node.children[0].clone()
     } else {
         node
@@ -2655,7 +2997,7 @@ fn simplexml_xpath(
     let mut namespaces = extract_ns_map(iso, sxe_id, "__xpath_namespaces");
     collect_in_scope_ns(&root, &mut namespaces);
 
-    match eval_xpath_with_xee(iso, &xml, &expr, &namespaces, true, false)? {
+    match eval_xpath_with_xee(iso, None, &xml, &expr, &namespaces, true, false)? {
         XPathEvalOutcome::Error(msg) => {
             push_libxml_error(iso, msg);
             Ok(PhpValue::Bool(false))
@@ -2663,7 +3005,7 @@ fn simplexml_xpath(
         XPathEvalOutcome::Scalar(_) => Ok(PhpValue::Bool(false)),
         XPathEvalOutcome::Nodes(nodes) => {
             let mut out = PhpArray::new();
-            for (xnode, _) in nodes {
+            for XPathHit { node: xnode, .. } in nodes {
                 out.push(wrap_sxe(iso, xnode)?);
             }
             Ok(arr_val(out))

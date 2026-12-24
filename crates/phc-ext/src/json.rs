@@ -3,6 +3,7 @@
 use crate::{NativeResult, arg_int, arg_str, arr_val, str_val};
 use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, php_bytes};
 use phc_vm::{CallContext, ExtensionRegistry, RequestIsolate, VmSignal};
+use std::fmt::Write;
 
 const HEX_TAG: i64 = 1;
 const HEX_AMP: i64 = 2;
@@ -100,7 +101,7 @@ impl Encoder {
         match v {
             PhpValue::Null => out.push_str("null"),
             PhpValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            PhpValue::Int(i) => out.push_str(&i.to_string()),
+            PhpValue::Int(i) => write!(out, "{i}").expect("writing to a String"),
             PhpValue::Float(f) => self.encode_float(*f, out),
             PhpValue::String(s) => {
                 if self.flags & NUMERIC_CHECK != 0
@@ -112,9 +113,24 @@ impl Encoder {
             }
             PhpValue::Array(a) => {
                 let as_list = a.is_list() && self.flags & FORCE_OBJECT == 0;
-                let entries: Vec<(ArrayKey, PhpValue)> =
-                    a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                self.encode_container(iso, entries, as_list, level, out)?;
+                out.push(if as_list { '[' } else { '{' });
+                for (i, (key, v)) in a.iter().enumerate() {
+                    self.entry_start(out, level, i);
+                    if !as_list {
+                        match key {
+                            ArrayKey::Str(k) => self.encode_string(k, out),
+                            ArrayKey::Int(k) => {
+                                write!(out, "\"{k}\"").expect("writing to a String");
+                            }
+                        }
+                        self.separator(out);
+                    }
+                    self.encode(iso, v, level + 1, out)?;
+                }
+                if !a.is_empty() {
+                    self.indent(out, level);
+                }
+                out.push(if as_list { ']' } else { '}' });
             }
             PhpValue::Object(id) => {
                 let id = *id;
@@ -130,10 +146,9 @@ impl Encoder {
                     self.stack.pop();
                     return r;
                 }
-                if iso.classes.get(&class).is_some_and(|c| c.is_enum) {
+                if iso.class_def(&class).is_some_and(|c| c.is_enum) {
                     if iso
-                        .classes
-                        .get(&class)
+                        .class_def(&class)
                         .is_some_and(|c| c.enum_backing.is_some())
                     {
                         let value = iso.get_prop(id, "value");
@@ -152,15 +167,25 @@ impl Encoder {
                     self.error = 8;
                     return Ok(());
                 }
-                let props: Vec<(ArrayKey, PhpValue)> = iso
-                    .object_properties(id, true)
-                    .into_iter()
-                    .map(|(key, value)| (ArrayKey::from(key), value))
-                    .collect();
                 self.stack.push(id);
-                let r = self.encode_container(iso, props, false, level, out);
+                out.push('{');
+                let count = iso.arena.get(id).map_or(0, |o| o.properties.len());
+                let mut written = 0;
+                for index in 0..count {
+                    let Some((name, value)) = iso.public_property_at(id, index) else {
+                        continue;
+                    };
+                    self.entry_start(out, level, written);
+                    self.encode_string(name, out);
+                    self.separator(out);
+                    self.encode(iso, &value, level + 1, out)?;
+                    written += 1;
+                }
+                if written > 0 {
+                    self.indent(out, level);
+                }
+                out.push('}');
                 self.stack.pop();
-                r?;
             }
             PhpValue::Closure(_) | PhpValue::Resource(_) => {
                 self.error = 8;
@@ -169,37 +194,18 @@ impl Encoder {
         Ok(())
     }
 
-    fn encode_container(
-        &mut self,
-        iso: &mut RequestIsolate,
-        entries: Vec<(ArrayKey, PhpValue)>,
-        as_list: bool,
-        level: usize,
-        out: &mut String,
-    ) -> Result<(), VmSignal> {
-        let (open, close) = if as_list { ('[', ']') } else { ('{', '}') };
-        out.push(open);
-        if entries.is_empty() {
-            out.push(close);
-            return Ok(());
+    fn entry_start(&self, out: &mut String, level: usize, i: usize) {
+        if i > 0 {
+            out.push(',');
         }
-        for (i, (k, v)) in entries.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            self.indent(out, level + 1);
-            if !as_list {
-                self.encode_string(&k.to_string(), out);
-                out.push(':');
-                if self.flags & PRETTY_PRINT != 0 {
-                    out.push(' ');
-                }
-            }
-            self.encode(iso, v, level + 1, out)?;
+        self.indent(out, level + 1);
+    }
+
+    fn separator(&self, out: &mut String) {
+        out.push(':');
+        if self.flags & PRETTY_PRINT != 0 {
+            out.push(' ');
         }
-        self.indent(out, level);
-        out.push(close);
-        Ok(())
     }
 
     fn encode_float(&mut self, f: f64, out: &mut String) {
@@ -218,7 +224,7 @@ impl Encoder {
     fn encode_string(&mut self, s: &str, out: &mut String) {
         let bytes = php_bytes(s);
         let text: std::borrow::Cow<'_, str> = match std::str::from_utf8(&bytes) {
-            Ok(t) => std::borrow::Cow::Owned(t.to_string()),
+            Ok(t) => std::borrow::Cow::Borrowed(t),
             Err(_) => {
                 if self.flags & INVALID_UTF8_SUBSTITUTE != 0 {
                     std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
@@ -274,7 +280,12 @@ pub fn encode_value(
         error: 0,
         stack: Vec::new(),
     };
-    let mut out = String::new();
+    let capacity = match v {
+        PhpValue::Array(a) => a.len().saturating_mul(32),
+        PhpValue::String(s) => s.len(),
+        _ => 128,
+    };
+    let mut out = String::with_capacity(capacity.min(1024 * 1024));
     enc.encode(iso, v, 0, &mut out)?;
     Ok((out, enc.error))
 }
@@ -284,10 +295,11 @@ fn json_encode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult 
     let flags = arg_int(ctx, 1, 0);
     let depth = arg_int(ctx, 2, 512).max(0) as usize;
     let (s, err) = encode_value(iso, &v, flags, depth)?;
+    let output = PhpValue::String(s.into());
     if err != 0 && flags & PARTIAL_OUTPUT != 0 {
-        return finish(iso, flags & !THROW_ON_ERROR, err, str_val(&s), str_val(s));
+        return finish(iso, flags & !THROW_ON_ERROR, err, output.clone(), output);
     }
-    finish(iso, flags, err, str_val(s), PhpValue::Bool(false))
+    finish(iso, flags, err, output, PhpValue::Bool(false))
 }
 
 // ----- decode -----
@@ -320,7 +332,7 @@ impl Decoder<'_> {
         match c {
             b'{' => self.object(iso, depth),
             b'[' => self.array(iso, depth),
-            b'"' => self.string().map(str_val),
+            b'"' => self.string().map(|text| PhpValue::String(text.into())),
             b't' => self.lit(b"true", PhpValue::Bool(true)),
             b'f' => self.lit(b"false", PhpValue::Bool(false)),
             b'n' => self.lit(b"null", PhpValue::Null),
@@ -398,7 +410,20 @@ impl Decoder<'_> {
 
     fn string(&mut self) -> Result<String, i64> {
         self.pos += 1;
-        let mut out: Vec<u8> = Vec::new();
+        // Unescaped strings can be copied once at their final size.
+        let start = self.pos;
+        while let Some(&byte) = self.s.get(self.pos) {
+            if byte == b'"' {
+                let raw = &self.s[start..self.pos];
+                self.pos += 1;
+                return std::str::from_utf8(raw).map(str::to_owned).map_err(|_| 5);
+            }
+            if byte == b'\\' || byte < 0x20 {
+                break;
+            }
+            self.pos += 1;
+        }
+        let mut out = self.s[start..self.pos].to_vec();
         loop {
             let Some(&c) = self.s.get(self.pos) else {
                 return Err(4);

@@ -536,10 +536,10 @@ impl RequestIsolate {
         let Some(key) = self.ensure_class(original)? else {
             return Err(self.throw_error("Error", &format!("Class \"{original}\" not found")));
         };
-        if self.classes.contains_key(&alias_lower) {
+        if self.class_def(&alias_lower).is_some() {
             return Ok(false);
         }
-        let Some(mut def) = self.classes.get(&key).cloned() else {
+        let Some(mut def) = self.class_def(&key).cloned() else {
             return Ok(false);
         };
         def.name = alias.trim_start_matches('\\').to_string();
@@ -564,7 +564,7 @@ fn enum_cases(
         return Ok(PhpValue::empty_array());
     };
     let mut arr = PhpArray::new();
-    if let Some(def) = iso.classes.get(&lower) {
+    if let Some(def) = iso.class_def(&lower) {
         for (_, v) in &def.constants {
             if matches!(v, PhpValue::Object(_)) {
                 arr.push(v.clone());
@@ -598,8 +598,7 @@ fn enum_try_from(
         return Ok(PhpValue::Null);
     };
     let constants: Vec<PhpValue> = iso
-        .classes
-        .get(&lower)
+        .class_def(&lower)
         .map(|d| d.constants.values().cloned().collect())
         .unwrap_or_default();
     for v in constants {

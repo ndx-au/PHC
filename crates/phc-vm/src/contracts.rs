@@ -151,8 +151,7 @@ impl RequestIsolate {
                     } else if lower == "self" {
                         owner.clone()
                     } else if lower == "parent" {
-                        self.classes
-                            .get(&owner)
+                        self.class_def(&owner)
                             .and_then(|c| c.parent.clone())
                             .unwrap_or_default()
                     } else {
