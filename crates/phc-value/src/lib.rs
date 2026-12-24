@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod quota;
 mod string;
 pub use string::PhpString;
 #[cfg(target_pointer_width = "64")]

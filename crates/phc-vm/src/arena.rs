@@ -44,6 +44,7 @@ const _: () = assert!(std::mem::size_of::<PhpObject>() <= 80);
 
 #[derive(Debug, Clone, Default)]
 struct ObjectExtras {
+    key_bytes: usize,
     dynamic: IndexMap<String, VarSlot>,
     native_resource: Option<ResourceId>,
     guards: Option<Box<[std::collections::HashSet<String>; 4]>>,
@@ -112,10 +113,10 @@ impl PhpObject {
             + self.extras.as_ref().map_or(0, |e| {
                 std::mem::size_of::<ObjectExtras>()
                     + e.dynamic.capacity() * 64
-                    + e.dynamic.keys().map(String::len).sum::<usize>()
+                    + e.key_bytes
                     + e.guards.as_ref().map_or(0, |g| {
                         std::mem::size_of_val(&**g)
-                            + g.iter().flatten().map(|s| s.len() + 48).sum::<usize>()
+                            + g.iter().map(|set| set.capacity() * 48).sum::<usize>()
                     })
             })
     }
@@ -243,7 +244,13 @@ impl PhpObject {
             self.fixed[i] = PropertyValue::Present(slot);
             new
         } else {
-            self.extras_mut().dynamic.insert(key, slot).is_none()
+            let extras = self.extras_mut();
+            let bytes = key.capacity();
+            let new = extras.dynamic.insert(key, slot).is_none();
+            if new {
+                extras.key_bytes += bytes;
+            }
+            new
         }
     }
     pub fn initialize_property(&mut self, key: String, value: PhpValue) -> bool {
@@ -252,8 +259,10 @@ impl PhpObject {
     pub fn remove_property(&mut self, key: &str) {
         if let Some(i) = self.index(key) {
             self.fixed[i] = PropertyValue::Unset;
-        } else if let Some(e) = self.extras.as_mut() {
-            e.dynamic.shift_remove(key);
+        } else if let Some(e) = self.extras.as_mut()
+            && let Some((key, _)) = e.dynamic.shift_remove_entry(key)
+        {
+            e.key_bytes -= key.capacity();
         }
     }
 }
@@ -292,6 +301,8 @@ pub trait PhpResource: Send + Any {
 #[derive(Default)]
 pub struct ResourceArena {
     inner: SlotMap<ResourceId, Box<dyn PhpResource>>,
+    settled: usize,
+    dirty: Option<ResourceId>,
 }
 
 impl Clone for ResourceArena {
@@ -299,6 +310,8 @@ impl Clone for ResourceArena {
         // Native handles are never shared between requests, including warm worker snapshots.
         Self {
             inner: SlotMap::with_key(),
+            settled: 0,
+            dirty: None,
         }
     }
 }
@@ -319,15 +332,28 @@ impl ResourceArena {
         self.inner.values().map(|resource| resource.as_ref())
     }
     pub fn estimated_bytes(&self) -> usize {
-        self.inner.values().map(|r| r.estimated_bytes()).sum()
+        self.settled.saturating_add(
+            self.dirty
+                .and_then(|id| self.get(id))
+                .map_or(0, PhpResource::estimated_bytes),
+        )
+    }
+    // A mutable borrow excludes every other arena operation. At most one
+    // resource can therefore have changed since the last settlement.
+    fn settle(&mut self) {
+        self.settled = self.estimated_bytes();
+        self.dirty = None;
     }
     pub fn new() -> Self {
         Self {
             inner: SlotMap::with_key(),
+            settled: 0,
+            dirty: None,
         }
     }
 
     pub fn insert<R: PhpResource + 'static>(&mut self, resource: R) -> ResourceId {
+        self.settled = self.settled.saturating_add(resource.estimated_bytes());
         self.inner.insert(Box::new(resource))
     }
 
@@ -340,15 +366,24 @@ impl ResourceArena {
     }
 
     pub fn get_downcast_mut<T: 'static>(&mut self, id: ResourceId) -> Option<&mut T> {
-        self.inner.get_mut(id)?.as_any_mut().downcast_mut::<T>()
+        self.settle();
+        let r = self.inner.get_mut(id)?;
+        self.settled = self.settled.saturating_sub(r.estimated_bytes());
+        self.dirty = Some(id);
+        r.as_any_mut().downcast_mut::<T>()
     }
 
     pub fn remove(&mut self, id: ResourceId) -> Option<Box<dyn PhpResource>> {
-        self.inner.remove(id)
+        self.settle();
+        let r = self.inner.remove(id)?;
+        self.settled = self.settled.saturating_sub(r.estimated_bytes());
+        Some(r)
     }
 
     pub fn clear(&mut self) {
         self.inner.clear();
+        self.settled = 0;
+        self.dirty = None;
     }
 
     pub fn len(&self) -> usize {
@@ -365,26 +400,44 @@ impl ResourceArena {
 #[derive(Debug, Clone, Default)]
 pub struct ObjectArena {
     slots: SlotMap<ObjectId, PhpObject>,
-    pub(crate) growth: usize,
+    settled: usize,
+    dirty: Option<ObjectId>,
 }
 
 impl ObjectArena {
+    fn bytes(o: &PhpObject) -> usize {
+        size_of::<PhpObject>() + o.class_name.capacity() + o.storage_bytes()
+    }
+    pub fn estimated_bytes(&self) -> usize {
+        self.settled
+            + self
+                .dirty
+                .and_then(|id| self.slots.get(id))
+                .map_or(0, Self::bytes)
+    }
     pub fn insert(&mut self, object: PhpObject) -> ObjectId {
-        let base =
-            std::mem::size_of::<PhpObject>() + object.class_name.len() + object.storage_bytes();
-        self.growth = self.growth.saturating_add(base);
-        for (_, slot) in object.slots() {
-            let VarSlot::Value(value) = slot else {
-                continue;
-            };
-            let payload = match value {
-                PhpValue::String(text) => 24 + text.len(),
-                PhpValue::Array(array) => 48 + array.len() * 32,
-                _ => 16,
-            };
-            self.growth = self.growth.saturating_add(payload);
-        }
+        self.settled += Self::bytes(&object);
         self.slots.insert(object)
+    }
+    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut PhpObject> {
+        if self.dirty != Some(id) {
+            self.settled = self.estimated_bytes();
+            self.dirty = None;
+            self.settled -= Self::bytes(self.slots.get(id)?);
+            self.dirty = Some(id);
+        }
+        self.slots.get_mut(id)
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(ObjectId, &PhpObject) -> bool) {
+        self.dirty = None;
+        self.settled = 0;
+        self.slots.retain(|id, o| {
+            if !keep(id, o) {
+                return false;
+            }
+            self.settled += Self::bytes(o);
+            true
+        })
     }
 }
 
@@ -395,11 +448,6 @@ impl std::ops::Deref for ObjectArena {
     }
 }
 
-impl std::ops::DerefMut for ObjectArena {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.slots
-    }
-}
 pub type ClosureArena = SlotMap<ClosureId, PhpClosure>;
 pub type RefArena = SlotMap<RefId, PhpValue>;
 

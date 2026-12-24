@@ -155,6 +155,7 @@ impl CompiledUnit {
         links: &Arc<Links>,
         source_bytes: u64,
     ) -> Result<Arc<Self>> {
+        let _unmetered = phc_value::quota::Quota::default().enter();
         let mut ctx = scan_file_ctx(
             &program.statements,
             program.file_path.clone(),

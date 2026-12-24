@@ -17,15 +17,21 @@ impl Default for ArrayStorage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
+struct Metadata {
+    cursor: usize,
+    references: Option<Box<IndexMap<ArrayKey, RefId>>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PhpArray {
     entries: ArrayStorage,
     // MIN distinguishes "no integer yet" from a real next key of zero.
     pub(crate) next_int_key: i64,
     #[serde(skip)]
-    pub(crate) cursor: usize,
+    meta: Option<Box<Metadata>>,
     #[serde(skip)]
-    references: Option<Box<IndexMap<ArrayKey, RefId>>>,
+    owner: crate::quota::Quota,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -34,13 +40,25 @@ const _: () = assert!(std::mem::size_of::<PhpArray>() <= 80);
 impl PartialEq for PhpArray {
     fn eq(&self, other: &Self) -> bool {
         self.next_int_key == other.next_int_key
-            && self.references == other.references
+            && self.refs() == other.refs()
             && self.iter().eq(other.iter())
     }
 }
 impl Default for PhpArray {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Clone for PhpArray {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            next_int_key: self.next_int_key,
+            meta: self.meta.clone(),
+            owner: crate::quota::Quota::current(),
+        }
+        .charge()
     }
 }
 
@@ -59,6 +77,7 @@ impl Drop for PhpArray {
                 ArrayStorage::Mixed(m) => m.drain(..).for_each(|(_, v)| take(v)),
             }
         }
+        self.owner.resize(self.capacity_bytes(), 0);
         if self.is_empty() {
             return;
         }
@@ -85,8 +104,41 @@ impl PhpArray {
                 values.len() as i64
             },
             entries: ArrayStorage::Packed(values),
-            cursor: 0,
-            references: None,
+            meta: None,
+            owner: crate::quota::Quota::current(),
+        }
+        .charge()
+    }
+    fn capacity_bytes(&self) -> usize {
+        size_of::<Self>()
+            + match &self.entries {
+                ArrayStorage::Packed(v) => v.capacity() * size_of::<PhpValue>(),
+                ArrayStorage::Mixed(m) => {
+                    size_of_val(&**m) + m.capacity() * size_of::<(ArrayKey, PhpValue, usize)>()
+                }
+            }
+            + self.meta.as_ref().map_or(0, |meta| {
+                size_of::<Metadata>()
+                    + meta.references.as_ref().map_or(0, |m| {
+                        size_of_val(&**m) + m.capacity() * size_of::<(ArrayKey, RefId, usize)>()
+                    })
+            })
+    }
+    fn charge(self) -> Self {
+        self.owner.resize(0, self.capacity_bytes());
+        self
+    }
+    fn refs(&self) -> Option<&IndexMap<ArrayKey, RefId>> {
+        self.meta.as_ref()?.references.as_deref()
+    }
+    pub(crate) fn cursor(&self) -> usize {
+        self.meta.as_ref().map_or(0, |m| m.cursor)
+    }
+    pub(crate) fn set_cursor(&mut self, i: usize) {
+        if self.cursor() != i {
+            let old = self.capacity_bytes();
+            self.meta.get_or_insert_with(Default::default).cursor = i;
+            self.owner.resize(old, self.capacity_bytes());
         }
     }
     pub fn is_packed(&self) -> bool {
@@ -124,23 +176,31 @@ impl PhpArray {
         *self.get_or_insert_null(key.into()) = value;
     }
     pub fn reference(&self, key: &ArrayKey) -> Option<RefId> {
-        self.references.as_ref()?.get(key).copied()
+        self.refs()?.get(key).copied()
     }
     pub fn unbind_reference(&mut self, key: &ArrayKey) {
-        if let Some(refs) = &mut self.references {
+        let old = self.capacity_bytes();
+        if let Some(meta) = &mut self.meta
+            && let Some(refs) = &mut meta.references
+        {
             refs.shift_remove(key);
             if refs.is_empty() {
-                self.references = None;
+                meta.references = None;
             }
+            self.owner.resize(old, self.capacity_bytes());
         }
     }
     pub fn bind_reference(&mut self, key: ArrayKey, id: RefId) {
-        self.references
+        let old = self.capacity_bytes();
+        self.meta
+            .get_or_insert_with(Default::default)
+            .references
             .get_or_insert_with(Default::default)
             .insert(key, id);
+        self.owner.resize(old, self.capacity_bytes());
     }
     pub fn reference_slots(&self) -> impl Iterator<Item = (&ArrayKey, &RefId)> {
-        self.references.iter().flat_map(|m| m.iter())
+        self.refs().into_iter().flat_map(|m| m.iter())
     }
 
     pub fn get(&self, key: &ArrayKey) -> Option<&PhpValue> {
@@ -169,11 +229,16 @@ impl PhpArray {
 
     fn promote(&mut self) {
         if let ArrayStorage::Packed(v) = &mut self.entries {
+            let old = v.capacity() * size_of::<PhpValue>();
             let mut map = IndexMap::with_capacity(v.len() + 1);
             map.extend(
                 v.drain(..)
                     .enumerate()
                     .map(|(i, v)| (ArrayKey::Int(i as i64), v)),
+            );
+            self.owner.resize(
+                old,
+                size_of_val(&map) + map.capacity() * size_of::<(ArrayKey, PhpValue, usize)>(),
             );
             self.entries = ArrayStorage::Mixed(Box::new(map));
         }
@@ -192,18 +257,36 @@ impl PhpArray {
             self.promote();
         }
         // An exhausted internal pointer moves to the next newly inserted item.
-        if self.cursor >= len {
-            self.cursor = len;
+        if self.cursor() > len {
+            self.set_cursor(len);
         }
         match &mut self.entries {
             ArrayStorage::Packed(v) => {
                 let i = index.expect("dense integer key");
                 if i == len {
+                    let old = v.capacity();
                     v.push(PhpValue::Null);
+                    self.owner.resize(
+                        old * size_of::<PhpValue>(),
+                        v.capacity() * size_of::<PhpValue>(),
+                    );
                 }
                 &mut v[i]
             }
-            ArrayStorage::Mixed(m) => m.entry(key).or_insert(PhpValue::Null),
+            ArrayStorage::Mixed(m) => {
+                let old = m.capacity();
+                let index = match m.entry(key) {
+                    indexmap::map::Entry::Occupied(e) => e.index(),
+                    indexmap::map::Entry::Vacant(e) => {
+                        let i = e.index();
+                        e.insert(PhpValue::Null);
+                        i
+                    }
+                };
+                let unit = size_of::<(ArrayKey, PhpValue, usize)>();
+                self.owner.resize(old * unit, m.capacity() * unit);
+                m.get_index_mut(index).unwrap().1
+            }
         }
     }
     pub fn push_get_mut(&mut self) -> &mut PhpValue {
@@ -211,21 +294,21 @@ impl PhpArray {
     }
 
     pub fn cursor_entry(&self) -> Option<(ArrayKey, &PhpValue)> {
-        self.get_index(self.cursor)
+        self.get_index(self.cursor())
     }
     pub fn reset_cursor(&mut self) {
-        self.cursor = 0;
+        self.set_cursor(0);
     }
     pub fn end_cursor(&mut self) {
-        self.cursor = self.len().saturating_sub(1);
+        self.set_cursor(self.len().saturating_sub(1));
     }
     pub fn advance_cursor(&mut self, forward: bool) {
-        if self.cursor < self.len() {
-            self.cursor = if forward {
-                self.cursor + 1
+        if self.cursor() < self.len() {
+            self.set_cursor(if forward {
+                self.cursor() + 1
             } else {
-                self.cursor.checked_sub(1).unwrap_or(self.len())
-            };
+                self.cursor().checked_sub(1).unwrap_or(self.len())
+            });
         }
     }
     pub fn first(&self) -> Option<(ArrayKey, &PhpValue)> {
@@ -274,8 +357,8 @@ impl PhpArray {
             ArrayStorage::Mixed(m) => m.get_index_of(key)?,
         };
         self.unbind_reference(key);
-        if index < self.cursor {
-            self.cursor -= 1;
+        if index < self.cursor() {
+            self.set_cursor(self.cursor() - 1);
         }
         // Unlike pop, unset never rewinds the next free integer.
         match &mut self.entries {
@@ -284,7 +367,10 @@ impl PhpArray {
         }
     }
     fn take_items(&mut self) -> Vec<(ArrayKey, PhpValue)> {
-        match std::mem::take(&mut self.entries) {
+        let old = self.capacity_bytes();
+        let entries = std::mem::take(&mut self.entries);
+        self.owner.resize(old, self.capacity_bytes());
+        match entries {
             ArrayStorage::Packed(v) => v
                 .into_iter()
                 .enumerate()
@@ -367,11 +453,11 @@ mod tests {
         a.push(PhpValue::Int(10));
         a.insert("1", PhpValue::Int(20));
         a.insert(0, PhpValue::Int(42));
-        assert!(a.is_packed() && a.references.is_none());
+        assert!(a.is_packed() && a.refs().is_none());
         a.bind_reference(0.into(), RefId::default());
-        assert!(a.references.is_some());
+        assert!(a.refs().is_some());
         a.unbind_reference(&0.into());
-        assert!(a.references.is_none());
+        assert!(a.refs().is_none());
         a.remove(&1.into());
         assert!(a.is_packed());
         a.push(PhpValue::Int(30));

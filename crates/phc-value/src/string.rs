@@ -14,10 +14,42 @@ pub struct PhpString(Repr);
 #[derive(Clone)]
 enum Repr {
     Short { len: u8, buf: [u8; 14] },
-    Heap(Arc<Vec<u8>>),
+    Heap(Arc<Buffer>),
+}
+
+struct Buffer {
+    bytes: Vec<u8>,
+    owner: crate::quota::Quota,
+}
+impl Buffer {
+    fn new(bytes: Vec<u8>) -> Self {
+        let owner = crate::quota::Quota::current();
+        owner.resize(0, bytes.capacity() + size_of::<Self>());
+        Self { bytes, owner }
+    }
+}
+impl Clone for Buffer {
+    fn clone(&self) -> Self {
+        Self::new(self.bytes.clone())
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.owner
+            .resize(self.bytes.capacity() + size_of::<Self>(), 0);
+    }
 }
 
 impl PhpString {
+    pub fn adopt(&mut self, owner: &crate::quota::Quota) {
+        if let Repr::Heap(v) = &mut self.0
+            && let Some(buffer) = Arc::get_mut(v)
+            && !buffer.owner.active()
+        {
+            owner.resize(0, buffer.bytes.capacity() + size_of::<Buffer>());
+            buffer.owner = owner.clone();
+        }
+    }
     pub fn empty() -> Self {
         Self::from_bytes(&[])
     }
@@ -30,14 +62,14 @@ impl PhpString {
                 buf,
             })
         } else {
-            Self(Repr::Heap(Arc::new(bytes.to_vec())))
+            Self(Repr::Heap(Arc::new(Buffer::new(bytes.to_vec()))))
         }
     }
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         if bytes.len() <= 14 {
             Self::from_bytes(&bytes)
         } else {
-            Self(Repr::Heap(Arc::new(bytes)))
+            Self(Repr::Heap(Arc::new(Buffer::new(bytes))))
         }
     }
     #[allow(clippy::should_implement_trait)]
@@ -47,7 +79,7 @@ impl PhpString {
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
             Repr::Short { len, buf } => &buf[..*len as usize],
-            Repr::Heap(v) => v,
+            Repr::Heap(v) => &v.bytes,
         }
     }
     pub fn len(&self) -> usize {
@@ -64,7 +96,13 @@ impl PhpString {
     }
     pub fn into_bytes(self) -> Vec<u8> {
         match self.0 {
-            Repr::Heap(v) => Arc::unwrap_or_clone(v),
+            Repr::Heap(v) => match Arc::try_unwrap(v) {
+                Ok(mut b) => {
+                    b.owner.resize(b.bytes.capacity(), 0);
+                    std::mem::take(&mut b.bytes)
+                }
+                Err(v) => v.bytes.clone(),
+            },
             _ => self.as_bytes().to_vec(),
         }
     }
@@ -86,10 +124,15 @@ impl PhpString {
                     let mut v = Vec::with_capacity(end.max(32));
                     v.extend_from_slice(&buf[..start]);
                     v.extend_from_slice(rhs);
-                    self.0 = Repr::Heap(Arc::new(v));
+                    self.0 = Repr::Heap(Arc::new(Buffer::new(v)));
                 }
             }
-            Repr::Heap(v) => Arc::make_mut(v).extend_from_slice(rhs),
+            Repr::Heap(v) => {
+                let b = Arc::make_mut(v);
+                let old = b.bytes.capacity();
+                b.bytes.extend_from_slice(rhs);
+                b.owner.resize(old, b.bytes.capacity());
+            }
         }
     }
 }
@@ -171,7 +214,7 @@ mod tests {
     fn byte_identity() {
         use std::hash::{BuildHasher, RandomState};
         let a = PhpString::from_bytes(&[0, 255]);
-        let b = PhpString(Repr::Heap(Arc::new(vec![0, 255])));
+        let b = PhpString(Repr::Heap(Arc::new(Buffer::new(vec![0, 255]))));
         let h = RandomState::new();
         assert_eq!(a, b);
         assert_eq!(a.cmp(&b), Ordering::Equal);

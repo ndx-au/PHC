@@ -204,13 +204,9 @@ pub struct RequestIsolate {
     /// Set while a generator function is executing: `yield` collects into `generator_items`.
     pub(crate) collecting_generator: bool,
     pub(crate) generator_next_key: i64,
-    /// Sink for `(key, value)` pairs produced by `yield` in the active generator.
-    pub(crate) cached_heap_bytes: usize,
-    pub(crate) incremental_alloc_bytes: usize,
+    pub(crate) quota: phc_value::quota::Quota,
     pub(crate) peak_heap_bytes: usize,
     pub(crate) gc_alloc_count: usize,
-    pub(crate) reconciled_arena_len: usize,
-    pub(crate) native_allocation_charge: usize,
     pub(crate) constant_evaluations: Vec<(String, String)>,
     pub(crate) generator_items: Option<Vec<(PhpValue, PhpValue)>>,
     /// Counter for anonymous-class unique names.
@@ -219,7 +215,6 @@ pub struct RequestIsolate {
     pub(crate) class_aliases: IndexMap<String, String>,
     pub(crate) in_error_handler: bool,
     pub(crate) active_fiber: Option<ObjectId>,
-    next_memory_check: u64,
     pub(crate) plain_object_gc_at: Option<usize>,
     plain_object_gc_claimed: bool,
     pub(crate) gc: crate::heap::GcState,
@@ -357,19 +352,15 @@ impl RequestIsolate {
             request_failed: false,
             collecting_generator: false,
             generator_next_key: 0,
-            cached_heap_bytes: 0,
-            incremental_alloc_bytes: 0,
+            quota: phc_value::quota::Quota::new(),
             peak_heap_bytes: 0,
             gc_alloc_count: 0,
-            reconciled_arena_len: 0,
-            native_allocation_charge: 0,
             constant_evaluations: Vec::new(),
             generator_items: None,
             anonymous_seq: 0,
             class_aliases: IndexMap::new(),
             in_error_handler: false,
             active_fiber: None,
-            next_memory_check: 0,
             plain_object_gc_at: None,
             plain_object_gc_claimed: false,
             gc: crate::heap::GcState::default(),
@@ -479,14 +470,9 @@ impl RequestIsolate {
         }
     }
 
-    pub fn set_var(&mut self, name: &str, value: PhpValue) {
-        let alloc = match &value {
-            PhpValue::String(s) => 24 + s.len(),
-            PhpValue::Array(a) => 48 + a.len() * 32,
-            _ => 0,
-        };
-        if alloc > 0 {
-            self.record_alloc(alloc);
+    pub fn set_var(&mut self, name: &str, mut value: PhpValue) {
+        if let PhpValue::String(text) = &mut value {
+            text.adopt(&self.quota);
         }
         if is_superglobal_name(name) {
             if name != "GLOBALS" {
@@ -745,14 +731,6 @@ impl RequestIsolate {
     }
 
     pub fn write_path(&mut self, path: &LPath, value: PhpValue) -> Result<(), VmSignal> {
-        let alloc = match &value {
-            PhpValue::String(s) => 24 + s.len(),
-            PhpValue::Array(a) => 48 + a.len() * 32,
-            _ => 0,
-        };
-        if alloc > 0 {
-            self.record_alloc(alloc);
-        }
         if let (LBase::Var(name), [key]) = (&path.base, path.dims.as_slice())
             && !is_superglobal_name(name)
             && !name.starts_with('\0')
@@ -760,13 +738,8 @@ impl RequestIsolate {
                 self.frame_mut().vars.get_mut(name)
             && key.as_ref().is_none_or(|k| array.reference(k).is_none())
         {
-            let copied = if Arc::strong_count(array) > 1 {
-                array.len() * 32
-            } else {
-                0
-            };
             let array = Arc::make_mut(array);
-            let before = array.len();
+
             match key {
                 Some(k) => array.insert(k.clone(), value),
                 None => match array.append_key() {
@@ -774,13 +747,6 @@ impl RequestIsolate {
                     Err(message) => return Err(self.throw_error("Error", message)),
                 },
             }
-            let growth = (array.len() - before)
-                * (32
-                    + match key {
-                        Some(ArrayKey::Str(k)) => k.len(),
-                        _ => 0,
-                    });
-            self.record_alloc(copied + growth);
             return Ok(());
         }
         if let Some((key, dims)) = path.dims.split_last() {
@@ -1146,35 +1112,24 @@ impl RequestIsolate {
     // ----- limits -----
 
     #[inline]
-    pub(crate) fn record_alloc(&mut self, bytes: usize) {
-        self.incremental_alloc_bytes = self.incremental_alloc_bytes.saturating_add(bytes);
-        let cur = self.current_estimated_bytes();
-        if cur > self.peak_heap_bytes {
-            self.peak_heap_bytes = cur;
-        }
-    }
-
-    #[inline]
     pub fn current_estimated_bytes(&self) -> usize {
-        self.cached_heap_bytes
-            .saturating_add(self.incremental_alloc_bytes)
-            .saturating_add(self.arena.growth)
-            .saturating_add(self.native_allocation_charge)
+        self.quota
+            .bytes()
+            .saturating_add(self.raw_body.capacity())
+            .saturating_add(self.arena.estimated_bytes())
             .saturating_add(self.resources.estimated_bytes())
+            .saturating_add(self.frames.capacity() * size_of::<CallFrame>())
+            .saturating_add(self.native_frames.capacity() * size_of::<crate::native::NativeFrame>())
+            .saturating_add(self.parked_registers.capacity() * size_of::<VarSlot>())
+            .saturating_add(self.unwinds.capacity() * size_of::<crate::vm_dispatch::Transfer>())
+            .saturating_add(self.closures.capacity() * size_of::<crate::PhpClosure>())
+            .saturating_add(self.refs.capacity() * size_of::<PhpValue>())
             .saturating_add(self.output.total_len())
     }
 
     pub fn reconcile_memory_accounting(&mut self) {
-        let used = self.estimate_memory();
-        self.cached_heap_bytes = used;
-        self.arena.growth = 0;
-        self.incremental_alloc_bytes = 0;
-        self.native_allocation_charge = 0;
         self.gc_alloc_count = 0;
-        self.reconciled_arena_len = self.arena.len();
-        if used > self.peak_heap_bytes {
-            self.peak_heap_bytes = used;
-        }
+        self.reported_memory_usage();
     }
 
     pub fn check_budget(&mut self, additional: usize) -> Result<(), VmSignal> {
@@ -1187,7 +1142,8 @@ impl RequestIsolate {
                 } else {
                     self.reconcile_memory_accounting();
                 }
-                if self.cached_heap_bytes.saturating_add(additional) > self.limits.max_memory_bytes
+                if self.current_estimated_bytes().saturating_add(additional)
+                    > self.limits.max_memory_bytes
                 {
                     return Err(VmError::MemoryLimitExceeded {
                         line: self.current_line,
@@ -1199,30 +1155,8 @@ impl RequestIsolate {
         Ok(())
     }
 
-    /// Reserve bounded native output without walking the entire request heap
-    /// for each tiny operation. The scan interval shrinks as the cached heap
-    /// approaches its quota, with immediate checks at the quota boundary.
     pub fn reserve_native(&mut self, additional: usize) -> Result<(), VmSignal> {
-        self.check_control_budget()?;
-        if self.limits.max_memory_bytes == 0 {
-            return Ok(());
-        }
-        let charge = self.native_allocation_charge.saturating_add(additional);
-        let headroom = self
-            .limits
-            .max_memory_bytes
-            .saturating_sub(self.cached_heap_bytes);
-        let scan_interval = (headroom / 4).clamp(64 * 1024, 256 * 1024);
-        if self.limits.current_ticks >= self.next_memory_check
-            || charge >= scan_interval
-            || charge > headroom
-        {
-            self.check_budget(additional)?;
-            self.native_allocation_charge = additional;
-        } else {
-            self.native_allocation_charge = charge;
-        }
-        Ok(())
+        self.check_budget(additional)
     }
 
     pub(crate) fn check_control_budget(&self) -> Result<(), VmSignal> {
@@ -1298,14 +1232,6 @@ impl RequestIsolate {
                 let used = self.current_estimated_bytes();
                 if used >= limit {
                     self.check_budget(0)?;
-                } else if used >= limit - limit / 4
-                    && self
-                        .incremental_alloc_bytes
-                        .saturating_add(self.arena.growth)
-                        >= (limit / 32).max(64 * 1024)
-                {
-                    self.reconcile_memory_accounting();
-                    self.check_budget(0)?;
                 }
             }
         }
@@ -1331,56 +1257,8 @@ impl RequestIsolate {
         self.peak_heap_bytes = self.current_estimated_bytes();
     }
 
-    /// Coarse heap estimate used for the per-isolate memory quota. Walks live data
-    /// iteratively (arbitrarily deep arrays are fine) and counts each shared copy-on-write
-    /// array once.
     pub fn estimate_memory(&self) -> usize {
-        let mut total = self.closures.len() * 128
-            + self.output.total_len()
-            + self.resources.estimated_bytes()
-            + self.raw_body.len()
-            + self.diagnostics.iter().map(String::len).sum::<usize>();
-        let mut pending: Vec<&PhpValue> = Vec::new();
-        for o in self.arena.values() {
-            total += std::mem::size_of::<PhpObject>() + o.class_name.len();
-            total += o.storage_bytes();
-            pending.extend(o.slots().filter_map(|(_, slot)| match slot {
-                VarSlot::Value(v) => Some(v),
-                _ => None,
-            }));
-        }
-        for slot in self.frames.iter().flat_map(|f| f.vars.values()) {
-            match slot {
-                VarSlot::Value(v) => pending.push(v),
-                VarSlot::Ref(_) => total += 16,
-            }
-        }
-        pending.extend(
-            self.bytecode_frames
-                .iter()
-                .flat_map(|frame| frame.locals.iter()),
-        );
-        pending.extend(self.parked_registers.iter().filter_map(|slot| match slot {
-            VarSlot::Value(v) => Some(v),
-            VarSlot::Ref(_) => None,
-        }));
-        pending.extend(self.refs.values());
-        pending.extend(self.superglobals.values());
-        pending.extend(self.resources.php_values());
-        let mut seen_arrays: HashSet<usize> = HashSet::new();
-        while let Some(v) = pending.pop() {
-            match v {
-                PhpValue::String(s) => total += 24 + s.len(),
-                PhpValue::Array(a) => {
-                    if seen_arrays.insert(Arc::as_ptr(a) as usize) {
-                        total += 48 + a.len() * 32 + a.reference_slots().count() * 64;
-                        pending.extend(a.values());
-                    }
-                }
-                _ => total += 16,
-            }
-        }
-        total
+        self.current_estimated_bytes()
     }
 
     // ----- includes & program execution -----
@@ -1463,6 +1341,7 @@ impl RequestIsolate {
         ctx: Arc<FileCtx>,
         entry: Option<&crate::compiled::CompiledBody>,
     ) -> Result<PhpValue, VmSignal> {
+        let _scope = self.quota.enter();
         self.ctx_stack.push(ctx);
         self.hoist_declarations(&program.statements);
         let main_boundary = self.plain_object_gc_at.is_some()

@@ -2011,3 +2011,57 @@ fn five_hundred_parked_fibers_fit_four_mib() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn suspended_execution_roots_are_released_on_completion() {
+    assert_eq!(
+        run(r#"<?php
+ class Node { public $self; public function __construct(){ $this->self=$this; } }
+ $f=new Fiber(function(){
+   $x=new Node;
+   Fiber::suspend(WeakReference::create($x));
+   if($x->self!==$x) throw new Exception();
+ });
+ $w=$f->start();gc_collect_cycles();echo (int)($w->get()!==null);
+ $f->resume();gc_collect_cycles();echo (int)($w->get()===null);
+ function gen(){ $x=new Node;yield WeakReference::create($x);if($x->self!==$x)throw new Exception(); }
+ $g=gen();$w=$g->current();gc_collect_cycles();echo (int)($w->get()!==null);
+ $g->next();gc_collect_cycles();echo (int)($w->get()===null);
+ $w=null;
+ $f=new Fiber(function()use(&$w){
+   $out=array_map(function($i)use(&$w){
+     if($i) {Fiber::suspend();return null;}
+     $x=new Node;$w=WeakReference::create($x);return $x;
+   },[0,1]);
+   echo (int)($out[0]===$w->get());
+ });
+ $f->start();gc_collect_cycles();echo (int)($w->get()!==null);
+ $f->resume();gc_collect_cycles();echo (int)($w->get()===null);
+ "#),
+        "1111111"
+    );
+}
+
+#[test]
+fn capacity_quota_stops_retained_growth() {
+    for source in [
+        "$s='';while(true){$s.=str_repeat('x',65536);}",
+        "$a=[];while(true){$a[]=str_repeat('x',8192);}",
+        "$a=[];for($i=0;;$i++){$a['k'.$i]=str_repeat('x',8192);}",
+        "class N{public $self;public $s;} $a=[];while(true){$o=new N;$o->self=$o;$o->s=str_repeat('x',8192);$a[]=$o;}",
+        "$a=[];while(true){$f=new Fiber(function(){ $s=str_repeat('x',32768);Fiber::suspend(); });$f->start();$a[]=$f;}",
+        "function g(){ $s=str_repeat('x',32768);yield 1;} $a=[];while(true){$g=g();$g->current();$a[]=$g;}",
+    ] {
+        let mut iso = isolate();
+        iso.limits.max_memory_bytes = 8 * 1024 * 1024;
+        iso.limits.max_ticks = 100_000;
+        let result = iso.execute_source(&format!("<?php {source}"), None);
+        assert!(
+            result
+                .fatal
+                .as_deref()
+                .is_some_and(|s| s.contains("Allowed memory size")),
+            "{source}: {result:?}"
+        );
+    }
+}

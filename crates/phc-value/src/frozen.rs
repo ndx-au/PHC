@@ -86,7 +86,7 @@ impl TryFrom<&PhpValue> for FrozenValue {
                 Arc::new(FrozenArray {
                     entries,
                     next_int_key: a.next_int_key,
-                    cursor: a.cursor,
+                    cursor: a.cursor(),
                 }),
             );
         }
@@ -145,7 +145,7 @@ impl FrozenValue {
                 array.insert(k.clone(), v.materialize(&arrays));
             }
             array.next_int_key = a.next_int_key;
-            array.cursor = a.cursor;
+            array.set_cursor(a.cursor);
             arrays.insert(Arc::as_ptr(a), Arc::new(array));
         }
         self.materialize(&arrays)

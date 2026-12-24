@@ -83,7 +83,7 @@ enum Edge<'a> {
     Reference(RefId),
 }
 
-struct Trace<'a> {
+pub(crate) struct Trace<'a> {
     pending: Vec<Edge<'a>>,
     objects: HashSet<ObjectId>,
     closures: HashSet<ClosureId>,
@@ -244,6 +244,24 @@ impl RequestIsolate {
             self.trace_reachable(None).expect("unbounded trace")
         };
 
+        let garbage: Vec<_> = self
+            .arena
+            .iter()
+            .filter(|(id, _)| !reachable.objects.contains(id))
+            .filter_map(|(_, o)| o.native_resource())
+            .filter(|&rid| {
+                self.resources
+                    .get_downcast::<crate::fiber::FiberState>(rid)
+                    .is_some()
+                    || self
+                        .resources
+                        .get_downcast::<crate::language::GeneratorState>(rid)
+                        .is_some()
+            })
+            .collect();
+        for rid in garbage {
+            self.resources.remove(rid);
+        }
         let obj_before = self.arena.len();
         self.arena.retain(|id, _| reachable.objects.contains(&id));
         let reclaimed_objects = obj_before.saturating_sub(self.arena.len());
@@ -437,21 +455,21 @@ impl<'a> Trace<'a> {
         Ok(())
     }
 
-    fn values(&mut self, values: impl IntoIterator<Item = &'a PhpValue>) -> Budget {
+    pub(crate) fn values(&mut self, values: impl IntoIterator<Item = &'a PhpValue>) -> Budget {
         for value in values {
             self.push(Edge::Value(value))?;
         }
         Ok(())
     }
 
-    fn reference_ids(&mut self, ids: impl IntoIterator<Item = RefId>) -> Budget {
+    pub(crate) fn reference_ids(&mut self, ids: impl IntoIterator<Item = RefId>) -> Budget {
         for id in ids {
             self.push(Edge::Reference(id))?;
         }
         Ok(())
     }
 
-    fn slots(&mut self, slots: impl IntoIterator<Item = &'a VarSlot>) -> Budget {
+    pub(crate) fn slots(&mut self, slots: impl IntoIterator<Item = &'a VarSlot>) -> Budget {
         for slot in slots {
             self.push(match slot {
                 VarSlot::Value(value) => Edge::Value(value),
@@ -461,8 +479,18 @@ impl<'a> Trace<'a> {
         Ok(())
     }
 
-    fn roots(&mut self, iso: &'a RequestIsolate) -> Budget {
-        for frame in &iso.frames {
+    pub(crate) fn object(&mut self, id: ObjectId) -> Budget {
+        self.push(Edge::Object(id))
+    }
+    pub(crate) fn execution(
+        &mut self,
+        frames: &'a [crate::eval::CallFrame],
+        transfers: &'a [crate::vm_dispatch::Transfer],
+        windows: &'a [VarSlot],
+        registers: &'a [crate::vm_dispatch::BytecodeFrame],
+        natives: &'a [crate::native::NativeFrame],
+    ) -> Budget {
+        for frame in frames {
             self.charge()?;
             self.slots(frame.vars.values())?;
             self.values(&frame.args)?;
@@ -472,7 +500,7 @@ impl<'a> Trace<'a> {
                 self.push(Edge::Object(object))?;
             }
         }
-        for transfer in &iso.unwinds {
+        for transfer in transfers {
             use crate::vm_dispatch::Transfer;
             match transfer {
                 Transfer::Throw(id) => self.push(Edge::Object(*id))?,
@@ -480,11 +508,39 @@ impl<'a> Trace<'a> {
                 _ => {}
             }
         }
-        self.slots(iso.parked_registers.iter())?;
-        for bc_frame in &iso.bytecode_frames {
+        self.slots(windows.iter())?;
+        for bc_frame in registers {
             self.charge()?;
             self.values(&bc_frame.locals)?;
         }
+        for native in natives {
+            self.values(&native.ctx.args)?;
+            self.values(&native.ctx.scratch)?;
+            self.values(native.ctx.named_args.values())?;
+            self.values(native.ctx.ref_writebacks.values())?;
+            self.values([&native.request.callable])?;
+            for arg in native
+                .ctx
+                .argument_paths
+                .iter()
+                .chain(&native.request.paths)
+            {
+                if let Some(path) = &arg.path {
+                    self.path_root(&path.base)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn roots(&mut self, iso: &'a RequestIsolate) -> Budget {
+        self.execution(
+            &iso.frames,
+            &iso.unwinds,
+            &iso.parked_registers,
+            &iso.bytecode_frames,
+            &iso.native_frames,
+        )?;
         self.values(iso.superglobals.values())?;
         self.values(iso.constants.values())?;
         self.values(&iso.autoloaders)?;
@@ -495,7 +551,20 @@ impl<'a> Trace<'a> {
         self.reference_ids(iso.returned_reference)?;
         for resource in iso.resources.values() {
             self.charge()?;
-            self.values(resource.php_values())?;
+            if let Some(f) = resource.as_any().downcast_ref::<crate::fiber::FiberState>() {
+                if let Some(id) = f.running() {
+                    self.object(id)?;
+                }
+            } else if let Some(g) = resource
+                .as_any()
+                .downcast_ref::<crate::language::GeneratorState>()
+            {
+                if let Some(id) = g.running() {
+                    self.object(id)?;
+                }
+            } else {
+                self.values(resource.php_values())?;
+            }
         }
         for (callable, args) in &iso.shutdown_functions {
             self.push(Edge::Value(callable))?;
@@ -527,23 +596,6 @@ impl<'a> Trace<'a> {
                 self.values([key, value])?;
             }
         }
-        for native in &iso.native_frames {
-            self.values(&native.ctx.args)?;
-            self.values(&native.ctx.scratch)?;
-            self.values(native.ctx.named_args.values())?;
-            self.values(native.ctx.ref_writebacks.values())?;
-            self.values([&native.request.callable])?;
-            for arg in native
-                .ctx
-                .argument_paths
-                .iter()
-                .chain(&native.request.paths)
-            {
-                if let Some(path) = &arg.path {
-                    self.path_root(&path.base)?;
-                }
-            }
-        }
         if let Some(object) = iso.active_fiber {
             self.push(Edge::Object(object))?;
         }
@@ -561,7 +613,7 @@ impl<'a> Trace<'a> {
         Ok(())
     }
 
-    fn path_root(&mut self, base: &LBase) -> Budget {
+    pub(crate) fn path_root(&mut self, base: &LBase) -> Budget {
         match base {
             LBase::Prop(id, _) => self.push(Edge::Object(*id)),
             LBase::Reference(id) => self.push(Edge::Reference(*id)),
@@ -579,6 +631,19 @@ impl<'a> Trace<'a> {
                         if let Some(object) = iso.arena.get(id)
                             && self.objects.insert(id)
                         {
+                            if let Some(rid) = object.native_resource() {
+                                if let Some(f) =
+                                    iso.resources.get_downcast::<crate::fiber::FiberState>(rid)
+                                {
+                                    f.trace(self)?;
+                                }
+                                if let Some(g) = iso
+                                    .resources
+                                    .get_downcast::<crate::language::GeneratorState>(rid)
+                                {
+                                    g.trace(self)?;
+                                }
+                            }
                             let weak = object.class_name.eq_ignore_ascii_case("WeakReference");
                             let map = object.class_name.eq_ignore_ascii_case("WeakMap");
                             if map {

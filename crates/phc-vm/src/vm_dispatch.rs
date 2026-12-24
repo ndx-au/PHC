@@ -125,6 +125,19 @@ impl FiberRun {
             closing: false,
         })
     }
+    pub(crate) fn trace_paths(&self, trace: &mut crate::heap::Trace<'_>) -> Result<(), ()> {
+        for control in self
+            .stack
+            .iter()
+            .map(|f| &f.caller)
+            .chain(self.paused.iter().map(|v| &v.0))
+        {
+            for (_, path) in &control.arguments {
+                trace.path_root(&path.base)?;
+            }
+        }
+        Ok(())
+    }
     pub fn bytes(&self) -> usize {
         size_of::<Self>()
             + self.locals.capacity() * size_of::<PhpValue>()
@@ -447,7 +460,12 @@ impl RequestIsolate {
         } else {
             self.native_frames.len()
         };
+        let mut memory = self.quota.reservation();
         'dispatch: loop {
+            memory.set(
+                stack.capacity() * size_of::<VmFrame>() + locals.capacity() * size_of::<PhpValue>(),
+            );
+
             let code = stack.last().map_or(verified, |frame| frame.code.as_ref());
             let active = if stack.is_empty() {
                 &mut *bindings
@@ -590,7 +608,9 @@ impl RequestIsolate {
                         .extend(locals.drain(..).map(VarSlot::Value));
                     let binding = self
                         .check_user_depth()
-                        .and_then(|()| self.check_register_call(&inv, args.len(), &named))
+                        .and_then(|()| {
+                            self.check_register_call(&inv, args.len(), &named, stack.capacity())
+                        })
                         .and_then(|()| self.begin_user(&mut inv, args, &mut named));
                     self.argument_paths = None;
                     let outcome = match binding {
@@ -762,15 +782,14 @@ impl RequestIsolate {
         inv: &Invocation,
         positional: usize,
         named: &IndexMap<String, PhpValue>,
+        capacity: usize,
     ) -> Result<(), VmSignal> {
         // Native stack distance does not grow with PHP depth. Even when the
         // depth limit is disabled, the heap stack must fit the request quota.
         let limit = self.limits.max_memory_bytes;
-        let stack_bytes = self
-            .frames
-            .len()
-            .saturating_mul(size_of::<VmFrame>() + size_of::<crate::eval::CallFrame>())
-            .saturating_add(size_of_val(self.parked_registers.as_slice()));
+        let stack_bytes = capacity * size_of::<VmFrame>()
+            + self.frames.capacity() * size_of::<crate::eval::CallFrame>()
+            + self.parked_registers.capacity() * size_of::<VarSlot>();
         if limit > 0 && stack_bytes >= limit {
             return Err(self.fatal(format!(
                 "Maximum PHP call stack memory of {limit} bytes exceeded"
@@ -2004,14 +2023,14 @@ impl RequestIsolate {
                     {
                         *dest = PhpValue::Null;
                     }
-                    let copied = if buf.is_shared() { buf.len() } else { 0 };
+
                     let limit = self.limits.max_memory_bytes;
                     if limit > 0 && buf.len().saturating_add(suffix.len()) > limit {
                         self.current_line = line;
                         self.check_budget(buf.len().saturating_add(suffix.len()))?;
                     }
                     buf.push_bytes(suffix.as_bytes());
-                    self.record_alloc(copied + suffix.len());
+                    self.check_native_budget()?;
                     let result = PhpValue::String(buf);
                     if let Op::ConcatLocal { slot, keep } = op {
                         if keep {

@@ -91,7 +91,8 @@ fn exchange_registers(iso: &mut RequestIsolate, id: ObjectId) {
     iso.unwinds = other.unwinds;
 }
 
-struct FiberState {
+pub(crate) struct FiberState {
+    id: ObjectId,
     registers: Registers,
     callback: PhpValue,
     status: Status,
@@ -113,46 +114,6 @@ impl PhpResource for FiberState {
                     + s.frames.capacity() * size_of::<CallFrame>()
                     + s.contexts.capacity() * size_of::<Arc<FileCtx>>()
             })
-    }
-    fn php_values(&self) -> Vec<&PhpValue> {
-        let mut values = vec![&self.callback];
-        values.extend(self.result.iter());
-        values.extend(self.registers.frames.iter().flat_map(|f| f.locals.iter()));
-        for slot in &self.registers.windows {
-            if let VarSlot::Value(v) = slot {
-                values.push(v);
-            }
-        }
-        for flow in &self.registers.unwinds {
-            if let crate::vm_dispatch::Transfer::Return(Some(v)) = flow {
-                values.push(v);
-            }
-        }
-        for native in &self.registers.native {
-            values.extend(&native.ctx.args);
-            values.extend(&native.ctx.scratch);
-            values.extend(native.ctx.named_args.values());
-            values.push(&native.request.callable);
-        }
-        if let Some(saved) = &self.saved {
-            values.extend(&saved.run.locals);
-            for frame in &saved.frames {
-                values.extend(frame.args.iter());
-                values.extend(frame.named_variadic.iter());
-                for slot in frame.vars.values() {
-                    if let VarSlot::Value(v) = slot {
-                        values.push(v);
-                    }
-                }
-            }
-            if let Some(items) = &saved.scalars.generator_items {
-                for (k, v) in items {
-                    values.push(k);
-                    values.push(v);
-                }
-            }
-        }
-        values
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -178,6 +139,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
             return Err(iso.throw_error("Error", "Fiber is already initialized"));
         }
         let rid = iso.resources.insert(FiberState {
+            id,
             registers: Registers::default(),
             callback,
             status: Status::New,
@@ -369,4 +331,28 @@ fn transfer(iso: &mut RequestIsolate, id: ObjectId, action: Action) -> R {
 }
 pub(crate) fn is_suspended(iso: &RequestIsolate, id: ObjectId) -> bool {
     state(iso, id).is_some_and(|s| s.status == Status::Suspended)
+}
+
+impl FiberState {
+    pub(crate) fn running(&self) -> Option<ObjectId> {
+        (self.status == Status::Running).then_some(self.id)
+    }
+    pub(crate) fn trace<'a>(&'a self, trace: &mut crate::heap::Trace<'a>) -> Result<(), ()> {
+        trace.values([&self.callback])?;
+        trace.values(&self.result)?;
+        let r = &self.registers;
+        let frames = self.saved.as_ref().map_or(&[][..], |s| s.frames.as_slice());
+        trace.execution(frames, &r.unwinds, &r.windows, &r.frames, &r.native)?;
+        if let Some(saved) = &self.saved {
+            trace.values(&saved.run.locals)?;
+            trace.reference_ids(saved.scalars.reference)?;
+            saved.run.trace_paths(trace)?;
+            for arg in saved.scalars.paths.iter().flatten() {
+                if let Some(path) = &arg.path {
+                    trace.path_root(&path.base)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }

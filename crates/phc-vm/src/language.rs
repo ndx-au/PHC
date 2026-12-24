@@ -31,6 +31,7 @@ pub(crate) struct Suspended {
 }
 
 pub struct GeneratorState {
+    id: ObjectId,
     suspended: Option<Box<Suspended>>,
     advanced: bool,
     finished: bool,
@@ -41,55 +42,55 @@ pub struct GeneratorState {
     pub executed: bool,
 }
 
-impl PhpResource for GeneratorState {
-    fn php_values(&self) -> Vec<&PhpValue> {
-        let mut values = vec![&self.return_value];
+impl GeneratorState {
+    pub(crate) fn running(&self) -> Option<ObjectId> {
+        (self.executed && !self.finished && self.suspended.is_none()).then_some(self.id)
+    }
+    pub(crate) fn trace<'a>(&'a self, trace: &mut crate::heap::Trace<'a>) -> Result<(), ()> {
+        trace.values([&self.return_value])?;
         if let Some(saved) = &self.suspended {
-            values.extend(saved.registers.iter());
-            if let Some(Delegate::Items(items)) = &saved.delegate {
-                for (key, value) in items.as_slice() {
-                    values.extend([key, value]);
-                }
-            }
-            if let Some(frame) = &saved.frame {
-                values.extend(frame.args.iter());
-                for slot in frame.vars.values() {
-                    if let crate::VarSlot::Value(v) = slot {
-                        values.push(v);
+            trace.execution(saved.frame.as_slice(), &saved.pending, &[], &[], &[])?;
+            trace.values(&saved.registers)?;
+            match &saved.delegate {
+                Some(Delegate::Generator(child)) => trace.object(*child)?,
+                Some(Delegate::Items(items)) => {
+                    for (k, v) in items.as_slice() {
+                        trace.values([k, v])?;
                     }
                 }
-            }
-            for transfer in &saved.pending {
-                if let crate::vm_dispatch::Transfer::Return(Some(v)) = transfer {
-                    values.push(v);
-                }
+                None => {}
             }
         }
         for (k, v) in &self.items {
-            values.push(k);
-            values.push(v);
+            trace.values([k, v])?;
         }
         if let Some((inv, pos, named)) = &self.pending {
-            values.extend(pos.iter());
-            values.extend(named.values());
+            trace.values(pos)?;
+            trace.values(named.values())?;
+            if let Some(id) = inv.this {
+                trace.object(id)?;
+            }
             if let Some(captured) = &inv.captured {
-                for slot in captured.values() {
-                    if let crate::arena::VarSlot::Value(v) = slot {
-                        values.push(v);
-                    }
-                }
+                trace.slots(captured.values())?;
             }
         }
-        values
+        Ok(())
     }
+}
+impl PhpResource for GeneratorState {
     fn estimated_bytes(&self) -> usize {
-        self.items
-            .len()
-            .saturating_mul(64)
-            .saturating_add(self.suspended.as_ref().map_or(0, |s| {
-                s.registers.capacity() * std::mem::size_of::<PhpValue>()
-                    + std::mem::size_of::<Suspended>()
-            }))
+        size_of::<Self>()
+            + self.items.capacity() * size_of::<(PhpValue, PhpValue)>()
+            + self
+                .pending
+                .as_ref()
+                .map_or(0, |(_, args, named)| {
+                    args.capacity() * size_of::<PhpValue>() + named.capacity() * 48
+                })
+                .saturating_add(self.suspended.as_ref().map_or(0, |s| {
+                    s.registers.capacity() * std::mem::size_of::<PhpValue>()
+                        + std::mem::size_of::<Suspended>()
+                }))
     }
     fn resource_type(&self) -> &'static str {
         "generator"
@@ -399,6 +400,7 @@ impl RequestIsolate {
     ) -> Result<PhpValue, VmSignal> {
         let id = self.create_object("generator")?;
         let state = GeneratorState {
+            id,
             suspended: None,
             advanced: false,
             finished: false,
@@ -608,7 +610,7 @@ impl RequestIsolate {
         self.ctx_stack.pop();
         suspended.frame = self.frames.pop();
         if let Some(state) = self.generator_state_mut(id) {
-            state.finished = matches!(result, Ok(None));
+            state.finished = !matches!(result, Ok(Some(_)));
             state.items.clear();
             state.index = -1;
             state.return_value = std::mem::take(&mut suspended.result);

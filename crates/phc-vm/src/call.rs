@@ -1999,25 +1999,17 @@ impl RequestIsolate {
     }
 
     pub fn set_prop(&mut self, id: ObjectId, name: &str, value: PhpValue) {
-        let alloc = match &value {
-            PhpValue::String(s) => 24 + s.len(),
-            PhpValue::Array(a) => 48 + a.len() * 32,
-            _ => 16,
-        };
         let key = self.property_storage_key(id, name);
         if let Some(r) = self.arena.get(id).and_then(|o| o.reference(&key))
             && let Some(cell) = self.refs.get_mut(r)
         {
             *cell = value;
-            self.record_alloc(alloc);
+
             return;
         }
-        let inserted_new = if let Some(o) = self.arena.get_mut(id) {
-            o.initialize_property(key, value)
-        } else {
-            false
-        };
-        self.record_alloc(alloc + if inserted_new { 48 } else { 0 });
+        if let Some(o) = self.arena.get_mut(id) {
+            o.initialize_property(key, value);
+        }
     }
 
     pub fn array_key_of(v: &PhpValue) -> ArrayKey {

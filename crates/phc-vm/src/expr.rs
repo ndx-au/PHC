@@ -1211,10 +1211,9 @@ impl RequestIsolate {
                         self.frame_mut().vars.get_mut(name)
                 {
                     drop(current);
-                    let copied = if buf.is_shared() { buf.len() } else { 0 };
                     buf.push_bytes(suffix.as_bytes());
                     let result = PhpValue::String(buf.clone());
-                    self.record_alloc(copied + suffix.len());
+                    self.check_native_budget()?;
                     return Ok(result);
                 }
                 let bin = match compound {
