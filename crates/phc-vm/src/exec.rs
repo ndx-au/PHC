@@ -889,7 +889,9 @@ impl RequestIsolate {
         if *is_enum {
             self.finish_enum_class(&lower, enum_cases, enum_backing.as_deref(), ctx, &fq)?;
         }
-        if let Some(snapshot) = self.class_def(&lower).cloned() {
+        if self.capturing_declarations
+            && let Some(snapshot) = self.class_def(&lower).cloned()
+        {
             self.declared_classes.push(snapshot);
         }
         Ok(())

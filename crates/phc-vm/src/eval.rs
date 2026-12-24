@@ -181,6 +181,8 @@ pub struct RequestIsolate {
     pub argv: Vec<String>,
     pub services: FxHashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     /// Classes declared during this request, as they were at declaration (for worker warm-up).
+    /// Capture immutable class snapshots only during worker bootstrap.
+    pub capturing_declarations: bool,
     pub declared_classes: Vec<ClassDef>,
     pub declared_functions: Vec<UserFunctionDef>,
     pub started_at: Instant,
@@ -308,6 +310,7 @@ impl RequestIsolate {
             is_cli: true,
             argv: Vec::new(),
             services: FxHashMap::default(),
+            capturing_declarations: false,
             declared_classes: Vec::new(),
             declared_functions: Vec::new(),
             started_at: Instant::now(),

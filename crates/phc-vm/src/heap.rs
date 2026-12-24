@@ -465,7 +465,12 @@ impl<'a> Trace<'a> {
         for values in iso.static_props.values() {
             self.values(values.values())?;
         }
-        for class in iso.classes.values().chain(&iso.declared_classes) {
+        let snapshots = iso
+            .capturing_declarations
+            .then_some(&iso.declared_classes)
+            .into_iter()
+            .flatten();
+        for class in iso.classes.values().chain(snapshots) {
             self.charge()?;
             self.values(class.static_properties.values())?;
             self.values(class.constants.values())?;

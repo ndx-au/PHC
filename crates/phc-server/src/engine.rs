@@ -261,6 +261,7 @@ impl Engine {
 
     fn boot_worker(&self) -> Result<WarmState, String> {
         let mut iso = self.base_isolate(false);
+        iso.capturing_declarations = true;
         iso.limits.deadline = Some(Instant::now() + Duration::from_secs(120));
         let mut files: Vec<PathBuf> = Vec::new();
         for dir in &self.cfg.worker.preload {
