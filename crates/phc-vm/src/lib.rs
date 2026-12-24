@@ -11,6 +11,8 @@ pub mod builtins;
 pub mod bytecode;
 pub mod call;
 pub mod contracts;
+#[cfg(test)]
+mod encoding_experiment;
 pub mod eval;
 pub mod exec;
 pub mod expr;
