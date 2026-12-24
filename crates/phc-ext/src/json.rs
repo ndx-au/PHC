@@ -94,7 +94,7 @@ impl Encoder {
         level: usize,
         out: &mut String,
     ) -> Result<(), VmSignal> {
-        if level > self.depth_limit {
+        if level > self.depth_limit || iso.limits.stack_exhausted() {
             self.error = 1;
             return Ok(());
         }
@@ -322,7 +322,7 @@ impl Decoder<'_> {
     }
 
     fn value(&mut self, iso: &mut RequestIsolate, depth: usize) -> DecodeResult {
-        if depth > self.max_depth {
+        if depth > self.max_depth || iso.limits.stack_exhausted() {
             return Err(1);
         }
         self.ws();

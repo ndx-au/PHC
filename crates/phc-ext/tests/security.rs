@@ -35,12 +35,11 @@ fn runtime_user_info_respects_environment_policy_and_overrides() {
 
 #[test]
 fn deeply_nested_unserialize_respects_native_stack_budget() {
-    // Extra physical headroom makes a failed guard an assertion rather than a host abort.
     std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
+        .stack_size(4 * 1024 * 1024)
         .spawn(|| {
             let mut iso = isolate();
-            iso.limits = iso.limits.clone().with_stack(2 * 1024 * 1024);
+            iso.limits = iso.limits.clone().with_stack(4 * 1024 * 1024);
             iso.limits.stack_base = phc_vm::sapi::approx_stack_pointer();
             let wire = format!("{}N;{}", "a:1:{i:0;".repeat(4096), "}".repeat(4096));
             assert!(
@@ -102,7 +101,7 @@ fn media_dimensions_are_rejected_before_allocation() {
 
 #[test]
 fn yaml_depth_alias_expansion_and_object_cycles_are_bounded() {
-    std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
+    std::thread::Builder::new().stack_size(4 * 1024 * 1024).spawn(|| {
         let mut iso = isolate();
         iso.limits.max_memory_bytes = 8 * 1024 * 1024;
         let outcome = iso.execute_source("<?php try { yaml_parse(str_repeat('[',80).'0'.str_repeat(']',80)); echo 'bad'; } catch(Throwable $e) { echo 'depth'; } $v=new Symfony\\Component\\Yaml\\Tag\\TaggedValue('cycle',null); $v->value=$v; try { yaml_emit($v); echo 'bad'; } catch(Throwable $e) { echo '|cycle'; }",None);
@@ -273,4 +272,60 @@ fn bundled_sqlite_contains_upstream_native_memory_fixes() {
         })
         .unwrap();
     assert_eq!(result, "a-b");
+}
+
+#[test]
+fn native_depth_and_recovery_on_worker_stacks() {
+    use phc_value::{PhpArray, PhpValue};
+    for mib in [8, 4] {
+        let size = mib * 1024 * 1024;
+        std::thread::Builder::new()
+            .stack_size(size)
+            .spawn(move || {
+                let mut iso = isolate();
+                iso.limits = iso.limits.clone().with_stack(size);
+                iso.limits.stack_base = phc_vm::sapi::approx_stack_pointer();
+                let depth = 32768;
+                let json = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                assert!(matches!(
+                    phc_ext::json::decode_value(&mut iso, json.as_bytes(), true, depth + 1, 0),
+                    Err(1)
+                ));
+                let mut v = PhpValue::Int(1);
+                for _ in 0..depth {
+                    let mut a = PhpArray::new();
+                    a.push(v);
+                    v = PhpValue::from_array(a);
+                }
+                assert_eq!(
+                    phc_ext::json::encode_value(&mut iso, &v, 0, depth + 1)
+                        .unwrap()
+                        .1,
+                    1
+                );
+                assert!(phc_ext::serialize::serialize_value(&mut iso, &v).is_err());
+                drop(v);
+                let out = iso.execute_source(
+                    r#"<?php
+                $d=new DOMDocument();
+                echo (int)@$d->loadXML(str_repeat('<n>',2000).str_repeat('</n>',2000));
+                echo (int)$d->loadXML(str_repeat('<n>',96).'<leaf/>'.str_repeat('</n>',96));
+                $xp=new DOMXPath($d);
+                echo (int)($xp->query(str_repeat('(',2000).'//leaf'.str_repeat(')',2000))===false);
+                echo $xp->query('//leaf')->length;
+                echo preg_match('/^(a+)+$/',str_repeat('a',1024));
+                $db=new PDO('sqlite::memory:');
+                echo $db->query('SELECT 7')->fetchColumn();
+                echo imagesx(imagecreatetruecolor(3,2));
+                echo json_encode(unserialize(serialize([42])));
+            "#,
+                    None,
+                );
+                assert!(out.fatal.is_none() && out.uncaught.is_none(), "{out:?}");
+                assert_eq!(iso.take_output(), b"0111173[42]");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

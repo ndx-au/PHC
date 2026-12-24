@@ -16,6 +16,7 @@ listen = "127.0.0.1:8080"
 document_root = "public"
 front_controller = "index.php"
 workers = 8
+php_stack_mb = 4 # default
 request_timeout_secs = 30
 # Optional process-local per-client token bucket (0 disables):
 requests_per_second = 0
@@ -182,7 +183,7 @@ write to the directory.
 On all three systems `server.supervised_memory_mb` accepts 32 to 4096 MiB per slot
 and defaults to 256. On OpenBSD, leave at least 48 MiB above
 `server.php_stack_mb` for allocations charged against `RLIMIT_DATA`.
-For example, a 64 MiB worker can use an 8 MiB PHP stack. Test stack depth
+The default 4 MiB PHP stack needs a worker limit of at least 52 MiB. Test stack depth
 and peak memory with the application workload. This is separate from the PHP request budget in
 `limits.memory_mb`. Health reports `backend` as `supervised`. Metrics include
 `phc_supervised_worker_memory_limit_bytes` and

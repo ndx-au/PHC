@@ -1169,6 +1169,7 @@ struct LoopContext {
 }
 
 struct Compiler {
+    stack_base: usize,
     bound: bool,
     returns_reference: bool,
     code: Vec<Op>,
@@ -1189,6 +1190,7 @@ struct Compiler {
 impl Compiler {
     fn new() -> Self {
         Self {
+            stack_base: crate::sapi::approx_stack_pointer(),
             bound: false,
             returns_reference: false,
             code: Vec::new(),
@@ -1256,7 +1258,22 @@ impl Compiler {
         Ok(())
     }
 
+    // A postfix chain may be much deeper than the parser call stack.
+    fn check_stack(&self) -> Result<(), CompileError> {
+        if self
+            .stack_base
+            .abs_diff(crate::sapi::approx_stack_pointer())
+            >= 1024 * 1024
+        {
+            return Err(CompileError::Unsupported(
+                "lowering nesting budget exceeded",
+            ));
+        }
+        Ok(())
+    }
+
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), CompileError> {
+        self.check_stack()?;
         match stmt {
             Stmt::ConstDecl { constants } => {
                 for (name, expr) in constants {
@@ -2100,6 +2117,7 @@ impl Compiler {
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
+        self.check_stack()?;
         match expr {
             Expr::Assign {
                 op: AssignOp::Assign,

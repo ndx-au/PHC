@@ -1694,6 +1694,39 @@ enum XPathEvalOutcome {
     Error(String),
 }
 
+// Bound recursive query parsing before entering Xee. Delimiters in literals
+// and nested XPath comments do not close an enclosing predicate or call.
+fn xpath_nesting_ok(expr: &str) -> bool {
+    let mut depth = 0usize;
+    let mut comments = 0usize;
+    let mut quote = None;
+    let mut bytes = expr.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if let Some(q) = quote {
+            if b == q && bytes.next_if_eq(&q).is_none() {
+                quote = None;
+            }
+        } else if b == b'(' && bytes.next_if_eq(&b':').is_some() {
+            comments += 1;
+        } else if comments > 0 {
+            if b == b':' && bytes.next_if_eq(&b')').is_some() {
+                comments -= 1;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if depth + comments > 32 {
+            return false;
+        }
+    }
+    true
+}
+
 fn eval_xpath_with_xee(
     iso: &mut RequestIsolate,
     target: Option<ObjectId>,
@@ -1703,7 +1736,7 @@ fn eval_xpath_with_xee(
     context_is_root_element: bool,
     allow_scalar: bool,
 ) -> Result<XPathEvalOutcome, VmSignal> {
-    if expr.trim().is_empty() {
+    if expr.trim().is_empty() || !xpath_nesting_ok(expr) {
         return Ok(XPathEvalOutcome::Error("Invalid XPath expression".into()));
     }
     let upper = xml.to_ascii_uppercase();

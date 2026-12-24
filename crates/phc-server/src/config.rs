@@ -102,7 +102,7 @@ impl Default for ServerSection {
                 .map(|n| (n.get() * 2).min(32))
                 .unwrap_or(8),
             queue: 256,
-            php_stack_mb: 64,
+            php_stack_mb: 4,
             script_cache_mb: 64,
             script_revalidate_ms: 0,
             supervised: false,
@@ -774,6 +774,7 @@ fn listener_set_after_overrides() {
 #[test]
 fn supervision_requires_native_isolation() {
     let mut cfg = AppConfig::default();
+    assert_eq!(cfg.server.php_stack_mb, 4);
     assert!(!cfg.server.is_supervised());
     cfg.server.supervised = true;
     assert_eq!(
@@ -790,6 +791,10 @@ fn supervision_requires_native_isolation() {
     if cfg!(target_os = "openbsd") {
         cfg.server.supervised_cgroup = None;
         cfg.server.supervised = true;
+        cfg.server.supervised_memory_mb = 51;
+        assert!(cfg.validate_limits().is_err());
+        cfg.server.supervised_memory_mb = 52;
+        assert!(cfg.validate_limits().is_ok());
         for cap in [64, 96] {
             cfg.server.supervised_memory_mb = cap;
             cfg.server.php_stack_mb = 64;

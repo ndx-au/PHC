@@ -133,7 +133,6 @@ document_root = "public"
 workers = {workers}
 request_timeout_secs = 3
 {group.config}
-{"php_stack_mb = 8" if PROCESS_GROUPS else ""}
 supervised_memory_mb = 64
 upload_tmp_dir = "uploads"
 [session]

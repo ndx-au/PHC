@@ -1244,6 +1244,7 @@ impl Parser {
     }
 
     fn parse_type_hint(&mut self) -> Result<String, ParseError> {
+        let _guard = self.enter()?;
         let mut out = String::new();
         if self.eat(&TokenKind::Question) {
             out.push('?');
