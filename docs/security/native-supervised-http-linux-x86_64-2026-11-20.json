@@ -1,0 +1,462 @@
+{
+  "schema": 1,
+  "binary_sha256": "91c7ad582c466d85ad3bdc59c19079fe36007c7a0db8c06f0136a8bf7fe595f3",
+  "platform": "Linux",
+  "execution": "supervised-http",
+  "shutdown_clean": true,
+  "bounds": {
+    "worker_mib": 96,
+    "php_mib": 32,
+    "request_wall_seconds": 10
+  },
+  "results": [
+    {
+      "case": "baseline",
+      "adapter_sha256": "54d4cf58f5b4ea4981343fd5721d48ed6ee2a105ca21a81fe31ef654351e771e",
+      "elapsed_seconds": 0.002,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 991232,
+        "peak_bytes": 1048576,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 11684,
+            "VmRSS": 11684
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "yaml-events",
+      "adapter_sha256": "5c68e3228f65e57efb20dfd2b63e1be2a657ada57cf2de6c4c6c08417a38110f",
+      "elapsed_seconds": 0.006,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 1028096,
+        "peak_bytes": 2138112,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 12852,
+            "VmRSS": 12448
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "yaml-aliases",
+      "adapter_sha256": "92d339c17356a6e4dd375d6a7084b4ace3d9dbb59e8c229d9dffaa1955cdc5bd",
+      "elapsed_seconds": 0.007,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2584576,
+        "peak_bytes": 2584576,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 13936,
+            "VmRSS": 13936
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "yaml-nesting",
+      "adapter_sha256": "88ebbccf5722fbaaa936e7766b208671d918d3eb9e6364ffe063533137643eed",
+      "elapsed_seconds": 0.002,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2408448,
+        "peak_bytes": 2670592,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 14000,
+            "VmRSS": 14000
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "yaml-flow-key",
+      "adapter_sha256": "0f9b64fe17a7fa041cc25d04726761ef4240594e91bde2289639b5592943bf4d",
+      "elapsed_seconds": 0.011,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2510848,
+        "peak_bytes": 4628480,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 15988,
+            "VmRSS": 14064
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "image-headers",
+      "adapter_sha256": "69a3a55a86865faf863961360a848384551b506ec8d1839ab3e65cac1fefac52",
+      "elapsed_seconds": 0.002,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2744320,
+        "peak_bytes": 4628480,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 15988,
+            "VmRSS": 14704
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "image-jpeg-header",
+      "adapter_sha256": "9ebe089b2a5b425953c9bbf0e386dece45b1f549fe2aeec7ceddac078e8000cf",
+      "elapsed_seconds": 0.003,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2486272,
+        "peak_bytes": 4628480,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 15988,
+            "VmRSS": 14704
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "image-png-roundtrip",
+      "adapter_sha256": "9334c8e8ea227872cc9754113f06a494b079f3152acd10cc905370a385bc2e8b",
+      "elapsed_seconds": 0.003,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2478080,
+        "peak_bytes": 4628480,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 15988,
+            "VmRSS": 14768
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "image-webp-roundtrip",
+      "adapter_sha256": "f0ccf6676d0df2f46db7ec1649ba67ae999e5d66ee4b03d0ccb7f65a78705ce2",
+      "elapsed_seconds": 0.003,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2478080,
+        "peak_bytes": 4628480,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 15988,
+            "VmRSS": 15024
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "image-gif-roundtrip",
+      "adapter_sha256": "5c06fef5d4f34d836e8a032c878349c75275c24d4d794c717ffdbc709bb5a969",
+      "elapsed_seconds": 0.002,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2478080,
+        "peak_bytes": 4628480,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 15988,
+            "VmRSS": 15280
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "image-jpeg-roundtrip",
+      "adapter_sha256": "1025bcfc316da4d8469471607f4e24fe3dd0c7acb6bd483c12292dea6746a610",
+      "elapsed_seconds": 0.002,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 2740224,
+        "peak_bytes": 4628480,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 15988,
+            "VmRSS": 15440
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "decompression",
+      "adapter_sha256": "6d176037f0df8ef85e783dca4a4f72dd8122bef94722f7cec93052e8f1c4d0fd",
+      "elapsed_seconds": 0.03,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 8278016,
+        "peak_bytes": 8278016,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 20996,
+            "VmRSS": 20996
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "decompression-cap",
+      "adapter_sha256": "04fbf8ba294491becbf8639e0c86e018e6e60fcc71a7f57b6941feb9a718660b",
+      "elapsed_seconds": 0.051,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 8269824,
+        "peak_bytes": 16666624,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 28908,
+            "VmRSS": 20996
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "xml-copies",
+      "adapter_sha256": "df005c5bc22753a5fc4a9949f0d179f317d9e647bc0e5f99b647356effec6583",
+      "elapsed_seconds": 0.015,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 8261632,
+        "peak_bytes": 16666624,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 28908,
+            "VmRSS": 20996
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "xml-deep-copy",
+      "adapter_sha256": "f1a30413877fad08d781277951032953a96241399fa315ea5a7a7c305504e124",
+      "elapsed_seconds": 0.1,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 11931648,
+        "peak_bytes": 16666624,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 28908,
+            "VmRSS": 24588
+          }
+        ]
+      },
+      "matches_expected": true
+    },
+    {
+      "case": "session-sparse",
+      "adapter_sha256": "2171199e930ba076fadac6505c040795483b2eda74dbc187228be6ae33872e07",
+      "elapsed_seconds": 0.002,
+      "status": 200,
+      "healthy_worker_preserved": true,
+      "worker": {
+        "current_bytes": 11833344,
+        "peak_bytes": 16666624,
+        "limit_bytes": 100663296,
+        "swap_bytes": 0,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "process_memory_kib": [
+          {
+            "VmHWM": 28908,
+            "VmRSS": 24588
+          }
+        ]
+      },
+      "matches_expected": true
+    }
+  ]
+}

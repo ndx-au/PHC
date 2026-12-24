@@ -1,0 +1,12 @@
+[7,"own"]
+{"value":7,"hidden":"protected","visible":"public"}
+{"hidden":"protected","visible":"public","value":"own"}
+{"visible":"public"}|visible=public|{"visible":"public"}
+Tzo5OiJDaGlsZFNsb3QiOjQ6e3M6MTU6IgBCYXNlU2xvdAB2YWx1ZSI7aTo3O3M6OToiACoAaGlkZGVuIjtzOjk6InByb3RlY3RlZCI7czo3OiJ2aXNpYmxlIjtzOjY6InB1YmxpYyI7czoxNjoiAENoaWxkU2xvdAB2YWx1ZSI7czozOiJvd24iO30=
+7:own
+9:own:9:copy
+typed-alias
+1:0:9
+1:0:own
+private-denied
+encoded-denied

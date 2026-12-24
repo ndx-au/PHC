@@ -1,0 +1,28 @@
+CONTRACT:ConstantConsumer\Contract:1:4
+DUP:ConstantConsumer\Constants:1:2
+FROM_TRAIT:ConstantConsumer\Constants:1:9
+INHERITED:ConstantConsumer\ParentConstants:2:8
+LOCAL:ConstantConsumer\Constants:4:6
+ONLY_HERE:ConstantConsumer\Constants:2:5
+TYPED:ConstantConsumer\Constants:33:3
+{"CONTRACT":4,"DUP":2,"FROM_TRAIT":9,"TYPED":3}
+bool(true)
+bool(false)
+int(8)
+bool(false)
+bool(true)
+int(7)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+bool(false)
+bool(false)
+int
+Constant [ final public int TYPED ] { 3 }
+ConstantOrigin\Mark:9
+ConstantConsumer\Constants
+private parent excluded
+bool(true)
+bool(false)
+8:1

@@ -1,0 +1,226 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [1.89.0, stable]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install PHP 8.4
+        uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, pdo_pgsql, mysqli, curl
+          coverage: none
+      - name: Verify runner PHP 8.4 extensions
+        shell: bash
+        run: |
+          php -v | head -n1 | grep -F '8.4'
+          for ext in pdo_sqlite pdo_pgsql mysqli curl; do
+            php -m | grep -Fx "$ext"
+          done
+      - name: Install job-local rustup
+        shell: bash
+        run: |
+          export CARGO_HOME="${RUNNER_TEMP}/phc-ci-rust-${{ matrix.toolchain }}-cargo"
+          export RUSTUP_HOME="${RUNNER_TEMP}/phc-ci-rust-${{ matrix.toolchain }}-rustup"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP}/phc-ci-rust-${{ matrix.toolchain }}-target"
+          rm -rf "$CARGO_HOME" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          {
+            echo "CARGO_HOME=${CARGO_HOME}"
+            echo "RUSTUP_HOME=${RUSTUP_HOME}"
+            echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+          } >> "${GITHUB_ENV}"
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+      - name: Install toolchain
+        run: rustup toolchain install '${{ matrix.toolchain }}' --profile minimal --component clippy,rustfmt
+      - name: Formatting (pinned minimum)
+        if: matrix.toolchain == '1.89.0'
+        run: cargo +1.89.0 fmt --all -- --check
+      - name: Lint
+        run: cargo +${{ matrix.toolchain }} clippy --workspace --all-targets --locked -- -D warnings
+      - name: Locked workspace build
+        run: cargo +${{ matrix.toolchain }} build --workspace --locked
+      - name: Tests
+        run: cargo +${{ matrix.toolchain }} test --workspace --locked
+      - name: Release verification tests
+        run: python3 -m unittest discover -s scripts/tests
+      - name: Live PHP reference
+        run: cargo +${{ matrix.toolchain }} test -p phc-cli --test cli --locked -- --include-ignored
+      - name: Verify checked-in reference corpus
+        run: python3 scripts/verify-reference.py
+      - name: Run .phpt conformance corpus with ratchet
+        run: cargo +${{ matrix.toolchain }} run -p phc-cli --locked -- compat-test --phpt --baseline tests/phpt/baseline.json tests/phpt
+      - name: Run offline multi-framework smoke suite
+        run: cargo +${{ matrix.toolchain }} test -p phc-cli --test frameworks --locked
+      - name: Check both CLI configurations
+        shell: bash
+        run: |
+          cargo +${{ matrix.toolchain }} build -p phc-cli --locked
+          cp "$CARGO_TARGET_DIR/debug/phc" "$RUNNER_TEMP/phc-default"
+          cargo +${{ matrix.toolchain }} build -p phc-cli --locked --no-default-features
+          sha256sum "$RUNNER_TEMP/phc-default" "$CARGO_TARGET_DIR/debug/phc"
+          scripts/check-cli-features.sh "$RUNNER_TEMP/phc-default" "$CARGO_TARGET_DIR/debug/phc"
+          if scripts/check-cli-features.sh "$CARGO_TARGET_DIR/debug/phc" "$RUNNER_TEMP/phc-default"; then
+            echo "Swapped CLI configurations unexpectedly passed" >&2
+            exit 1
+          fi
+      - name: Release build
+        run: cargo +${{ matrix.toolchain }} build --release -p phc-cli --locked
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install PHP 8.4
+        uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, pdo_pgsql, mysqli, curl
+          coverage: none
+      - name: Verify runner PHP 8.4 extensions
+        shell: bash
+        run: |
+          php -v | head -n1 | grep -F '8.4'
+          for ext in pdo_sqlite pdo_pgsql mysqli curl; do
+            php -m | grep -Fx "$ext"
+          done
+      - name: Install job-local rustup
+        shell: bash
+        run: |
+          export CARGO_HOME="${RUNNER_TEMP}/phc-ci-postgres-cargo"
+          export RUSTUP_HOME="${RUNNER_TEMP}/phc-ci-postgres-rustup"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP}/phc-ci-postgres-target"
+          rm -rf "$CARGO_HOME" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          {
+            echo "CARGO_HOME=${CARGO_HOME}"
+            echo "RUSTUP_HOME=${RUSTUP_HOME}"
+            echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+          } >> "${GITHUB_ENV}"
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Compile before starting timed PostgreSQL fixtures
+        run: |
+          cargo +1.89.0 test -p phc-ext --locked --no-run
+          cargo +1.89.0 build -p phc-cli --locked
+      - run: scripts/test-postgres.sh
+  mysql:
+    name: mysqli (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['mariadb:11.4', 'mysql:8.4']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install PHP 8.4
+        uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, pdo_pgsql, mysqli, curl
+          coverage: none
+      - name: Verify runner PHP 8.4 extensions
+        shell: bash
+        run: |
+          php -v | head -n1 | grep -F '8.4'
+          php -m | grep -Fx mysqli
+      - name: Install job-local rustup
+        shell: bash
+        run: |
+          export CARGO_HOME="${RUNNER_TEMP}/phc-ci-mysql-${{ strategy.job-index }}-cargo"
+          export RUSTUP_HOME="${RUNNER_TEMP}/phc-ci-mysql-${{ strategy.job-index }}-rustup"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP}/phc-ci-mysql-${{ strategy.job-index }}-target"
+          rm -rf "$CARGO_HOME" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          {
+            echo "CARGO_HOME=${CARGO_HOME}"
+            echo "RUSTUP_HOME=${RUSTUP_HOME}"
+            echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+          } >> "${GITHUB_ENV}"
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Compile before starting timed MySQL fixtures
+        run: cargo +1.89.0 test -p phc-ext --lib --locked --no-run
+      - name: Disposable database and PHP reference
+        env:
+          PHC_TEST_MYSQL_IMAGE: ${{ matrix.image }}
+        run: scripts/test-mysql.sh
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install job-local rustup
+        shell: bash
+        run: |
+          export CARGO_HOME="${RUNNER_TEMP}/phc-ci-dependencies-cargo"
+          export RUSTUP_HOME="${RUNNER_TEMP}/phc-ci-dependencies-rustup"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP}/phc-ci-dependencies-target"
+          rm -rf "$CARGO_HOME" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          {
+            echo "CARGO_HOME=${CARGO_HOME}"
+            echo "RUSTUP_HOME=${RUSTUP_HOME}"
+            echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}"
+          } >> "${GITHUB_ENV}"
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable install cargo-audit --version 0.22.2 --locked
+      - run: cargo +stable install cargo-deny --version 0.20.2 --locked
+      - run: cargo +stable audit
+      - run: cargo +stable deny check
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Redacted history scan
+        run: >-
+          docker run --rm --network none --memory 256m --cpus 1
+          -v "$PWD:/repo:ro"
+          zricethezav/gitleaks@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055
+          git /repo --config /repo/.gitleaks.toml --redact --no-banner
+  required:
+    needs: [rust, postgres, mysql, dependencies, secrets]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require every job family to succeed
+        env:
+          PHC_RESULTS: ${{ toJSON(needs) }}
+        run: python3 scripts/check-ci.py results

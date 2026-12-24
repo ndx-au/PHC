@@ -1,0 +1,7 @@
+trace_inner:site:noargs
+run:site:noargs
+string(11) "TraceCaller"
+string(2) "->"
+bool(true)
+bool(true)
+bool(true)

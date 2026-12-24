@@ -1,0 +1,9 @@
+0:none
+1:ReflectionNamedType:?DateTimeImmutable:1:DateTimeImmutable:0
+1:ReflectionUnionType:ReturnTypes\A|ReturnTypes\B:0
+1:ReflectionNamedType:?DateTimeImmutable:1:DateTimeImmutable:0
+1:ReflectionNamedType:?DateTimeImmutable:1:DateTimeImmutable:0
+1:ReflectionNamedType:?DateTimeImmutable:1:DateTimeImmutable:0
+1:ReflectionNamedType:ReturnTypes\A:0:ReturnTypes\A:0
+1:ReflectionNamedType:?DateTimeImmutable:1:DateTimeImmutable:0
+1:ReflectionNamedType:mixed:1:mixed:1

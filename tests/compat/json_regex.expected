@@ -1,0 +1,172 @@
+{"a":1,"b":[1,2,3],"c":null,"d":1,"e":"\u00e9\/\"x\"","f":0.1,"g":true,"h":[]}
+"é/\u003C\u003E\u0026\u0027"
+{
+    "x": {
+        "y": [
+            1,
+            {
+                "z": 2
+            }
+        ]
+    },
+    "e": [],
+    "o": {}
+}
+{"1":"a","2":"b"}|["a","b"]|{}
+3.0|"\ud83d\ude00"|12.5
+array(4) {
+  ["a"]=>
+  array(1) {
+    ["b"]=>
+    array(3) {
+      [0]=>
+      int(1)
+      [1]=>
+      int(2)
+      [2]=>
+      array(1) {
+        ["c"]=>
+        NULL
+      }
+    }
+  }
+  ["d"]=>
+  float(1.5)
+  ["e"]=>
+  string(2) "é"
+  ["big"]=>
+  float(1.2345678901234567E+19)
+}
+x|2|v|stdClass
+NULL
+int(4)
+string(12) "Syntax error"
+NULL
+string(12) "Syntax error"
+string(0) ""
+int(5)
+JsonException:Syntax error:4
+[{"v":3}]
+bool(true)
+bool(false)
+int(1)
+array(3) {
+  [0]=>
+  string(5) "12-34"
+  [1]=>
+  string(2) "12"
+  [2]=>
+  string(2) "34"
+}
+int(1)
+Array
+(
+    [0] => 2024-05
+    [year] => 2024
+    [1] => 2024
+    [mon] => 05
+    [2] => 05
+)
+a b c|[a|]c [a|b]|yyx
+cc|EEE
+a2 b44 c6
+Array
+(
+    [0] => a
+    [1] => b
+    [2] => c
+    [3] => d
+)
+Array
+(
+    [0] => a
+    [1] => b
+    [2] => c
+)
+Array
+(
+    [0] => a
+    [1] => -
+    [2] => b
+    [3] => -
+    [4] => c
+)
+3
+Array
+(
+    [0] => Array
+        (
+            [0] => hello
+            [1] => big
+            [2] => world
+        )
+
+    [1] => Array
+        (
+            [0] => h
+            [1] => b
+            [2] => w
+        )
+
+    [2] => Array
+        (
+            [0] => ello
+            [1] => ig
+            [2] => orld
+        )
+
+)
+Array
+(
+    [0] => Array
+        (
+            [0] => 1a
+            [1] => 1
+            [2] => a
+        )
+
+    [1] => Array
+        (
+            [0] => 2b
+            [1] => 2
+            [2] => b
+        )
+
+)
+Hello\.World\?\(1\+1\)\/x
+Array
+(
+    [0] => 1
+    [2] => 22
+)
+int(1)
+int(1)
+int(0)
+int(1)
+int(1)
+string(2) "42"
+int(1)
+int(1)
+array(2) {
+  [0]=>
+  array(2) {
+    [0]=>
+    string(3) "foo"
+    [1]=>
+    int(0)
+  }
+  [1]=>
+  array(2) {
+    [0]=>
+    string(3) "foo"
+    [1]=>
+    int(0)
+  }
+}
+1,234,567
+int(1)
+string(3) "a?b"
+bool(false)
+int(1)
+a/b/c|> l1
+> l2

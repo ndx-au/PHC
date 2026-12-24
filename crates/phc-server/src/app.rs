@@ -1,0 +1,627 @@
+//! Protocol-neutral request dispatch shared by the HTTP and FastCGI front-ends.
+
+use crate::config::{AppConfig, ExecMode, ip_in};
+use crate::engine::{Engine, PhpJob, PhpResult};
+use crate::metrics::{Metrics, Snapshot};
+use crate::pool::{PhpPool, PoolError};
+use crate::request::{BodyLimits, RequestHead, Response, parse_body};
+use crate::router::{Route, resolve};
+use bytes::Bytes;
+use futures_util::Stream;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
+
+pub struct App {
+    pub cfg: Arc<AppConfig>,
+    pub engine: Arc<Engine>,
+    execution: Arc<Execution>,
+    pub pool: PhpPool,
+    pub metrics: Arc<Metrics>,
+    pub(crate) draining: tokio::sync::watch::Sender<bool>,
+    ingress: Arc<tokio::sync::Semaphore>,
+    buffers: Arc<tokio::sync::Semaphore>,
+    pub connections: Arc<tokio::sync::Semaphore>,
+    rate_limit: crate::rate_limit::RateLimiter,
+    static_fs: phc_vm::sapi::SandboxPolicy,
+    _uploads: tempfile::TempDir,
+}
+
+enum Execution {
+    Threads(Arc<Engine>),
+    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    Supervised {
+        workers: Vec<std::sync::Mutex<crate::supervised::Supervisor>>,
+        worker_metrics: Vec<Arc<crate::supervised::WorkerMetrics>>,
+        stopping: std::sync::atomic::AtomicBool,
+    },
+}
+
+enum ExecutionError {
+    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    Deadline,
+    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    Unavailable,
+    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+    Worker,
+    Thread(PoolError),
+}
+
+impl Execution {
+    fn new(engine: Arc<Engine>) -> Result<Self, String> {
+        #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+        if engine.cfg.server.is_supervised() {
+            let mut workers = Vec::with_capacity(engine.cfg.server.workers);
+            let mut worker_metrics = Vec::with_capacity(engine.cfg.server.workers);
+            for index in 0..engine.cfg.server.workers {
+                let worker = crate::supervised::Supervisor::new(Arc::clone(&engine.cfg)).map_err(
+                    |error| format!("cannot start supervised PHP worker {index}: {error}"),
+                )?;
+                worker_metrics.push(Arc::clone(&worker.metrics));
+                workers.push(std::sync::Mutex::new(worker));
+            }
+            return Ok(Self::Supervised {
+                workers,
+                worker_metrics,
+                stopping: std::sync::atomic::AtomicBool::new(false),
+            });
+        }
+        Ok(Self::Threads(engine))
+    }
+
+    fn run(&self, _index: usize, job: PhpJob) -> Result<PhpResult, ExecutionError> {
+        match self {
+            Self::Threads(engine) => Ok(engine.execute(job)),
+            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            Self::Supervised {
+                workers, stopping, ..
+            } => {
+                use crate::supervised::Failure;
+                workers[_index]
+                    .lock()
+                    .map_err(|_| ExecutionError::Worker)?
+                    .execute(job, stopping)
+                    .map_err(|error| match error {
+                        Failure::Deadline => ExecutionError::Deadline,
+                        Failure::Unavailable => ExecutionError::Unavailable,
+                        Failure::Worker => ExecutionError::Worker,
+                    })
+            }
+        }
+    }
+
+    fn cached_scripts(&self) -> usize {
+        match self {
+            Self::Threads(engine) => engine.cache.len(),
+            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            Self::Supervised { .. } => 0,
+        }
+    }
+}
+
+pub(crate) struct Admission {
+    _request: tokio::sync::OwnedSemaphorePermit,
+    _buffer: tokio::sync::OwnedSemaphorePermit,
+}
+struct LeasedBody {
+    body: Bytes,
+    _admission: Arc<Admission>,
+}
+impl AsRef<[u8]> for LeasedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+struct CancelOnDrop {
+    #[cfg(feature = "ndx")]
+    wake: Arc<tokio::sync::Notify>,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    metrics: Arc<Metrics>,
+    completed: bool,
+}
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Relaxed);
+        #[cfg(feature = "ndx")]
+        self.wake.notify_one();
+        if !self.completed {
+            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct InFlight<'a>(&'a Metrics);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn new_request_id() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+fn valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+impl App {
+    pub fn new(mut cfg: AppConfig) -> Result<Arc<Self>, String> {
+        cfg.validate_limits().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(cfg.upload_dir()).map_err(|e| format!("upload parent: {e}"))?;
+        let uploads = tempfile::Builder::new()
+            .prefix("phc-uploads-")
+            .tempdir_in(cfg.upload_dir())
+            .map_err(|e| format!("private upload staging: {e}"))?;
+        cfg.server.upload_tmp_dir = Some(uploads.path().to_path_buf());
+        let mut static_fs = phc_vm::sapi::SandboxPolicy::default();
+        static_fs.allowed_roots = vec![cfg.server.document_root.clone()];
+        static_fs
+            .pin_roots()
+            .map_err(|e| format!("static root: {e}"))?;
+        crate::config::private_directory(&cfg.session_dir())
+            .map_err(|e| format!("private session directory: {e}"))?;
+        let cfg = Arc::new(cfg);
+        std::fs::create_dir_all(cfg.upload_dir())
+            .map_err(|e| format!("upload_tmp_dir {}: {e}", cfg.upload_dir().display()))?;
+        let engine = Arc::new(Engine::build(
+            Arc::clone(&cfg),
+            !cfg.server.is_supervised(),
+        )?);
+        let execution = Arc::new(Execution::new(Arc::clone(&engine))?);
+        let pool = PhpPool::new(
+            cfg.server.workers,
+            cfg.server.queue,
+            cfg.server.php_stack_mb,
+        )
+        .map_err(|e| format!("cannot start PHP threads: {e}"))?;
+        let ingress = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_in_flight));
+        let buffers = Arc::new(tokio::sync::Semaphore::new(
+            cfg.server.max_buffered_body_mb as usize,
+        ));
+        let connections = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_connections));
+        let rate_limit = crate::rate_limit::RateLimiter::new(&cfg.server);
+        Ok(Arc::new(Self {
+            rate_limit,
+            cfg,
+            draining: tokio::sync::watch::channel(false).0,
+            ingress,
+            buffers,
+            connections,
+            engine,
+            execution,
+            pool,
+            metrics: Arc::new(Metrics::default()),
+            static_fs,
+            _uploads: uploads,
+        }))
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        self.ingress.close();
+        self.connections.close();
+        self.draining.send_replace(true);
+    }
+
+    pub(crate) fn stop(&self) {
+        match &*self.execution {
+            Execution::Threads(engine) => engine.stop(),
+            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            Execution::Supervised { stopping, .. } => stopping.store(true, Ordering::Relaxed),
+        }
+    }
+
+    fn limits(&self) -> BodyLimits {
+        let s = &self.cfg.server;
+        BodyLimits {
+            max_body: s.max_body_mb * 1024 * 1024,
+            max_upload: s.max_upload_mb * 1024 * 1024,
+            max_files: s.max_file_uploads,
+            max_vars: s.max_input_vars,
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            cached_scripts: self.execution.cached_scripts(),
+            pool_size: self.pool.size(),
+            pool_busy: self.pool.busy(),
+            pool_queued: self.pool.queued(),
+            pg_idle: phc_ext::pdo_driver::pool_idle_count(),
+        }
+    }
+
+    pub(crate) fn reserve_ingress(self: &Arc<Self>) -> Option<Arc<Admission>> {
+        let request = Arc::clone(&self.ingress).try_acquire_owned().ok()?;
+        let cost = (self.cfg.server.max_body_mb as u32).max(self.cfg.server.max_static_mb as u32);
+        let buffer = Arc::clone(&self.buffers)
+            .try_acquire_many_owned(cost)
+            .ok()?;
+        Some(Arc::new(Admission {
+            _request: request,
+            _buffer: buffer,
+        }))
+    }
+
+    pub(crate) fn check_rate(&self, head: &RequestHead) -> Option<Response> {
+        if matches!(head.path.as_str(), "/_phc/health" | "/_phc/metrics") {
+            return None;
+        }
+        use crate::rate_limit::RateLimitKey;
+        let client = match &head.origin {
+            #[cfg(feature = "ndx-ingress")]
+            crate::request::RequestOrigin::Ndx { verified } => {
+                let Some((network, device)) = verified.principal() else {
+                    return Some(Response::text(403, "Forbidden"));
+                };
+                RateLimitKey::Ndx { network, device }
+            }
+            _ => {
+                let Some(ip) = crate::engine::effective_client(&self.cfg, head).0 else {
+                    return Some(Response::text(403, "Forbidden"));
+                };
+                RateLimitKey::Ip(ip)
+            }
+        };
+        self.rate_limit
+            .check(client, Instant::now())
+            .err()
+            .map(|retry| {
+                self.metrics.rejected_rate.fetch_add(1, Ordering::Relaxed);
+                Response::text(429, "Too Many Requests\n").header("Retry-After", &retry.to_string())
+            })
+    }
+
+    pub async fn dispatch<S, E>(self: &Arc<Self>, head: RequestHead, body: S) -> Response
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>> + std::fmt::Display + 'static,
+    {
+        self.dispatch_admitted(head, body, None, None, false).await
+    }
+
+    pub(crate) async fn dispatch_admitted<S, E>(
+        self: &Arc<Self>,
+        head: RequestHead,
+        body: S,
+        pre_admission: Option<Arc<Admission>>,
+        pre_deadline: Option<Instant>,
+        rate_checked: bool,
+    ) -> Response
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>> + std::fmt::Display + 'static,
+    {
+        let started = Instant::now();
+        self.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+        let _guard = InFlight(&self.metrics);
+        let request_id =
+            head.header("x-request-id")
+                .filter(|id| {
+                    valid_request_id(id)
+                        && head.origin.endpoints().is_some_and(|(peer, _)| {
+                            ip_in(&self.cfg.server.trusted_proxies, peer.ip())
+                        })
+                })
+                .map(str::to_string)
+                .unwrap_or_else(new_request_id);
+        let is_head = head.method == "HEAD";
+        let deadline = pre_deadline
+            .unwrap_or(started + Duration::from_secs(self.cfg.server.request_timeout_secs));
+        if let Some(resp) = (!rate_checked).then(|| self.check_rate(&head)).flatten() {
+            self.metrics.observe(resp.status, started);
+            return resp;
+        }
+        let admission = if pre_admission.is_some() {
+            pre_admission
+        } else if matches!(head.path.as_str(), "/_phc/health" | "/_phc/metrics") {
+            None
+        } else {
+            match self.reserve_ingress() {
+                Some(lease) => Some(lease),
+                None => {
+                    self.metrics.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.observe(503, started);
+                    return Response::text(503, "Service Unavailable: ingress capacity\n")
+                        .header("Retry-After", "1");
+                }
+            }
+        };
+        let mut resp = self
+            .route(head, body, &request_id, admission.clone(), deadline)
+            .await;
+        if is_head {
+            resp.body = Bytes::new();
+        }
+        for (k, v) in &self.cfg.server.headers {
+            if !resp.headers.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)) {
+                resp.headers.push((k.clone(), v.clone()));
+            }
+        }
+        resp.headers.push(("X-Request-Id".into(), request_id));
+        self.metrics.observe(resp.status, started);
+        if self.cfg.server.request_log {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"request_complete", "request_id":resp.headers.iter().find(|(k,_)| k == "X-Request-Id").map(|(_,v)|v), "status":resp.status, "duration_us":started.elapsed().as_micros()})
+            );
+        }
+        if let Some(admission) = admission {
+            resp.body = Bytes::from_owner(LeasedBody {
+                body: resp.body,
+                _admission: admission,
+            });
+        }
+        resp
+    }
+
+    async fn route<S, E>(
+        self: &Arc<Self>,
+        head: RequestHead,
+        body: S,
+        request_id: &str,
+        admission: Option<Arc<Admission>>,
+        deadline: Instant,
+    ) -> Response
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>> + std::fmt::Display + 'static,
+    {
+        // Only explicitly bound handlers may be reached from ingress.
+        #[cfg(feature = "ndx-ingress")]
+        if matches!(head.origin, crate::request::RequestOrigin::Ndx { .. }) {
+            let Some((script, script_name)) = crate::ingress::handler(&self.cfg, &head) else {
+                self.metrics
+                    .ingress_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Response::text(404, "Not Found\n");
+            };
+            return self
+                .run_php(
+                    head,
+                    body,
+                    script,
+                    script_name,
+                    None,
+                    request_id,
+                    admission,
+                    deadline,
+                )
+                .await;
+        }
+        match head.path.as_str() {
+            "/_phc/health" => {
+                let body = serde_json::json!({
+                    "status": "ok",
+                    "mode": if self.cfg.server.mode == ExecMode::Worker { "worker" } else { "isolate" },
+                    "uptime_secs": self.metrics.uptime_secs(),
+                    "backend": if self.cfg.server.is_supervised() { "supervised" } else { "threads" },
+                    "busy": self.pool.busy(),
+                    "queued": self.pool.queued(),
+                });
+                return Response {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Cache-Control".into(), "no-store".into()),
+                    ],
+                    body: Bytes::from(body.to_string()),
+                };
+            }
+            "/_phc/metrics" => {
+                if !head
+                    .origin
+                    .endpoints()
+                    .is_some_and(|(peer, _)| ip_in(&self.cfg.server.ops_allow, peer.ip()))
+                {
+                    return Response::text(404, "Not Found\n");
+                }
+                let text = self.metrics.render(&self.snapshot());
+                #[cfg(feature = "ndx")]
+                let text = {
+                    let mut text = text;
+                    if let Some(policy) = self.cfg.outbound() {
+                        policy.metrics().render(&mut text);
+                    }
+                    text
+                };
+                #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+                let text = if matches!(&*self.execution, Execution::Supervised { .. }) {
+                    let execution = Arc::clone(&self.execution);
+                    match tokio::task::spawn_blocking(move || {
+                        let mut text = text;
+                        if let Execution::Supervised { worker_metrics, .. } = &*execution {
+                            crate::supervised::render_worker_metrics(&mut text, worker_metrics);
+                        }
+                        text
+                    })
+                    .await
+                    {
+                        Ok(text) => text,
+                        Err(_) => return Response::text(500, "Could not collect metrics\n"),
+                    }
+                } else {
+                    text
+                };
+                return Response {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/plain; version=0.0.4".into())],
+                    body: Bytes::from(text),
+                };
+            }
+            _ => {}
+        }
+        match resolve(&self.cfg, &head.path) {
+            Route::BadRequest => Response::text(400, "Bad Request\n"),
+            Route::Forbidden => Response::text(403, "Forbidden\n"),
+            Route::NotFound => Response::text(404, "Not Found\n"),
+            Route::Redirect(to) => {
+                let to = if head.query.is_empty() {
+                    to
+                } else {
+                    format!("{to}?{}", head.query)
+                };
+                Response::text(301, "Moved Permanently\n").header("Location", &to)
+            }
+            Route::Static(path) => {
+                crate::static_files::serve(
+                    &head,
+                    &path,
+                    &self.static_fs,
+                    self.cfg.server.max_static_mb * 1024 * 1024,
+                )
+                .await
+            }
+            Route::Php {
+                script,
+                script_name,
+                path_info,
+            } => {
+                self.run_php(
+                    head,
+                    body,
+                    script,
+                    script_name,
+                    path_info,
+                    request_id,
+                    admission,
+                    deadline,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // Validated route metadata plus request ownership/deadline.
+    async fn run_php<S, E>(
+        self: &Arc<Self>,
+        head: RequestHead,
+        body: S,
+        script: std::path::PathBuf,
+        script_name: String,
+        path_info: Option<String>,
+        request_id: &str,
+        admission: Option<Arc<Admission>>,
+        deadline: Instant,
+    ) -> Response
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>> + std::fmt::Display + 'static,
+    {
+        let received_at = SystemTime::now();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut cancel = CancelOnDrop {
+            #[cfg(feature = "ndx")]
+            wake: Default::default(),
+            flag: Arc::clone(&cancelled),
+            metrics: Arc::clone(&self.metrics),
+            completed: false,
+        };
+        let upload_dir = self.cfg.upload_dir();
+        let body_timer = self.metrics.timer(0);
+        let parsed = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            parse_body(&head, body, self.limits(), &upload_dir),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                cancel.completed = true;
+                return e.response();
+            }
+            Err(_) => {
+                cancel.completed = true;
+                return Response::text(408, "Request Timeout\n");
+            }
+        };
+        drop(body_timer);
+        for note in &parsed.notes {
+            eprintln!("[{request_id}] {note}");
+        }
+        let job = PhpJob {
+            #[cfg(feature = "ndx")]
+            wake: cancel.wake.clone(),
+            script,
+            script_name,
+            path_info,
+            head,
+            post: parsed.post,
+            files: parsed.files,
+            raw_body: parsed.raw,
+            uploads: parsed.uploads.paths(),
+            request_id: request_id.to_string(),
+            received_at,
+            deadline,
+            cancelled,
+        };
+        // Keeps staged uploads alive until PHP is done; dropping it unlinks unmoved files.
+        let uploads = parsed.uploads;
+        self.metrics.php_executions.fetch_add(1, Ordering::Relaxed);
+        let execution = Arc::clone(&self.execution);
+        let queued_at = Instant::now();
+        let metrics = Arc::clone(&self.metrics);
+        let result = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.pool.run_indexed(move |index| {
+                let _uploads = uploads;
+                let _admission = admission;
+                metrics.observe_stage(1, queued_at);
+                let _execution_timer = metrics.timer(2);
+                execution.run(index, job)
+            }),
+        )
+        .await
+        {
+            Ok(r) => r.map_err(ExecutionError::Thread).and_then(|result| result),
+            Err(_) => return Response::text(504, "Gateway Timeout\n"),
+        };
+        cancel.completed = true;
+        match result {
+            Ok(r) => {
+                for d in &r.diagnostics {
+                    eprintln!("[{request_id}] {d}");
+                }
+                if r.failed {
+                    self.metrics.php_failures.fetch_add(1, Ordering::Relaxed);
+                }
+                Response {
+                    status: r.status,
+                    headers: r.headers,
+                    body: Bytes::from(r.body),
+                }
+            }
+            Err(ExecutionError::Thread(PoolError::Busy)) => {
+                self.metrics.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                Response::text(503, "Service Unavailable: server busy\n").header("Retry-After", "1")
+            }
+            Err(ExecutionError::Thread(PoolError::Panicked)) => {
+                self.metrics.php_panics.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "[{request_id}] PHC engine panic while executing request (isolated; server continues)"
+                );
+                Response::text(500, "Internal Server Error\n")
+            }
+            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            Err(ExecutionError::Deadline) => Response::text(504, "Gateway Timeout\n"),
+            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            Err(ExecutionError::Unavailable) => {
+                Response::text(503, "Service Unavailable: worker starting\n")
+                    .header("Retry-After", "1")
+            }
+            #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+            Err(ExecutionError::Worker) => {
+                self.metrics.php_failures.fetch_add(1, Ordering::Relaxed);
+                Response::text(500, "Internal Server Error\n")
+            }
+            Err(ExecutionError::Thread(PoolError::ShutDown)) => {
+                Response::text(503, "Service Unavailable: shutting down\n")
+            }
+        }
+    }
+}

@@ -1,0 +1,109 @@
+// Disposable Mode 0 provider. MODULE is taken from the pinned broker checkout.
+package main
+
+import (
+	"MODULE/broker"
+	w "MODULE/core/wire"
+	"MODULE/enrollment"
+	"MODULE/overlay/service"
+	"MODULE/overlay/transport"
+	"bytes"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"os"
+	"time"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+func write(name string, data []byte) { check(os.WriteFile(name, data, 0600)) }
+
+func fixture(path string, value any) {
+	raw, err := os.ReadFile(os.Args[1] + "/" + path + ".json")
+	check(err)
+	check(json.Unmarshal(raw, value))
+	encoded, err := json.Marshal(value)
+	check(err)
+	if !bytes.Equal(encoded, bytes.TrimSpace(raw)) {
+		panic("fixture mismatch: " + path)
+	}
+}
+
+func main() {
+	fixture("call", &broker.Call{})
+	fixture("identity", &broker.Summary{})
+	fixture("response", &broker.Response{})
+	addr := netip.MustParseAddrPort(os.Args[2])
+	for _, kind := range []string{"expired", "active"} {
+		now := uint64(time.Now().Unix()) - 10
+		if kind == "expired" {
+			now -= 90000
+		}
+		n, err := enrollment.Init(now)
+		check(err)
+		reader, err := n.Enroll("default", "reader", now)
+		check(err)
+		provider, err := n.Enroll("default", "provider", now)
+		check(err)
+		check(n.Grant("reader", "provider", now))
+		state, err := json.Marshal(map[string]any{"DeviceID": reader.String(), "WG": n.Nodes[0].WG, "TLS": n.Nodes[0].TLS, "Pin": n.Pin, "Endpoints": map[string]netip.AddrPort{provider.String(): addr}})
+		check(err)
+		write(kind+".json", state)
+		bundle, err := n.Build(now)
+		check(err)
+		write(kind+".bundle", bundle)
+		if kind == "expired" {
+			continue
+		}
+		node := n.Nodes[1]
+		engine, err := transport.Open(transport.Config{Device: w.ID(provider), WG: node.WG, TLS: node.TLS, Pin: n.Pin, Port: addr.Port()}, bundle)
+		check(err)
+		defer engine.Close()
+		listener, err := engine.Listen(service.ServiceRef{Provider: w.ID(provider), Name: "inventory", Action: "read", Protocol: 6, Port: 443, Class: 1})
+		check(err)
+		check(n.Revoke(w.ID(provider)))
+		revoked, err := n.Build(now + 1)
+		check(err)
+		write("revoked.bundle", revoked)
+		write("ready", []byte(provider.String()))
+		// Pair provider requests. Serial clients time out here.
+		overlap := make(chan struct{})
+		check(http.Serve(listener, http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != 2 || r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.Method != "GET" {
+				http.Error(out, "unexpected transport", 400)
+				return
+			}
+			out.Header().Set("ETag", "version")
+			out.Header().Set("Set-Cookie", "ignored")
+			switch r.URL.Path {
+			case "/items/parallel1", "/items/parallel2", "/items/parallel3", "/items/parallel4":
+				select {
+				case overlap <- struct{}{}:
+				case <-overlap:
+				case <-time.After(2 * time.Second):
+					http.Error(out, "no overlap", 500)
+					return
+				}
+			case "/items/slow":
+				write("slow", []byte("started"))
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(10 * time.Second):
+				}
+			case "/items/gzip":
+				out.Header().Set("Content-Encoding", "gzip")
+			case "/items/large":
+				out.Write(make([]byte, 8192))
+				return
+			}
+			fmt.Fprint(out, r.URL.Path)
+		})))
+	}
+}

@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/phc-value",
+    "crates/phc-syntax",
+    "crates/phc-vm",
+    "crates/phc-ext",
+    "crates/phc-server",
+    "crates/phc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+authors = ["NDX Pty Ltd <agents@ndx.video>"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+phc-value = { path = "crates/phc-value", version = "0.1.0" }
+phc-syntax = { path = "crates/phc-syntax", version = "0.1.0" }
+phc-vm = { path = "crates/phc-vm", version = "0.1.0" }
+phc-ext = { path = "crates/phc-ext", version = "0.1.0", default-features = false }
+phc-server = { path = "crates/phc-server", version = "0.1.0", default-features = false }
+
+indexmap = { version = "2.7", features = ["serde"] }
+slotmap = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+toml = "0.8"
+regex = "1.11"
+fancy-regex = "0.19.2"
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+argon2 = "0.5"
+bcrypt = "0.16"
+time = { version = "=0.3.55", features = ["large-dates"] }
+tz-rs = { version = "0.7.3", default-features = false, features = ["alloc"] }
+tzdb_data = "=0.2.2"
+ureq = "2.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+tokio-postgres-rustls = "0.13"
+crc32fast = "1.4"
+url = "2.5"
+urlencoding = "2.1"
+rusqlite = { version = "=0.41.0", default-features = false, features = ["cache", "bundled", "column_decltype", "hooks", "functions", "collation"] }
+postgres = "0.19"
+tokio = { version = "1.43", features = ["full"] }
+hyper = { version = "1.6", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+bytes = "1.9"
+multer = "3.1"
+clap = { version = "4.5", features = ["derive"] }
+tempfile = "3.15"
+walkdir = "2.5"
+flate2 = "1.1"
+quick-xml = "0.41"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+saphyr = { version = "=0.3.1", default-features = false }
+saphyr-parser = "=0.3.1"
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ctr = "0.9"
+aes-gcm = "0.10"
+ring = "0.17"
+x509-parser = "0.16"
+xee-xslt-compiler = "0.1.6"
+xee-interpreter = "0.2.0"
+xee-name = "0.1.5"
+xee-xpath = "0.1.5"
+xot = "0.31.2"
+comrak = { version = "1.2", default-features = false }

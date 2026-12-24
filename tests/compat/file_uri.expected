@@ -1,0 +1,18 @@
+string(3) "abc"
+string(3) "abc"
+string(3) "abc"
+bool(true)
+bool(true)
+int(3)
+int(32768)
+string(4) "abcd"
+bool(false)
+bool(false)
+bool(false)
+string(7) "literal"
+bool(false)
+array(0) {
+}
+bool(true)
+bool(true)
+bool(false)

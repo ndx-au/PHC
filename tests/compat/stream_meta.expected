@@ -1,0 +1,4 @@
+timed_out=absent blocked=absent eof=absent wrapper_type=PHP stream_type=TEMP mode=w+b unread_bytes=0 seekable=1 uri=php://temp 
+timed_out=0 blocked=1 eof=0 wrapper_type=PHP stream_type=MEMORY mode=w+b unread_bytes=0 seekable=1 uri=php://memory 
+timed_out=0 blocked=1 eof=0 wrapper_type=PHP stream_type=Output mode=wb unread_bytes=0 seekable=0 uri=php://output 
+timed_out=0 blocked=1 eof=0 wrapper_type=PHP stream_type=Input mode=rb unread_bytes=0 seekable=1 uri=php://input 

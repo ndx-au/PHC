@@ -1,0 +1,27 @@
+int(10)
+string(5) "first"
+int(20)
+string(6) "second"
+int(30)
+int(20)
+bool(true)
+int(20)
+int(30)
+bool(false)
+NULL
+bool(false)
+int(10)
+int(20)
+int(30)
+one
+two
+bool(false)
+NULL
+bool(false)
+bool(false)
+bool(false)
+NULL
+bool(false)
+int(0)
+NULL
+int(1)

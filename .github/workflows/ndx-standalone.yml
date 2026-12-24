@@ -1,0 +1,54 @@
+name: Standalone NDX integration
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ndx-standalone-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  NDX_IP_PIN: '75d1d3aeb3404dee1377c39d3d693fd1b57afc21'
+jobs:
+  ndx_standalone:
+    name: Standalone PHP-to-PHP over ndx-ip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Clone public ndx-au/ndx-ip at pinned revision
+        shell: bash
+        run: |
+          SOURCE="${RUNNER_TEMP}/ndx-ip"
+          rm -rf "$SOURCE"
+          git clone https://github.com/ndx-au/ndx-ip.git "$SOURCE"
+          git -C "$SOURCE" checkout --detach "${NDX_IP_PIN}"
+          test "$(git -C "$SOURCE" rev-parse HEAD)" = "${NDX_IP_PIN}"
+          echo "NDX_SOURCE=${SOURCE}" >> "${GITHUB_ENV}"
+      - name: Build phc-cli with ndx and ndx-ingress features
+        run: cargo +1.89.0 build --locked -p phc-cli --features ndx,ndx-ingress
+      - name: Verify frame fixture parity
+        run: cmp crates/phc-ext/src/ndx/fixtures/frames.json "${NDX_SOURCE}/ingress/phc/testdata/frames.json"
+      - name: Run standalone PHP-to-PHP qualification
+        shell: bash
+        run: |
+          BIN="${RUNNER_TEMP}/ndx-bin"
+          SHORT_TMP="$(mktemp -d /tmp/phc-ndx.XXXXXX)"
+          trap 'rm -rf "$SHORT_TMP" "$BIN"' EXIT
+          mkdir -p "$BIN"
+          export TMPDIR="$SHORT_TMP" TMP="$SHORT_TMP" TEMP="$SHORT_TMP"
+          export CGO_ENABLED=0 PYTHONDONTWRITEBYTECODE=1
+          python3 -u scripts/test-ndx-ingress.py target/debug/phc
+          python3 -u scripts/test-ndx-php.py target/debug/phc "${NDX_SOURCE}" "$BIN"

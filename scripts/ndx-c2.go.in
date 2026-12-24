@@ -1,0 +1,243 @@
+// Disposable reference service. Use only inside a private temporary directory.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"strings"
+	"time"
+
+	"MODULE/core/identity"
+	w "MODULE/core/wire"
+	"MODULE/enrollment"
+	"MODULE/overlay/service"
+	"MODULE/overlay/transport"
+	bolt "go.etcd.io/bbolt"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+func encode(v any) []byte            { data, err := json.Marshal(v); check(err); return data }
+func write(file string, data []byte) { check(os.WriteFile(file, data, 0600)) }
+func read(file string) []byte        { data, err := os.ReadFile(file); check(err); return data }
+
+type device struct {
+	DeviceID  string
+	WG, TLS   []byte
+	Pin       enrollment.Pin
+	Endpoints map[string]netip.AddrPort
+	Port      uint16
+}
+
+func provision(addr netip.AddrPort) {
+	now := uint64(time.Now().Unix()) - 5
+	n, err := enrollment.Init(now)
+	check(err)
+	var devices []device
+	for _, label := range []w.Token{"provider", "alice", "bob"} {
+		id, err := n.Enroll("default", label, now)
+		check(err)
+		node := n.Nodes[len(devices)]
+		devices = append(devices, device{DeviceID: id.String(), WG: node.WG, TLS: node.TLS, Pin: n.Pin})
+	}
+	check(n.AddServiceSpec("provider", "jobs", 444, w.Verbs{"invoke"}, 2, now))
+	devices[0].Port = addr.Port()
+	for i, client := range []w.Token{"alice", "bob"} {
+		check(n.Grant(client, "provider", now))
+		check(n.GrantServiceSpec(client, "provider", "jobs", w.Verbs{"invoke"}, 2, now))
+		devices[i+1].Endpoints = map[string]netip.AddrPort{devices[0].DeviceID: addr}
+		write(string(client)+".json", encode(devices[i+1]))
+	}
+	if len(os.Args) == 4 {
+		online(n, devices, os.Args[3], now)
+		return
+	}
+	write("provider.json", encode(devices[0]))
+	bundle, err := n.Build(now)
+	check(err)
+	write("active.bundle", bundle)
+	if os.Args[1] == "init-ingress" {
+		withdrawWrite(n)
+		replacement, err := n.Build(now + 1)
+		check(err)
+		write("withdrawn.bundle", replacement)
+	}
+}
+
+// Grant order is Alice read/write followed by Bob read/write. Withdraw only
+// Alice's C2 grant so her still-authorized reads can prove the path is live.
+func withdrawWrite(n *enrollment.Network) {
+	if len(n.Grants) != 4 {
+		panic("unexpected grant count")
+	}
+	n.Grants = append(n.Grants[:1], n.Grants[2:]...)
+}
+
+type principalKey struct{}
+type verified struct {
+	service.Listener
+	caller service.VerifiedService
+}
+
+// net/http runs ConnContext synchronously after each Accept. Preserve the
+// original TLS connection so HTTP/2 ALPN works.
+func (l *verified) Accept() (net.Conn, error) {
+	c, v, err := l.AcceptVerified()
+	l.caller = v
+	return c, err
+}
+
+type entry struct {
+	Digest [32]byte
+	Result string
+}
+
+type receiver struct{ db *bolt.DB }
+
+// Hold an active response until the driver observes a directory update.
+func hold(r *http.Request) {
+	if _, err := os.Stat("hold"); err != nil {
+		return
+	}
+	marker := "active-" + r.Method + "-" + r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	write(marker, []byte("active"))
+	defer os.Remove(marker)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if _, err := os.Stat("hold"); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s receiver) ServeHTTP(out http.ResponseWriter, r *http.Request) {
+	v := r.Context().Value(principalKey{}).(service.VerifiedService)
+	if r.ProtoMajor != 2 || r.TLS == nil {
+		panic(http.ErrAbortHandler)
+	}
+	id := r.Header.Get("X-Ndx-Operation-Id")
+	if v.Ref.Class == 1 && r.Method == "GET" {
+		if r.URL.Path == "/items/count" {
+			check(s.db.View(func(tx *bolt.Tx) error {
+				b := tx.Bucket([]byte("ledger"))
+				fmt.Fprintf(out, "%d/%d", b.Sequence(), b.Stats().KeyN)
+				return nil
+			}))
+			return
+		}
+		hold(r)
+		fmt.Fprint(out, "read")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 262145))
+	check(err)
+	if v.Ref.Class != 2 || r.Method != "POST" || id == "" || len(body) > 262144 || !json.Valid(body) {
+		http.Error(out, "invalid", 400)
+		return
+	}
+	key := encode([]any{v.Network, v.Peer.Device, v.Ref.Name, v.Ref.Action, id})
+	digest := sha256.Sum256(encode([]any{r.Method, r.URL.Path, body}))
+	fault, _ := os.ReadFile("fault")
+	var record entry
+	conflict := false
+	// The mutation (incrementing the durable sequence) and replay result
+	// share a single fsynced transaction. Roll back both on injected failure.
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("ledger"))
+		if old := b.Get(key); old != nil && string(fault) != "no-dedup" {
+			check(json.Unmarshal(old, &record))
+			conflict = record.Digest != digest
+			return nil
+		}
+		seq, err := b.NextSequence()
+		check(err)
+		record = entry{digest, fmt.Sprint(seq)}
+		check(b.Put(key, encode(record)))
+		if string(fault) == "before" {
+			return http.ErrAbortHandler
+		}
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	if conflict {
+		http.Error(out, "conflict", http.StatusConflict)
+		return
+	}
+	switch string(fault) {
+	case "drop":
+		panic(http.ErrAbortHandler)
+	case "delay":
+		select {
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
+	}
+	hold(r)
+	fmt.Fprint(out, record.Result)
+}
+
+func serve(engine *transport.Engine) {
+	db, err := bolt.Open("effects.db", 0600, nil)
+	check(err)
+	defer db.Close()
+	check(db.Update(func(tx *bolt.Tx) error { _, err := tx.CreateBucketIfNotExists([]byte("ledger")); return err }))
+	local, err := engine.Identity()
+	check(err)
+	for _, ref := range []service.ServiceRef{
+		{Provider: local.Device, Name: "inventory", Action: "read", Class: 1, Protocol: 6, Port: 443},
+		{Provider: local.Device, Name: "jobs", Action: "invoke", Class: 2, Protocol: 6, Port: 444},
+	} {
+		listener, err := engine.Listen(ref)
+		check(err)
+		l := &verified{Listener: listener}
+		srv := http.Server{Handler: receiver{db}, ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, principalKey{}, l.caller)
+		}}
+		go func() { check(srv.Serve(l)) }()
+	}
+	write("ready", []byte(identity.DeviceID(local.Device).String()))
+	select {}
+}
+
+func main() {
+	if os.Args[1] == "init" || os.Args[1] == "init-ingress" {
+		provision(netip.MustParseAddrPort(os.Args[2]))
+		return
+	}
+	if os.Args[1] == "revoke" {
+		revoke()
+		return
+	}
+	var d device
+	check(json.Unmarshal(read("provider.json"), &d))
+	id, err := identity.ParseDeviceID(d.DeviceID)
+	check(err)
+	cfg := transport.Config{Device: w.ID(id), WG: d.WG, TLS: d.TLS, Pin: d.Pin, Port: d.Port}
+	if d.Pin.OnlineMode == 1 {
+		follow(cfg)
+		return
+	}
+	engine, err := transport.Open(cfg, read("active.bundle"))
+	check(err)
+	defer engine.Close()
+	serve(engine)
+}

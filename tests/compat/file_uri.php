@@ -1,0 +1,20 @@
+<?php
+$dir = __DIR__ . '/file-uri-' . getmypid();
+mkdir($dir, 0700);
+$path = $dir . '/space name';
+$url = 'file://' . $path;
+file_put_contents($url, 'abc');
+var_dump(file_get_contents($url), file_get_contents('FILE://' . $path), file_get_contents('file://localhost' . $path));
+var_dump(file_exists($url), is_file($url), filesize($url), fileperms($url) & 0170000);
+$f = fopen($url, 'r+');
+fseek($f, 0, SEEK_END); fwrite($f, 'd'); fclose($f);
+var_dump(file_get_contents($path));
+var_dump(@file_get_contents('file://remote.invalid' . $path), file_exists('file://remote.invalid' . $path));
+var_dump(@file_get_contents(str_replace(' ', '%20', $url)));
+file_put_contents($dir . '/space%20name', 'literal');
+var_dump(file_get_contents(str_replace(' ', '%20', $url)));
+var_dump(realpath($url), glob($url), glob($url, GLOB_NOCHECK) === [$url]);
+var_dump((new SplFileInfo($url))->isFile(), (new SplFileInfo($url))->getRealPath());
+rename($url, 'file://' . $dir . '/renamed');
+unlink('file://' . $dir . '/renamed'); unlink('file://' . $dir . '/space%20name');
+rmdir('file://' . $dir);

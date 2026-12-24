@@ -1,0 +1,21 @@
+{
+  "min_pass": 14,
+  "min_pass_rate": 1.0,
+  "expected_pass": [
+    "array/higher_order_and_spread.phpt",
+    "array/sorting_and_columns.phpt",
+    "core/closures_and_variadics.phpt",
+    "core/env_args_stdin_ini.phpt",
+    "exceptions/stack_trace_format.phpt",
+    "exceptions/try_catch_finally.phpt",
+    "json/encode_decode_serializable.phpt",
+    "language/coercion_and_types.phpt",
+    "language/generators_and_named_args.phpt",
+    "language/match_and_enums.phpt",
+    "oop/inheritance_traits_lsb.phpt",
+    "pdo/sqlite_prepared_and_tx.phpt",
+    "spl/data_structures.phpt",
+    "string/search_and_format.phpt"
+  ],
+  "xfail": {}
+}

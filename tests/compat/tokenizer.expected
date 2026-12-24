@@ -1,0 +1,87 @@
+T_INLINE_HTML:"<p>head<\/p>":1
+T_OPEN_TAG:"<?php\n":1
+T_NAMESPACE:"namespace":2
+T_WHITESPACE:" ":2
+T_NAME_QUALIFIED:"Scan\\Example":2
+";"
+T_WHITESPACE:"\n":2
+T_USE:"use":3
+T_WHITESPACE:" ":3
+T_NAME_FULLY_QUALIFIED:"\\DateTime":3
+T_WHITESPACE:" ":3
+T_AS:"as":3
+T_WHITESPACE:" ":3
+T_STRING:"Clock":3
+";"
+T_WHITESPACE:"\n":3
+T_DOC_COMMENT:"\/** A preserved docblock. *\/":4
+T_WHITESPACE:"\n":4
+T_ATTRIBUTE:"#[":5
+T_NAME_FULLY_QUALIFIED:"\\Attribute":5
+"]"
+T_WHITESPACE:"\n":5
+T_FINAL:"final":6
+T_WHITESPACE:" ":6
+T_CLASS:"class":6
+T_WHITESPACE:" ":6
+T_STRING:"Sample":6
+T_WHITESPACE:" ":6
+T_EXTENDS:"extends":6
+T_WHITESPACE:" ":6
+T_NAME_FULLY_QUALIFIED:"\\stdClass":6
+T_WHITESPACE:" ":6
+"{"
+T_WHITESPACE:"\n    ":6
+T_VAR:"var":7
+T_WHITESPACE:" ":7
+T_VARIABLE:"$value":7
+T_WHITESPACE:" ":7
+"="
+T_WHITESPACE:" ":7
+T_CONSTANT_ENCAPSED_STRING:"'a\\nb'":7
+";"
+T_WHITESPACE:" ":7
+T_COMMENT:"\/\/ a comment":7
+T_WHITESPACE:"\n    ":7
+T_PUBLIC:"public":8
+T_WHITESPACE:" ":8
+T_FUNCTION:"function":8
+T_WHITESPACE:" ":8
+T_STRING:"method":8
+"("
+"?"
+T_STRING:"Clock":8
+T_WHITESPACE:" ":8
+T_VARIABLE:"$clock":8
+T_WHITESPACE:" ":8
+"="
+T_WHITESPACE:" ":8
+T_STRING:"null":8
+")"
+":"
+T_WHITESPACE:" ":8
+T_STRING:"void":8
+T_WHITESPACE:" ":8
+"{"
+T_WHITESPACE:" ":8
+T_ECHO:"echo":8
+T_WHITESPACE:" ":8
+T_VARIABLE:"$this":8
+T_OBJECT_OPERATOR:"->":8
+T_STRING:"match":8
+","
+T_WHITESPACE:" ":8
+T_LNUMBER:"0xFF":8
+","
+T_WHITESPACE:" ":8
+T_DNUMBER:"1.50":8
+";"
+T_WHITESPACE:" ":8
+"}"
+T_WHITESPACE:"\n":8
+"}"
+T_WHITESPACE:"\n":9
+T_CLOSE_TAG:"?>":10
+T_INLINE_HTML:"tail":10
+lossless:1
+T_VAR:T_DOUBLE_COLON:UNKNOWN:1

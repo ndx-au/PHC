@@ -1,0 +1,58 @@
+== MATCH ==
+k=0 v='foo.json'
+k=2 v='baz.json'
+k=3 v='qux.JSON'
+== GET_MATCH ==
+k=0 v=array (
+  0 => 'foo.json',
+  1 => 'foo',
+)
+k=2 v=array (
+  0 => 'baz.json',
+  1 => 'baz',
+)
+k=3 v=array (
+  0 => 'qux.JSON',
+  1 => 'qux',
+)
+== ALL_MATCHES ==
+k=0 v=array (
+  0 => 
+  array (
+    0 => 'aaa',
+    1 => 'a',
+  ),
+)
+== SPLIT ==
+k=0 v=array (
+  0 => 'a',
+  1 => 'b',
+  2 => 'c',
+)
+== REPLACE ==
+k=0 v='fooXML'
+k=2 v='bazXML'
+k=3 v='quxXML'
+== USE_KEY ==
+k='a.json' v='x'
+== INVERT ==
+k=1 v='bar.txt'
+== INVERT_GET ==
+k=1 v=array (
+)
+== RRI USE_KEY RII ==
+k='x.json' v='1'
+k='z.json' v='4'
+== RRI arrays ==
+k='folder' v=array (
+  'x.json' => '1',
+  'no' => '2',
+)
+getRegex='/\\.json$/'
+getMode=1
+instanceof Filter=true
+RRI instanceof RecursiveIterator=true
+constants=0,1,2,3,4,1,2
+bad regex: InvalidArgumentException
+bad mode: ValueError
+bad ctor mode: ValueError

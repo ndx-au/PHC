@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "application": "drupal",
+  "backend": "sqlite",
+  "runtime": "phc",
+  "provenance": {
+    "revision": "22e4a56d4cfce9d5ea9fb3c12b4a737b104363e6",
+    "tracked_diff_sha256": "dbfc23a7fe1e64660ad8b67e90ac28f60e04ad73832d16e2b0481ac3fb5217df",
+    "runner_sha256": "539d335abbaa94acec943401a0cb549d4614317ad195e9848f34c414a9cee67c",
+    "lock_sha256": "0cf4f59fbc5ad072b02cd73e5687c66dc63dca8972c0cf9d3e7aa58e768a2377",
+    "binary_sha256": "91c7ad582c466d85ad3bdc59c19079fe36007c7a0db8c06f0136a8bf7fe595f3",
+    "server_helper_sha256": "1e89b23d8aba72885d5e452614da3b8c5f3c51fc581810ccd4860236db374a63",
+    "fixture_helper_sha256": "cb357297f1c29985b7ba4be41eb444ec9a2dd9e3e61843c382e9f57afde2472c"
+  },
+  "checks": [],
+  "passed": false,
+  "cleanup_passed": true,
+  "execution": {
+    "backend": "supervised",
+    "workers": 2,
+    "worker_memory_mb": 768
+  },
+  "stage": "web-install-standard-profile",
+  "fixture": {
+    "version": "11.4.11",
+    "composer_lock_sha256": "d808e4377187c624130f76f86e4b3ef3524e8b53f344588a5e81cbcff2977f9b"
+  },
+  "browser": "159.0.8154.6",
+  "error_type": "CheckFailed",
+  "elapsed_seconds": 768.443
+}

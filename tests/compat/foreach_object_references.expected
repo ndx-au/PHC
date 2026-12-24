@@ -1,0 +1,11 @@
+/schemas/relative.json:/schemas/nested.json
+public;
+12,12,13
+typed reference rejected
+{"a":2,"b":9}
+5
+3
+6,7
+iterator rejected
+a:1;b:8;
+2

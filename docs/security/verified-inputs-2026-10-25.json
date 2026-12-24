@@ -1,0 +1,2141 @@
+{
+  "schema": 1,
+  "date": "2026-10-25",
+  "scope_note": "Hash inventories of actual tested inputs. Later shared-tree edits are not implicitly verified. Snapshot 3 includes a PHP-reference-backed assertion correction; original failed attempt remains recorded locally. No certification or build attestation.",
+  "source_snapshots": [
+    {
+      "snapshot": 1,
+      "scope": "Guided campaigns",
+      "inputs": [
+        {
+          "path": "Cargo.lock",
+          "sha256": "8470966cbfd65b8e0eb8d9e113995ded718218e10ca7ddfb6013a6653f381c67"
+        },
+        {
+          "path": "Cargo.toml",
+          "sha256": "09ffb8fce4dedd834e13254197c164ef072875c393adaec625d5a10010c4f146"
+        },
+        {
+          "path": "crates/phc-cli/Cargo.toml",
+          "sha256": "2372b32e18beaca53c24ac71f54c56ba175c5ac70258cb80c134d93781a4a44f"
+        },
+        {
+          "path": "crates/phc-cli/src/check.rs",
+          "sha256": "3b7505c155a7037d83ed700282d15fd22a712fb1207c23e1f666c130a5504679"
+        },
+        {
+          "path": "crates/phc-cli/src/compat.rs",
+          "sha256": "394c3bd7bb2b67c453d671b2766d8b59374d50fad83bcea56aca1ea6d3669ff2"
+        },
+        {
+          "path": "crates/phc-cli/src/main.rs",
+          "sha256": "b5db93823c6b254514e673c6c1b40133ca9486e43777813729a31bbfbe700c1e"
+        },
+        {
+          "path": "crates/phc-cli/tests/cli.rs",
+          "sha256": "e69d23c3de4cdba63738bb40fe4549229bdebe3724c441d781998f0a547498a1"
+        },
+        {
+          "path": "crates/phc-ext/Cargo.toml",
+          "sha256": "a3fb454af8fb0ee498cc38c03bc8d50d371d36f2f68ebf0437f99c884a65e18d"
+        },
+        {
+          "path": "crates/phc-ext/src/arrays.rs",
+          "sha256": "18cdd8c4e3268bdc057171475111f44b1aec0e837f3f5cd2ea4d3a3aa292fd99"
+        },
+        {
+          "path": "crates/phc-ext/src/constants.rs",
+          "sha256": "5162f9c35e09ce0fb241dd78b6db6c466dc7bea6529d8ffb6eef6844efbac7c3"
+        },
+        {
+          "path": "crates/phc-ext/src/crypto.rs",
+          "sha256": "d4f8c2c605ad8411b83b4f8945c5ac96c462c7d812460ac7308bd6b5fda13a7b"
+        },
+        {
+          "path": "crates/phc-ext/src/date.rs",
+          "sha256": "01a80d0dd2063a05e977925575862b2ec85f3cfa486bf821017644d05d6f3ab6"
+        },
+        {
+          "path": "crates/phc-ext/src/fs.rs",
+          "sha256": "080a61b669108d78583b87098edfcceed6935913fa94ac93494a07e3f455c4b1"
+        },
+        {
+          "path": "crates/phc-ext/src/gd.rs",
+          "sha256": "164b5acb1c6ee1ba32ff8e86aaf173d3d7934729b3bd304d4e6c8b21bc11444e"
+        },
+        {
+          "path": "crates/phc-ext/src/http.rs",
+          "sha256": "4a37800d7103040cb25605f8fd2eded4be3ced93bc88f5a0e4c78086be16f3dd"
+        },
+        {
+          "path": "crates/phc-ext/src/json.rs",
+          "sha256": "1fe948dcfea90baffac2a449744a6863dc2440c1441aa2d8d6db232458ec9fa5"
+        },
+        {
+          "path": "crates/phc-ext/src/lib.rs",
+          "sha256": "aed09f63a5845f21837ea3281cb4ba25aec84f042328b63e0fc5a6f224989e0b"
+        },
+        {
+          "path": "crates/phc-ext/src/math.rs",
+          "sha256": "1f236aefe1fd2b109c6704d63ba0104bd7bcb0a80d726a5cd568b86776fccd2c"
+        },
+        {
+          "path": "crates/phc-ext/src/net.rs",
+          "sha256": "4f9ea4ac33e8ef2ee7d8094acd90ce3e75a9c7f2764525bb65d5d8474c777cae"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo.rs",
+          "sha256": "ea68d45cbf8cb3f06e66f95b65fc0cf1f8d0afc29520ed6e1204260a859eb2e6"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo_driver.rs",
+          "sha256": "676673bea4dc9f27b674d117b1280bac0af6848b7aa49a4bbe4083874817a89c"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo_sqlite.rs",
+          "sha256": "f2d44878e011b42f53d42eca9604017a137159509594f457a87e08612ddf3661"
+        },
+        {
+          "path": "crates/phc-ext/src/regex.rs",
+          "sha256": "12d362cee93ef045e743f05dd50165fd0476178675eae98b756a76aa53f0a12c"
+        },
+        {
+          "path": "crates/phc-ext/src/serialize.rs",
+          "sha256": "0b47f5d4c9042f515eda23c394aa593d07330894819e17071a74f4e6faa99f5c"
+        },
+        {
+          "path": "crates/phc-ext/src/session.rs",
+          "sha256": "ba581656130301128e070ff37bb4acc2ccbdd5ad6ae0a0b39a5bcf1c2daa300f"
+        },
+        {
+          "path": "crates/phc-ext/src/spl.rs",
+          "sha256": "5de95a3107b246a74a6a7543706ff7c2003cd9a8c527eff1713e206bf6b3b8ae"
+        },
+        {
+          "path": "crates/phc-ext/src/spl_list.rs",
+          "sha256": "a18047da5d9ce360a6f0a3432974eeabdc71095a854901b8505185d140f6037f"
+        },
+        {
+          "path": "crates/phc-ext/src/strings.rs",
+          "sha256": "00eba7c307fe3885148a9f5301264d63f26e2d1ff9bc4a8737b2c9c0d4024187"
+        },
+        {
+          "path": "crates/phc-ext/src/tests.rs",
+          "sha256": "b61be4f159d7aa2ff259c0b8e94f7b98a1e2c7dfbea9a1d537a30968dbe68e5c"
+        },
+        {
+          "path": "crates/phc-ext/src/tokenizer.rs",
+          "sha256": "93eecee36e0d810d2318623869b1cfcf309f197c1f9b028ef8e78921391d6b24"
+        },
+        {
+          "path": "crates/phc-ext/src/verification.rs",
+          "sha256": "56274b4a5eb2cce3cbca84b5c9b5645da8d940a8f966055763b2b74cfb595402"
+        },
+        {
+          "path": "crates/phc-ext/src/xml.rs",
+          "sha256": "db53135b674a11f4ad9910f929c9ba4df72348db5b0d6a4e69157bcd91c5ecb7"
+        },
+        {
+          "path": "crates/phc-ext/src/yaml.rs",
+          "sha256": "c53e4a2ac9a0327e1129297acd0c40c96fbdd4580994540b05b3d0e9e2e16734"
+        },
+        {
+          "path": "crates/phc-ext/src/zlib.rs",
+          "sha256": "a31e7a607e9c91872b58ed9f93782f3799f421245b4a27629848f0da49211a97"
+        },
+        {
+          "path": "crates/phc-ext/tests/security.rs",
+          "sha256": "bc84f3f12e60ee3e3e878992bb8dfcb85574cd0b5a236ecad2d670afc202acc7"
+        },
+        {
+          "path": "crates/phc-server/Cargo.toml",
+          "sha256": "d8f5dbbeac71c571feabf67b08ba659ca4d4b28c58b02fa48dccc1d86f02a7d6"
+        },
+        {
+          "path": "crates/phc-server/src/app.rs",
+          "sha256": "f49e7d903bf3f61e177166050c0752d9638f0015bdd27bde73c140a6a6a0dadc"
+        },
+        {
+          "path": "crates/phc-server/src/config.rs",
+          "sha256": "77d9cc5a6423cb7c81b7e1c14877eb194ee5a8e9dd360ed6ffcde9b7083af884"
+        },
+        {
+          "path": "crates/phc-server/src/engine.rs",
+          "sha256": "1a923a9d883415186aa9cf855fa99cb79ca7374e59bdcb34caee6e2194c77177"
+        },
+        {
+          "path": "crates/phc-server/src/fastcgi.rs",
+          "sha256": "26e38aefa78e38cc0c785b2322970ce40f5f0717ed73fc8eba2ffa970e01542d"
+        },
+        {
+          "path": "crates/phc-server/src/http.rs",
+          "sha256": "d417aa699436babe2faf5399e928519303bd2611ed7bb019e8f40e2cd28af750"
+        },
+        {
+          "path": "crates/phc-server/src/lib.rs",
+          "sha256": "73319305b9bbc62120401b6d5877dc2f8e022c2afe47668576f43bebffb0015c"
+        },
+        {
+          "path": "crates/phc-server/src/metrics.rs",
+          "sha256": "1ae9040bb766180ecfef6cbc9467b8fa1e1f4c942813f0f6fad19011d42ec57e"
+        },
+        {
+          "path": "crates/phc-server/src/pool.rs",
+          "sha256": "206116dd67ea1544cc0eff4234327a6ee40101099aa74bfcf2f31f6e4f678a92"
+        },
+        {
+          "path": "crates/phc-server/src/rate_limit.rs",
+          "sha256": "a66d3afc9a73bb3fda4e40e73928d0aa4b685396d1cfe7cff27d2e4281414406"
+        },
+        {
+          "path": "crates/phc-server/src/request.rs",
+          "sha256": "08c2862560aa091d65658e6c6154df51316712e5fc6a168c9527511a53758ece"
+        },
+        {
+          "path": "crates/phc-server/src/router.rs",
+          "sha256": "4a6487326d0038b70940c5c7c2357117eaea38ed0295cb4d5925c92435883981"
+        },
+        {
+          "path": "crates/phc-server/src/static_files.rs",
+          "sha256": "1bfcb818c43997f7e978618e443cfab83d94fe288d22bd9660b61faeef8406c2"
+        },
+        {
+          "path": "crates/phc-server/tests/e2e.rs",
+          "sha256": "60d641025a0b1f7f7b675bbfd7baa77f64ca67336c3fb10d6301ef24a1916833"
+        },
+        {
+          "path": "crates/phc-server/tests/hardening.rs",
+          "sha256": "1f19d70b5d7c15f74836698d775d5d762acc712c2a3d1c9d5efd6c49901d1236"
+        },
+        {
+          "path": "crates/phc-server/tests/security_fuzz.rs",
+          "sha256": "fb75486cbe74e0c0ae21f6b6f6644e826a3c2a43c89e67ae06711cb44b694909"
+        },
+        {
+          "path": "crates/phc-syntax/Cargo.toml",
+          "sha256": "d717df579dbd7aec75a384727c12f98e0426de1e295e32f8377e276c253105f5"
+        },
+        {
+          "path": "crates/phc-syntax/src/ast.rs",
+          "sha256": "726bac99da17b6749b3e93fafa1b9ddbff0449c1b8631c8fe6b1041cbc5b3cc7"
+        },
+        {
+          "path": "crates/phc-syntax/src/lexer.rs",
+          "sha256": "3b6a439cd1536918d4161cf998dff51eacd50aa7d3bd5f7bf326bb153e28cba5"
+        },
+        {
+          "path": "crates/phc-syntax/src/lib.rs",
+          "sha256": "09731f3ddea6986f836204f0df7d83f175d2ef65a15efba2707c31b40a4d21c8"
+        },
+        {
+          "path": "crates/phc-syntax/src/parser.rs",
+          "sha256": "8aafe9ba2e78f5d9e26a3aa9df471ec134081b1b452a441a56f54c57c1bd51a1"
+        },
+        {
+          "path": "crates/phc-syntax/tests/security_fuzz.rs",
+          "sha256": "d3602e07b55dfdd96931a3368835926964495a36e24dae1dfaa780e3f1949016"
+        },
+        {
+          "path": "crates/phc-value/Cargo.toml",
+          "sha256": "126ae3ad8f20c1c042efdb987796fe1dbaa562ad33d792793a2058f2d50ffa07"
+        },
+        {
+          "path": "crates/phc-value/src/lib.rs",
+          "sha256": "335a4e749362ca03a865117c5030dc1d103ff02686461bf11517d02e437e958d"
+        },
+        {
+          "path": "crates/phc-vm/Cargo.toml",
+          "sha256": "2854cacf2ad75a6efde760a85f9a0be8a404cc7d6302e097f68437ba0c068aca"
+        },
+        {
+          "path": "crates/phc-vm/src/arena.rs",
+          "sha256": "fb6d6c75f690c19267a8b431da3b628f4b5412ffbbcdd7849f3e0637cd6e6abb"
+        },
+        {
+          "path": "crates/phc-vm/src/builtins.rs",
+          "sha256": "e3aced0c69db613c37d17c1ae8c4f3b6f449939fd16d8a18e483a4741b294171"
+        },
+        {
+          "path": "crates/phc-vm/src/call.rs",
+          "sha256": "7428e0be605f52a7f56f91156939f51c9186b90e2c1eb98689ecc96c9e76c2f5"
+        },
+        {
+          "path": "crates/phc-vm/src/contracts.rs",
+          "sha256": "21d1e4223f864450d2788cd953fc3ea11137ef0a0532f5466e355e568d2bc8f1"
+        },
+        {
+          "path": "crates/phc-vm/src/eval.rs",
+          "sha256": "a6ce9e2243aae020bd8b158b8db3aa79a96c6c964820b3ebc6990bb4acdd2986"
+        },
+        {
+          "path": "crates/phc-vm/src/exec.rs",
+          "sha256": "0ec4b3784d51153bd89e6e06a07b5bdfc7b66adaf9ccfca9eca9f817c3541888"
+        },
+        {
+          "path": "crates/phc-vm/src/expr.rs",
+          "sha256": "a9a54e6e29b1b595d7b2c14c0cf4337a2dab88d90306f7c32377ebadcb49c821"
+        },
+        {
+          "path": "crates/phc-vm/src/fiber.rs",
+          "sha256": "6aac1530b3748b39771a12fc86552b968c1dbb37347ae8c63266b518651b4aad"
+        },
+        {
+          "path": "crates/phc-vm/src/filesystem.rs",
+          "sha256": "dd6690fcd68e178c08d743e24cbd90741a6441d1efae10c7c59522378d96bbc0"
+        },
+        {
+          "path": "crates/phc-vm/src/language.rs",
+          "sha256": "212c924266bf859227408c8d54e1c1b3e669bc01c74982dcc2a28ff2738109fa"
+        },
+        {
+          "path": "crates/phc-vm/src/lib.rs",
+          "sha256": "455e20abfbe48c1148def207a214efa18527344aac42dc1c73dfafb6bc167d32"
+        },
+        {
+          "path": "crates/phc-vm/src/ops.rs",
+          "sha256": "9fcf55fe0d3e5b61cc5e1c29b4cb13133c54744257455dad88037433a7c74d33"
+        },
+        {
+          "path": "crates/phc-vm/src/references.rs",
+          "sha256": "d84412defa3ab8cbff6c52e50a559433efe69e0b17a3b2a21a45ec869302841f"
+        },
+        {
+          "path": "crates/phc-vm/src/reflection.rs",
+          "sha256": "f62448dcd0f881512060b1e65289293787c1c54004ea709260e7b0e66132b2e8"
+        },
+        {
+          "path": "crates/phc-vm/src/registry.rs",
+          "sha256": "c6e6c3ca422cdc6bf67ab94d6d4fc17b3d774e4bb3980da8633e88aa078acd02"
+        },
+        {
+          "path": "crates/phc-vm/src/sapi.rs",
+          "sha256": "d858349e1922c81dfbd7a1ab208c30311f55439fca652c58ea041b4f1bf9ddda"
+        },
+        {
+          "path": "crates/phc-vm/src/weak.rs",
+          "sha256": "8da7cf8d622365f2dd8de739a6064a9330f18c1146df8796c60ee3133ec947cf"
+        },
+        {
+          "path": "fuzz/Cargo.lock",
+          "sha256": "7072865e1646f07351ab66d06e602ce40508d89fdeb1a5b7682457ac0c85d375"
+        },
+        {
+          "path": "fuzz/Cargo.toml",
+          "sha256": "d8c69b396c4e2a6e17b4edb26224ebb8c754fc60395a565e4cb25caa3517b28c"
+        },
+        {
+          "path": "fuzz/fuzz_targets/fastcgi_params.rs",
+          "sha256": "4d58a3eb5f3d8bfedea4bb64d65077c14dedc08632e514c519b9b187f8c69e3f"
+        },
+        {
+          "path": "fuzz/fuzz_targets/native_inputs.rs",
+          "sha256": "8df5ec4c367e1b99751e6fa2a0ea7806bb25f3499e30caa7889c59a9bc0804ba"
+        },
+        {
+          "path": "fuzz/fuzz_targets/php_parser.rs",
+          "sha256": "faafecfea16895f30919a97497cc136fa907c02b9b5b8d28e1d6365648b921e3"
+        },
+        {
+          "path": "rust-toolchain.toml",
+          "sha256": "980c9752cb40dca3265ce4e3e31de1c369b469c9837be059b806ea93fe76799d"
+        },
+        {
+          "path": "tests/compat/array_access_writes.expected",
+          "sha256": "a3219864d45fdf4d8eb68f8a6847b961589c6bb6f2a757193fc26af56dcc164f"
+        },
+        {
+          "path": "tests/compat/array_access_writes.php",
+          "sha256": "1a04910927e2a1433774622cdea0d22a11e52350aa8966cc0db60a93ac66a06f"
+        },
+        {
+          "path": "tests/compat/array_cursor.expected",
+          "sha256": "a50d06acd5ada0db5f80fb969313972e3d03ff2cc17e213bf49ecb4dad4d5bd4"
+        },
+        {
+          "path": "tests/compat/array_cursor.php",
+          "sha256": "18ae7970a09e4134336a07fdb7ea07327368bd763c37e3401854cd2677d99c40"
+        },
+        {
+          "path": "tests/compat/arrays.expected",
+          "sha256": "6bce1a88eb1c2a4a0b63903e58c56e227d5f4f3ff99a6b517b3c950294f219d1"
+        },
+        {
+          "path": "tests/compat/arrays.php",
+          "sha256": "f0df7ccbfa77f73b322bf8e68068ae93d258a4ac0e592cf54bfe4d1a3d79e9a8"
+        },
+        {
+          "path": "tests/compat/c_string_escapes.expected",
+          "sha256": "bf36cc134070a6db7876780b0c3e7e438c9e24b811e929c69f938b852fcefdfc"
+        },
+        {
+          "path": "tests/compat/c_string_escapes.php",
+          "sha256": "ff6d27e2def93318345214e4d57cc888368c4f6405b4d2f3b89c81e6077d32d1"
+        },
+        {
+          "path": "tests/compat/callable_methods.expected",
+          "sha256": "2acbf269d074f04d19fd45f2b97343faa635e3fed6ac8efaf3dc3042d77b1ffc"
+        },
+        {
+          "path": "tests/compat/callable_methods.php",
+          "sha256": "f01743bd62446c7209e8b0de96ffb2198a5976549752d7b29f5649b13aaea260"
+        },
+        {
+          "path": "tests/compat/custom_session_handler.expected",
+          "sha256": "5d3674b8b569cbcd444b7acaccf108aceeb8a72c000b1ebae51f52cab9ae58f6"
+        },
+        {
+          "path": "tests/compat/custom_session_handler.php",
+          "sha256": "6d975df088d425763cad36be632a05f52b6bebcd836c567892f6a5cc4485d0b9"
+        },
+        {
+          "path": "tests/compat/cycles.expected",
+          "sha256": "951de711403415e754d7f41497290e5ca3741b62781cab770e925cba3987f9be"
+        },
+        {
+          "path": "tests/compat/cycles.php",
+          "sha256": "cdf67ccee7b83154836a5c2e81db97b2ab7891f4417deab049fe29426ec63348"
+        },
+        {
+          "path": "tests/compat/cycles.stderr",
+          "sha256": "857192d0feaffeac09e2d086a90a9fc7aa904228d7a39bd684db773d3ce4abf7"
+        },
+        {
+          "path": "tests/compat/date_constants.expected",
+          "sha256": "29f085ac0c056c783f87169f020f079cf73385c54f6eb00fa3070a13d62a6129"
+        },
+        {
+          "path": "tests/compat/date_constants.php",
+          "sha256": "4a965809fa89ecbeda5e20ad8f406be86c3fa967eb68cc6c3f357ccc2a8671b0"
+        },
+        {
+          "path": "tests/compat/date_misc.expected",
+          "sha256": "236ca636335c8bed2fa822d2303924c5d9435154b68bd56f8b0877b185c814fe"
+        },
+        {
+          "path": "tests/compat/date_misc.php",
+          "sha256": "232eeba1c8542ebfc994475cd0c50eb15b3f9416ac86a252693242321fe6beeb"
+        },
+        {
+          "path": "tests/compat/declared_symbols.expected",
+          "sha256": "ec0698dc8ce751650ca73c8edee0d6907cb1761e9a75ad803e5e1709e1a657fa"
+        },
+        {
+          "path": "tests/compat/declared_symbols.php",
+          "sha256": "8d046d9df0a072981d5a53eae7349b7d982a93c5641d442c97bc1d3dfd118452"
+        },
+        {
+          "path": "tests/compat/defined_class_constants.expected",
+          "sha256": "2ab2343ec23f5d5749b3f27bfcca95f19112c78c6577230e953ec4cbdf7510ee"
+        },
+        {
+          "path": "tests/compat/defined_class_constants.php",
+          "sha256": "a65a974bac6afb46bf673e137ee5be19f723a67739d1b122aa6d69e1d6377c3d"
+        },
+        {
+          "path": "tests/compat/eval.expected",
+          "sha256": "8dd30ea0b5f48c0ec81335684877c3adceeb93f8678f3b8bed77002ccbc427cc"
+        },
+        {
+          "path": "tests/compat/eval.php",
+          "sha256": "0bac16db79626a84eafb525152825202811b658f7db931fd8b2cad9c98b209a4"
+        },
+        {
+          "path": "tests/compat/exception_trace.expected",
+          "sha256": "c64f8c80507e3cf9489bb67c91d4d20a64960b70253b5f164e2aedf618d3f7da"
+        },
+        {
+          "path": "tests/compat/exception_trace.php",
+          "sha256": "0247160416ff33256be97085009a10d92791ce35b7c94e13887670bdcd7beb1a"
+        },
+        {
+          "path": "tests/compat/fibers.expected",
+          "sha256": "bdcd2b5943d8cadbb7bbe96c77f3c61e435c529ea17037a852cf9e8455785ebd"
+        },
+        {
+          "path": "tests/compat/fibers.php",
+          "sha256": "eaa848e3a05abeade3c9984402d6da0584351f1142503193e29ed251b19910a9"
+        },
+        {
+          "path": "tests/compat/file_metadata.expected",
+          "sha256": "1bed5a06765313f496edbd48533df4fef28a10de40f471f3e17c622768a93c1b"
+        },
+        {
+          "path": "tests/compat/file_metadata.php",
+          "sha256": "a2cab55ec5d300acd0c10f4817fe60b10119dea612cf2bc66cf4d02ad1f5ec87"
+        },
+        {
+          "path": "tests/compat/function_arguments.expected",
+          "sha256": "5c6b537248d8d4dcb619ec6e49c4987d3fb332fe42a8cbb427019ed6f8b83d0d"
+        },
+        {
+          "path": "tests/compat/function_arguments.php",
+          "sha256": "7534dd2caff3507b5d436324cad6c0c92d235f136d3dee7975783642e1a5eacb"
+        },
+        {
+          "path": "tests/compat/goto.expected",
+          "sha256": "628dcc5c0c4cb469288dba5b166dc1f95fc519514881467ffbf5e6f8fe5b8ece"
+        },
+        {
+          "path": "tests/compat/goto.php",
+          "sha256": "3694bacfe19b381e1eac3b6d884c2ae2b649baeb41cf50ed11b14388044b158d"
+        },
+        {
+          "path": "tests/compat/json_regex.expected",
+          "sha256": "bd98f16073785acaf9f6bc6377e13f32e410a37312e3a2329b8173808286d653"
+        },
+        {
+          "path": "tests/compat/json_regex.php",
+          "sha256": "3e6ad978a212a7ccca131a43d746d710e82d71e562f398a38710ebda15515241"
+        },
+        {
+          "path": "tests/compat/language_contracts.expected",
+          "sha256": "b08ae712ff8986db2f780645db53aff3497ead8db52849a918d639d2afa3924a"
+        },
+        {
+          "path": "tests/compat/language_contracts.php",
+          "sha256": "609ae7452d93c2ea16080d61c9e29a0cb91090f7c886b12707ee5f501c6ddeb9"
+        },
+        {
+          "path": "tests/compat/namespace_class_resolution.expected",
+          "sha256": "639e953338cd0c84b73e81c776be707e0ccd439a791225cd70f29a297bc2effd"
+        },
+        {
+          "path": "tests/compat/namespace_class_resolution.php",
+          "sha256": "78557ecc438e2d4f119513b70edb8baed006f53226d9e0404a9f58cbf8b16050"
+        },
+        {
+          "path": "tests/compat/nested_generators.expected",
+          "sha256": "24556cc5656b27c587df5dd38ce4b4b2f6c79c63f78eee46049d8b5661d62817"
+        },
+        {
+          "path": "tests/compat/nested_generators.php",
+          "sha256": "fe739cab29b97bedf818e05003e006a8ec3abbf232d2e0eb31c602a6e2f20a06"
+        },
+        {
+          "path": "tests/compat/numeric_literals.expected",
+          "sha256": "87574b7600928709f8ce0dda5063122e963ab5a7d319b7b44f9b5c1b45c922ba"
+        },
+        {
+          "path": "tests/compat/numeric_literals.php",
+          "sha256": "1a70a5c6d48dce53fa79b64e0419ce5c6ddfbd992c5c1d9f497d762fc68f73e9"
+        },
+        {
+          "path": "tests/compat/object_storage.expected",
+          "sha256": "4bff02fa98a320ab777ded58f77f31140e5c86314534108d6e8fa3b962fdeecd"
+        },
+        {
+          "path": "tests/compat/object_storage.php",
+          "sha256": "f1bcb01855332a2da3491a177b266b27f08c520b438c43eaeae0fcdb7df4ac7f"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.expected",
+          "sha256": "0a9630dc2428d477302d87cbef2430a867a2deac5999f3d437b7808de2af7cc2"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.php",
+          "sha256": "190e7a0eecbe3f51f59d27bd8662c2ab8fe9c4e3772ea51f504dee133676c54e"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.requires",
+          "sha256": "5642f9ddef2d7a713b996eb6078e789e1a81c7cde3ebee73b83edb0229fc6051"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite.expected",
+          "sha256": "eeb9009c0acbd0accdd7835c5dbb783cf6415233afa20c18f25c49c7b9e7c0b9"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite.php",
+          "sha256": "66a950ec51cd0c69e1c2f424a2a5b08527a46257a04820102aa603e0498639fc"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite_callbacks.expected",
+          "sha256": "48be6aa5b50d3ff23d905264d07fd18f3afb3eca0bddbcfc25d9fd0e37cab81f"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite_callbacks.php",
+          "sha256": "cc277f6662d61c637e35d4331c4d675ad1d272bcf4c27699acb03a9641f05038"
+        },
+        {
+          "path": "tests/compat/promoted_property_metadata.expected",
+          "sha256": "354c28c5baee50deb40131225e2a714d4a4209d2fca40359d4faf66c278f563b"
+        },
+        {
+          "path": "tests/compat/promoted_property_metadata.php",
+          "sha256": "c7d046dbcc1272fb956e168672095042c7b9ecddd7d0a5e6104e40f104a7cf1b"
+        },
+        {
+          "path": "tests/compat/recursive_array_iterator.expected",
+          "sha256": "c4e9427d817c9f55ec5629b80572396628d79e714f74fb9a9f30fcc2764e90e9"
+        },
+        {
+          "path": "tests/compat/recursive_array_iterator.php",
+          "sha256": "1919aa2c0f85ca2e7eaf27ffdb4167c54515fcf89ab95aec00b51baa4226bc9a"
+        },
+        {
+          "path": "tests/compat/reference_assignment_precedence.expected",
+          "sha256": "f3374d5941b22c90763b6b3dc9f2b838cfdd67a1e167038c92259a30ae6f75bb"
+        },
+        {
+          "path": "tests/compat/reference_assignment_precedence.php",
+          "sha256": "c16bd5add63ad6c2a1ae3d11fd71d0a099138e9e72e1ac7b2c0af037439ac9bb"
+        },
+        {
+          "path": "tests/compat/reflection_parameter_owners.expected",
+          "sha256": "12de00410a1757f175bc27fd6c19e9dff622621b0958b585b13fb96db96e61d4"
+        },
+        {
+          "path": "tests/compat/reflection_parameter_owners.php",
+          "sha256": "97cbd07a65725d31d0bcc6fe742d64ef2dbadcf49d1139969b3b1419ced235a5"
+        },
+        {
+          "path": "tests/compat/regex_octal.expected",
+          "sha256": "d2fec0610e0492b6473b04a85feceeab17468194f7fffe0bd27856d37b2aed4b"
+        },
+        {
+          "path": "tests/compat/regex_octal.php",
+          "sha256": "70ba01b40ef42ad18ce0d0e41ceb9b64b6c2a403497a0ccb94a27984326b5d9f"
+        },
+        {
+          "path": "tests/compat/regex_punctuation.expected",
+          "sha256": "95cd3fb66e5401fa23e20cb80ad4213048142ddad2f93174f59d3e8dfaf12b02"
+        },
+        {
+          "path": "tests/compat/regex_punctuation.php",
+          "sha256": "5e3cefb763df2a1a46902d74c99163621610dde9bb7a543c9623275ed2a49711"
+        },
+        {
+          "path": "tests/compat/regex_subroutines.expected",
+          "sha256": "0fee7cdb61ead6e9bd9d0a24bb0deaed970e38b495e6d7e67742e8f6134542a8"
+        },
+        {
+          "path": "tests/compat/regex_subroutines.php",
+          "sha256": "d33bfb6dd5d35025d1489d99a988cc7a60a069ad5f7d3a29d6ab07e9fff8c51d"
+        },
+        {
+          "path": "tests/compat/returned_references.expected",
+          "sha256": "5821ca41b350a41db5bbd9601322877967763b898033f4745dffcae723d34ef3"
+        },
+        {
+          "path": "tests/compat/returned_references.php",
+          "sha256": "cbddaf7be0e382f8150a1a3dd0bb836732aa9fd3a1e3d78fe20a1aa012811bde"
+        },
+        {
+          "path": "tests/compat/review_contracts.expected",
+          "sha256": "932a8d144a839f1ccb92b0fec65f824fccaf53eee3c78a0ef0883e4ece5053b4"
+        },
+        {
+          "path": "tests/compat/review_contracts.php",
+          "sha256": "1aca812b4e83416bf4ad78a1e945c259bdd49273c328ad2303307a5766d604b2"
+        },
+        {
+          "path": "tests/compat/session_shutdown.expected",
+          "sha256": "3fe9ee6fbbf30b4775e84858a2d65c51c3083726664d1743853ab31ef0622b91"
+        },
+        {
+          "path": "tests/compat/session_shutdown.php",
+          "sha256": "4963e345460ed8c566d8a9851ee17029049b71f4c90573a6509c1d77fdf07d8a"
+        },
+        {
+          "path": "tests/compat/spl_lists.expected",
+          "sha256": "94a3fb13b3dd0fb9ba6279f1f240711c705c5f26e0667cddf6fea945ac9e3073"
+        },
+        {
+          "path": "tests/compat/spl_lists.php",
+          "sha256": "a57b58d5fb90494834769a8d49daa3aab5391aa0480afa7ec76790eef3cbc52d"
+        },
+        {
+          "path": "tests/compat/stream_open_contract.expected",
+          "sha256": "70551b0e4d60007309ec174964679cadb782bdfa99f492a532524a235f09ebf9"
+        },
+        {
+          "path": "tests/compat/stream_open_contract.php",
+          "sha256": "70471b8a1bca6a58bb58dbf11d6e8efc6e54a281f447643691f2844a23fb00b3"
+        },
+        {
+          "path": "tests/compat/stream_wrapper_operations.expected",
+          "sha256": "e369399058b46b4cb9ef6e0fb2766ffe36d5f859d734bcd3e4407da5a2a944bb"
+        },
+        {
+          "path": "tests/compat/stream_wrapper_operations.php",
+          "sha256": "c5cba008ab968d55248d31bf5a570f0dde4613c0200865cc82f7aa4b723b2149"
+        },
+        {
+          "path": "tests/compat/strings.expected",
+          "sha256": "85baa20e49877d6eaed84bef6067e1b07e5be0ecf43822eea435e6b2615dc071"
+        },
+        {
+          "path": "tests/compat/strings.php",
+          "sha256": "6e0b4d9c1ff280de0e6aee1e0e201f8d86b64dbc199a6e13bf7f3c4fd727fbe9"
+        },
+        {
+          "path": "tests/compat/tokenizer.expected",
+          "sha256": "10a8f6c58602c9542cbfa48ca8a4ddda36e6138ac4d7b37234af59fc18c3df6c"
+        },
+        {
+          "path": "tests/compat/tokenizer.php",
+          "sha256": "78075436addf353915b49fb61c1f682adc9a3ad93c3bfab0f1e5ae067c4d3212"
+        },
+        {
+          "path": "tests/compat/trait_property_context.expected",
+          "sha256": "a02829505d5264ab41b6054a335d52d29b9575daeab0ef16b0de808fefdb24b0"
+        },
+        {
+          "path": "tests/compat/trait_property_context.php",
+          "sha256": "bc055cf9a609c4557a2ad0902bc85f6dbb151067e6cdd147a951e4b6295e2264"
+        },
+        {
+          "path": "tests/compat/trait_requirements.expected",
+          "sha256": "515a46d51ebec355aa3a7174045640a6bf3a12f7eba2631f963c8f1c1e6403b8"
+        },
+        {
+          "path": "tests/compat/trait_requirements.php",
+          "sha256": "118dd0a3ef09d7a276808d8f9c3e9872a0d10759664de2d1c75ee8b0ba442cb9"
+        },
+        {
+          "path": "tests/compat/unpacked_references.expected",
+          "sha256": "5b5e89288b23e62a03382f9241cc11cf94c3c30c424c37ab3b4d1292474ca8c6"
+        },
+        {
+          "path": "tests/compat/unpacked_references.php",
+          "sha256": "7f707208903c41a5c8c27ea55a1055901c77776240707d978b4a3085e93ccbbd"
+        },
+        {
+          "path": "tests/compat/weak_containers.expected",
+          "sha256": "4c74fb0c84119a34bda9a0694177523b3b8e2d4e706b0dbfcd8c19826c0bc01e"
+        },
+        {
+          "path": "tests/compat/weak_containers.php",
+          "sha256": "cce6d489ebb764d79fd64b6c67d314810a422263ae69c488d783c0c552c934a7"
+        }
+      ]
+    },
+    {
+      "snapshot": 2,
+      "scope": "Local signed release bundle",
+      "inputs": [
+        {
+          "path": "Cargo.lock",
+          "sha256": "8470966cbfd65b8e0eb8d9e113995ded718218e10ca7ddfb6013a6653f381c67"
+        },
+        {
+          "path": "Cargo.toml",
+          "sha256": "09ffb8fce4dedd834e13254197c164ef072875c393adaec625d5a10010c4f146"
+        },
+        {
+          "path": "crates/phc-cli/Cargo.toml",
+          "sha256": "2372b32e18beaca53c24ac71f54c56ba175c5ac70258cb80c134d93781a4a44f"
+        },
+        {
+          "path": "crates/phc-cli/src/check.rs",
+          "sha256": "3b7505c155a7037d83ed700282d15fd22a712fb1207c23e1f666c130a5504679"
+        },
+        {
+          "path": "crates/phc-cli/src/compat.rs",
+          "sha256": "394c3bd7bb2b67c453d671b2766d8b59374d50fad83bcea56aca1ea6d3669ff2"
+        },
+        {
+          "path": "crates/phc-cli/src/main.rs",
+          "sha256": "b5db93823c6b254514e673c6c1b40133ca9486e43777813729a31bbfbe700c1e"
+        },
+        {
+          "path": "crates/phc-cli/tests/cli.rs",
+          "sha256": "e69d23c3de4cdba63738bb40fe4549229bdebe3724c441d781998f0a547498a1"
+        },
+        {
+          "path": "crates/phc-ext/Cargo.toml",
+          "sha256": "a3fb454af8fb0ee498cc38c03bc8d50d371d36f2f68ebf0437f99c884a65e18d"
+        },
+        {
+          "path": "crates/phc-ext/src/arrays.rs",
+          "sha256": "18cdd8c4e3268bdc057171475111f44b1aec0e837f3f5cd2ea4d3a3aa292fd99"
+        },
+        {
+          "path": "crates/phc-ext/src/constants.rs",
+          "sha256": "5162f9c35e09ce0fb241dd78b6db6c466dc7bea6529d8ffb6eef6844efbac7c3"
+        },
+        {
+          "path": "crates/phc-ext/src/crypto.rs",
+          "sha256": "d4f8c2c605ad8411b83b4f8945c5ac96c462c7d812460ac7308bd6b5fda13a7b"
+        },
+        {
+          "path": "crates/phc-ext/src/date.rs",
+          "sha256": "01a80d0dd2063a05e977925575862b2ec85f3cfa486bf821017644d05d6f3ab6"
+        },
+        {
+          "path": "crates/phc-ext/src/fs.rs",
+          "sha256": "080a61b669108d78583b87098edfcceed6935913fa94ac93494a07e3f455c4b1"
+        },
+        {
+          "path": "crates/phc-ext/src/gd.rs",
+          "sha256": "164b5acb1c6ee1ba32ff8e86aaf173d3d7934729b3bd304d4e6c8b21bc11444e"
+        },
+        {
+          "path": "crates/phc-ext/src/http.rs",
+          "sha256": "4a37800d7103040cb25605f8fd2eded4be3ced93bc88f5a0e4c78086be16f3dd"
+        },
+        {
+          "path": "crates/phc-ext/src/json.rs",
+          "sha256": "1fe948dcfea90baffac2a449744a6863dc2440c1441aa2d8d6db232458ec9fa5"
+        },
+        {
+          "path": "crates/phc-ext/src/lib.rs",
+          "sha256": "aed09f63a5845f21837ea3281cb4ba25aec84f042328b63e0fc5a6f224989e0b"
+        },
+        {
+          "path": "crates/phc-ext/src/math.rs",
+          "sha256": "1f236aefe1fd2b109c6704d63ba0104bd7bcb0a80d726a5cd568b86776fccd2c"
+        },
+        {
+          "path": "crates/phc-ext/src/net.rs",
+          "sha256": "4f9ea4ac33e8ef2ee7d8094acd90ce3e75a9c7f2764525bb65d5d8474c777cae"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo.rs",
+          "sha256": "ea68d45cbf8cb3f06e66f95b65fc0cf1f8d0afc29520ed6e1204260a859eb2e6"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo_driver.rs",
+          "sha256": "676673bea4dc9f27b674d117b1280bac0af6848b7aa49a4bbe4083874817a89c"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo_sqlite.rs",
+          "sha256": "f2d44878e011b42f53d42eca9604017a137159509594f457a87e08612ddf3661"
+        },
+        {
+          "path": "crates/phc-ext/src/regex.rs",
+          "sha256": "12d362cee93ef045e743f05dd50165fd0476178675eae98b756a76aa53f0a12c"
+        },
+        {
+          "path": "crates/phc-ext/src/serialize.rs",
+          "sha256": "0b47f5d4c9042f515eda23c394aa593d07330894819e17071a74f4e6faa99f5c"
+        },
+        {
+          "path": "crates/phc-ext/src/session.rs",
+          "sha256": "ba581656130301128e070ff37bb4acc2ccbdd5ad6ae0a0b39a5bcf1c2daa300f"
+        },
+        {
+          "path": "crates/phc-ext/src/spl.rs",
+          "sha256": "5de95a3107b246a74a6a7543706ff7c2003cd9a8c527eff1713e206bf6b3b8ae"
+        },
+        {
+          "path": "crates/phc-ext/src/spl_list.rs",
+          "sha256": "a18047da5d9ce360a6f0a3432974eeabdc71095a854901b8505185d140f6037f"
+        },
+        {
+          "path": "crates/phc-ext/src/strings.rs",
+          "sha256": "00eba7c307fe3885148a9f5301264d63f26e2d1ff9bc4a8737b2c9c0d4024187"
+        },
+        {
+          "path": "crates/phc-ext/src/tests.rs",
+          "sha256": "d229971ba939c3da13360fd304ab4c7c0f13f17beb0af38e1c40b69b19f89437"
+        },
+        {
+          "path": "crates/phc-ext/src/tokenizer.rs",
+          "sha256": "93eecee36e0d810d2318623869b1cfcf309f197c1f9b028ef8e78921391d6b24"
+        },
+        {
+          "path": "crates/phc-ext/src/verification.rs",
+          "sha256": "56274b4a5eb2cce3cbca84b5c9b5645da8d940a8f966055763b2b74cfb595402"
+        },
+        {
+          "path": "crates/phc-ext/src/xml.rs",
+          "sha256": "db53135b674a11f4ad9910f929c9ba4df72348db5b0d6a4e69157bcd91c5ecb7"
+        },
+        {
+          "path": "crates/phc-ext/src/yaml.rs",
+          "sha256": "c53e4a2ac9a0327e1129297acd0c40c96fbdd4580994540b05b3d0e9e2e16734"
+        },
+        {
+          "path": "crates/phc-ext/src/zlib.rs",
+          "sha256": "a31e7a607e9c91872b58ed9f93782f3799f421245b4a27629848f0da49211a97"
+        },
+        {
+          "path": "crates/phc-ext/tests/security.rs",
+          "sha256": "bc84f3f12e60ee3e3e878992bb8dfcb85574cd0b5a236ecad2d670afc202acc7"
+        },
+        {
+          "path": "crates/phc-server/Cargo.toml",
+          "sha256": "d8f5dbbeac71c571feabf67b08ba659ca4d4b28c58b02fa48dccc1d86f02a7d6"
+        },
+        {
+          "path": "crates/phc-server/src/app.rs",
+          "sha256": "f49e7d903bf3f61e177166050c0752d9638f0015bdd27bde73c140a6a6a0dadc"
+        },
+        {
+          "path": "crates/phc-server/src/config.rs",
+          "sha256": "77d9cc5a6423cb7c81b7e1c14877eb194ee5a8e9dd360ed6ffcde9b7083af884"
+        },
+        {
+          "path": "crates/phc-server/src/engine.rs",
+          "sha256": "1a923a9d883415186aa9cf855fa99cb79ca7374e59bdcb34caee6e2194c77177"
+        },
+        {
+          "path": "crates/phc-server/src/fastcgi.rs",
+          "sha256": "26e38aefa78e38cc0c785b2322970ce40f5f0717ed73fc8eba2ffa970e01542d"
+        },
+        {
+          "path": "crates/phc-server/src/http.rs",
+          "sha256": "d417aa699436babe2faf5399e928519303bd2611ed7bb019e8f40e2cd28af750"
+        },
+        {
+          "path": "crates/phc-server/src/lib.rs",
+          "sha256": "73319305b9bbc62120401b6d5877dc2f8e022c2afe47668576f43bebffb0015c"
+        },
+        {
+          "path": "crates/phc-server/src/metrics.rs",
+          "sha256": "1ae9040bb766180ecfef6cbc9467b8fa1e1f4c942813f0f6fad19011d42ec57e"
+        },
+        {
+          "path": "crates/phc-server/src/pool.rs",
+          "sha256": "206116dd67ea1544cc0eff4234327a6ee40101099aa74bfcf2f31f6e4f678a92"
+        },
+        {
+          "path": "crates/phc-server/src/rate_limit.rs",
+          "sha256": "a66d3afc9a73bb3fda4e40e73928d0aa4b685396d1cfe7cff27d2e4281414406"
+        },
+        {
+          "path": "crates/phc-server/src/request.rs",
+          "sha256": "08c2862560aa091d65658e6c6154df51316712e5fc6a168c9527511a53758ece"
+        },
+        {
+          "path": "crates/phc-server/src/router.rs",
+          "sha256": "4a6487326d0038b70940c5c7c2357117eaea38ed0295cb4d5925c92435883981"
+        },
+        {
+          "path": "crates/phc-server/src/static_files.rs",
+          "sha256": "1bfcb818c43997f7e978618e443cfab83d94fe288d22bd9660b61faeef8406c2"
+        },
+        {
+          "path": "crates/phc-server/tests/e2e.rs",
+          "sha256": "60d641025a0b1f7f7b675bbfd7baa77f64ca67336c3fb10d6301ef24a1916833"
+        },
+        {
+          "path": "crates/phc-server/tests/hardening.rs",
+          "sha256": "1f19d70b5d7c15f74836698d775d5d762acc712c2a3d1c9d5efd6c49901d1236"
+        },
+        {
+          "path": "crates/phc-server/tests/security_fuzz.rs",
+          "sha256": "fb75486cbe74e0c0ae21f6b6f6644e826a3c2a43c89e67ae06711cb44b694909"
+        },
+        {
+          "path": "crates/phc-syntax/Cargo.toml",
+          "sha256": "d717df579dbd7aec75a384727c12f98e0426de1e295e32f8377e276c253105f5"
+        },
+        {
+          "path": "crates/phc-syntax/src/ast.rs",
+          "sha256": "726bac99da17b6749b3e93fafa1b9ddbff0449c1b8631c8fe6b1041cbc5b3cc7"
+        },
+        {
+          "path": "crates/phc-syntax/src/lexer.rs",
+          "sha256": "3b6a439cd1536918d4161cf998dff51eacd50aa7d3bd5f7bf326bb153e28cba5"
+        },
+        {
+          "path": "crates/phc-syntax/src/lib.rs",
+          "sha256": "09731f3ddea6986f836204f0df7d83f175d2ef65a15efba2707c31b40a4d21c8"
+        },
+        {
+          "path": "crates/phc-syntax/src/parser.rs",
+          "sha256": "8aafe9ba2e78f5d9e26a3aa9df471ec134081b1b452a441a56f54c57c1bd51a1"
+        },
+        {
+          "path": "crates/phc-syntax/tests/security_fuzz.rs",
+          "sha256": "d3602e07b55dfdd96931a3368835926964495a36e24dae1dfaa780e3f1949016"
+        },
+        {
+          "path": "crates/phc-value/Cargo.toml",
+          "sha256": "126ae3ad8f20c1c042efdb987796fe1dbaa562ad33d792793a2058f2d50ffa07"
+        },
+        {
+          "path": "crates/phc-value/src/lib.rs",
+          "sha256": "335a4e749362ca03a865117c5030dc1d103ff02686461bf11517d02e437e958d"
+        },
+        {
+          "path": "crates/phc-vm/Cargo.toml",
+          "sha256": "2854cacf2ad75a6efde760a85f9a0be8a404cc7d6302e097f68437ba0c068aca"
+        },
+        {
+          "path": "crates/phc-vm/src/arena.rs",
+          "sha256": "fb6d6c75f690c19267a8b431da3b628f4b5412ffbbcdd7849f3e0637cd6e6abb"
+        },
+        {
+          "path": "crates/phc-vm/src/builtins.rs",
+          "sha256": "e3aced0c69db613c37d17c1ae8c4f3b6f449939fd16d8a18e483a4741b294171"
+        },
+        {
+          "path": "crates/phc-vm/src/call.rs",
+          "sha256": "dbd3bd04829cc7567c61c2f0fab4bde0f86ca7fd26375044b500143cd9e517b4"
+        },
+        {
+          "path": "crates/phc-vm/src/contracts.rs",
+          "sha256": "21d1e4223f864450d2788cd953fc3ea11137ef0a0532f5466e355e568d2bc8f1"
+        },
+        {
+          "path": "crates/phc-vm/src/eval.rs",
+          "sha256": "d0d3c9959a9b6ece6af755fd65189ea633330d54379c040cd1eaadb071df8b6d"
+        },
+        {
+          "path": "crates/phc-vm/src/exec.rs",
+          "sha256": "7974fffcf949e73904bc10c6049d05de90cffbc9bd9d88043151009c72674dd3"
+        },
+        {
+          "path": "crates/phc-vm/src/expr.rs",
+          "sha256": "a9a54e6e29b1b595d7b2c14c0cf4337a2dab88d90306f7c32377ebadcb49c821"
+        },
+        {
+          "path": "crates/phc-vm/src/fiber.rs",
+          "sha256": "6aac1530b3748b39771a12fc86552b968c1dbb37347ae8c63266b518651b4aad"
+        },
+        {
+          "path": "crates/phc-vm/src/filesystem.rs",
+          "sha256": "dd6690fcd68e178c08d743e24cbd90741a6441d1efae10c7c59522378d96bbc0"
+        },
+        {
+          "path": "crates/phc-vm/src/language.rs",
+          "sha256": "212c924266bf859227408c8d54e1c1b3e669bc01c74982dcc2a28ff2738109fa"
+        },
+        {
+          "path": "crates/phc-vm/src/lib.rs",
+          "sha256": "455e20abfbe48c1148def207a214efa18527344aac42dc1c73dfafb6bc167d32"
+        },
+        {
+          "path": "crates/phc-vm/src/ops.rs",
+          "sha256": "9fcf55fe0d3e5b61cc5e1c29b4cb13133c54744257455dad88037433a7c74d33"
+        },
+        {
+          "path": "crates/phc-vm/src/references.rs",
+          "sha256": "d84412defa3ab8cbff6c52e50a559433efe69e0b17a3b2a21a45ec869302841f"
+        },
+        {
+          "path": "crates/phc-vm/src/reflection.rs",
+          "sha256": "6ac7a030735b01d5e7316b9a370a07f42ff869c7fe57dac33424396ea1fefdbe"
+        },
+        {
+          "path": "crates/phc-vm/src/registry.rs",
+          "sha256": "c6e6c3ca422cdc6bf67ab94d6d4fc17b3d774e4bb3980da8633e88aa078acd02"
+        },
+        {
+          "path": "crates/phc-vm/src/sapi.rs",
+          "sha256": "d858349e1922c81dfbd7a1ab208c30311f55439fca652c58ea041b4f1bf9ddda"
+        },
+        {
+          "path": "crates/phc-vm/src/weak.rs",
+          "sha256": "8da7cf8d622365f2dd8de739a6064a9330f18c1146df8796c60ee3133ec947cf"
+        },
+        {
+          "path": "fuzz/Cargo.lock",
+          "sha256": "7072865e1646f07351ab66d06e602ce40508d89fdeb1a5b7682457ac0c85d375"
+        },
+        {
+          "path": "fuzz/Cargo.toml",
+          "sha256": "d8c69b396c4e2a6e17b4edb26224ebb8c754fc60395a565e4cb25caa3517b28c"
+        },
+        {
+          "path": "fuzz/fuzz_targets/fastcgi_params.rs",
+          "sha256": "4d58a3eb5f3d8bfedea4bb64d65077c14dedc08632e514c519b9b187f8c69e3f"
+        },
+        {
+          "path": "fuzz/fuzz_targets/native_inputs.rs",
+          "sha256": "8df5ec4c367e1b99751e6fa2a0ea7806bb25f3499e30caa7889c59a9bc0804ba"
+        },
+        {
+          "path": "fuzz/fuzz_targets/php_parser.rs",
+          "sha256": "faafecfea16895f30919a97497cc136fa907c02b9b5b8d28e1d6365648b921e3"
+        },
+        {
+          "path": "rust-toolchain.toml",
+          "sha256": "980c9752cb40dca3265ce4e3e31de1c369b469c9837be059b806ea93fe76799d"
+        },
+        {
+          "path": "tests/compat/array_access_writes.expected",
+          "sha256": "a3219864d45fdf4d8eb68f8a6847b961589c6bb6f2a757193fc26af56dcc164f"
+        },
+        {
+          "path": "tests/compat/array_access_writes.php",
+          "sha256": "1a04910927e2a1433774622cdea0d22a11e52350aa8966cc0db60a93ac66a06f"
+        },
+        {
+          "path": "tests/compat/array_cursor.expected",
+          "sha256": "a50d06acd5ada0db5f80fb969313972e3d03ff2cc17e213bf49ecb4dad4d5bd4"
+        },
+        {
+          "path": "tests/compat/array_cursor.php",
+          "sha256": "18ae7970a09e4134336a07fdb7ea07327368bd763c37e3401854cd2677d99c40"
+        },
+        {
+          "path": "tests/compat/arrays.expected",
+          "sha256": "6bce1a88eb1c2a4a0b63903e58c56e227d5f4f3ff99a6b517b3c950294f219d1"
+        },
+        {
+          "path": "tests/compat/arrays.php",
+          "sha256": "f0df7ccbfa77f73b322bf8e68068ae93d258a4ac0e592cf54bfe4d1a3d79e9a8"
+        },
+        {
+          "path": "tests/compat/c_string_escapes.expected",
+          "sha256": "bf36cc134070a6db7876780b0c3e7e438c9e24b811e929c69f938b852fcefdfc"
+        },
+        {
+          "path": "tests/compat/c_string_escapes.php",
+          "sha256": "ff6d27e2def93318345214e4d57cc888368c4f6405b4d2f3b89c81e6077d32d1"
+        },
+        {
+          "path": "tests/compat/callable_methods.expected",
+          "sha256": "2acbf269d074f04d19fd45f2b97343faa635e3fed6ac8efaf3dc3042d77b1ffc"
+        },
+        {
+          "path": "tests/compat/callable_methods.php",
+          "sha256": "f01743bd62446c7209e8b0de96ffb2198a5976549752d7b29f5649b13aaea260"
+        },
+        {
+          "path": "tests/compat/custom_session_handler.expected",
+          "sha256": "5d3674b8b569cbcd444b7acaccf108aceeb8a72c000b1ebae51f52cab9ae58f6"
+        },
+        {
+          "path": "tests/compat/custom_session_handler.php",
+          "sha256": "6d975df088d425763cad36be632a05f52b6bebcd836c567892f6a5cc4485d0b9"
+        },
+        {
+          "path": "tests/compat/cycles.expected",
+          "sha256": "951de711403415e754d7f41497290e5ca3741b62781cab770e925cba3987f9be"
+        },
+        {
+          "path": "tests/compat/cycles.php",
+          "sha256": "cdf67ccee7b83154836a5c2e81db97b2ab7891f4417deab049fe29426ec63348"
+        },
+        {
+          "path": "tests/compat/cycles.stderr",
+          "sha256": "857192d0feaffeac09e2d086a90a9fc7aa904228d7a39bd684db773d3ce4abf7"
+        },
+        {
+          "path": "tests/compat/date_constants.expected",
+          "sha256": "29f085ac0c056c783f87169f020f079cf73385c54f6eb00fa3070a13d62a6129"
+        },
+        {
+          "path": "tests/compat/date_constants.php",
+          "sha256": "4a965809fa89ecbeda5e20ad8f406be86c3fa967eb68cc6c3f357ccc2a8671b0"
+        },
+        {
+          "path": "tests/compat/date_misc.expected",
+          "sha256": "236ca636335c8bed2fa822d2303924c5d9435154b68bd56f8b0877b185c814fe"
+        },
+        {
+          "path": "tests/compat/date_misc.php",
+          "sha256": "232eeba1c8542ebfc994475cd0c50eb15b3f9416ac86a252693242321fe6beeb"
+        },
+        {
+          "path": "tests/compat/declared_symbols.expected",
+          "sha256": "ec0698dc8ce751650ca73c8edee0d6907cb1761e9a75ad803e5e1709e1a657fa"
+        },
+        {
+          "path": "tests/compat/declared_symbols.php",
+          "sha256": "8d046d9df0a072981d5a53eae7349b7d982a93c5641d442c97bc1d3dfd118452"
+        },
+        {
+          "path": "tests/compat/defined_class_constants.expected",
+          "sha256": "2ab2343ec23f5d5749b3f27bfcca95f19112c78c6577230e953ec4cbdf7510ee"
+        },
+        {
+          "path": "tests/compat/defined_class_constants.php",
+          "sha256": "a65a974bac6afb46bf673e137ee5be19f723a67739d1b122aa6d69e1d6377c3d"
+        },
+        {
+          "path": "tests/compat/eval.expected",
+          "sha256": "8dd30ea0b5f48c0ec81335684877c3adceeb93f8678f3b8bed77002ccbc427cc"
+        },
+        {
+          "path": "tests/compat/eval.php",
+          "sha256": "0bac16db79626a84eafb525152825202811b658f7db931fd8b2cad9c98b209a4"
+        },
+        {
+          "path": "tests/compat/exception_trace.expected",
+          "sha256": "c64f8c80507e3cf9489bb67c91d4d20a64960b70253b5f164e2aedf618d3f7da"
+        },
+        {
+          "path": "tests/compat/exception_trace.php",
+          "sha256": "0247160416ff33256be97085009a10d92791ce35b7c94e13887670bdcd7beb1a"
+        },
+        {
+          "path": "tests/compat/fibers.expected",
+          "sha256": "bdcd2b5943d8cadbb7bbe96c77f3c61e435c529ea17037a852cf9e8455785ebd"
+        },
+        {
+          "path": "tests/compat/fibers.php",
+          "sha256": "eaa848e3a05abeade3c9984402d6da0584351f1142503193e29ed251b19910a9"
+        },
+        {
+          "path": "tests/compat/file_metadata.expected",
+          "sha256": "1bed5a06765313f496edbd48533df4fef28a10de40f471f3e17c622768a93c1b"
+        },
+        {
+          "path": "tests/compat/file_metadata.php",
+          "sha256": "a2cab55ec5d300acd0c10f4817fe60b10119dea612cf2bc66cf4d02ad1f5ec87"
+        },
+        {
+          "path": "tests/compat/function_arguments.expected",
+          "sha256": "5c6b537248d8d4dcb619ec6e49c4987d3fb332fe42a8cbb427019ed6f8b83d0d"
+        },
+        {
+          "path": "tests/compat/function_arguments.php",
+          "sha256": "7534dd2caff3507b5d436324cad6c0c92d235f136d3dee7975783642e1a5eacb"
+        },
+        {
+          "path": "tests/compat/goto.expected",
+          "sha256": "628dcc5c0c4cb469288dba5b166dc1f95fc519514881467ffbf5e6f8fe5b8ece"
+        },
+        {
+          "path": "tests/compat/goto.php",
+          "sha256": "3694bacfe19b381e1eac3b6d884c2ae2b649baeb41cf50ed11b14388044b158d"
+        },
+        {
+          "path": "tests/compat/json_regex.expected",
+          "sha256": "bd98f16073785acaf9f6bc6377e13f32e410a37312e3a2329b8173808286d653"
+        },
+        {
+          "path": "tests/compat/json_regex.php",
+          "sha256": "3e6ad978a212a7ccca131a43d746d710e82d71e562f398a38710ebda15515241"
+        },
+        {
+          "path": "tests/compat/language_contracts.expected",
+          "sha256": "b08ae712ff8986db2f780645db53aff3497ead8db52849a918d639d2afa3924a"
+        },
+        {
+          "path": "tests/compat/language_contracts.php",
+          "sha256": "609ae7452d93c2ea16080d61c9e29a0cb91090f7c886b12707ee5f501c6ddeb9"
+        },
+        {
+          "path": "tests/compat/namespace_class_resolution.expected",
+          "sha256": "639e953338cd0c84b73e81c776be707e0ccd439a791225cd70f29a297bc2effd"
+        },
+        {
+          "path": "tests/compat/namespace_class_resolution.php",
+          "sha256": "78557ecc438e2d4f119513b70edb8baed006f53226d9e0404a9f58cbf8b16050"
+        },
+        {
+          "path": "tests/compat/nested_generators.expected",
+          "sha256": "24556cc5656b27c587df5dd38ce4b4b2f6c79c63f78eee46049d8b5661d62817"
+        },
+        {
+          "path": "tests/compat/nested_generators.php",
+          "sha256": "fe739cab29b97bedf818e05003e006a8ec3abbf232d2e0eb31c602a6e2f20a06"
+        },
+        {
+          "path": "tests/compat/numeric_literals.expected",
+          "sha256": "87574b7600928709f8ce0dda5063122e963ab5a7d319b7b44f9b5c1b45c922ba"
+        },
+        {
+          "path": "tests/compat/numeric_literals.php",
+          "sha256": "1a70a5c6d48dce53fa79b64e0419ce5c6ddfbd992c5c1d9f497d762fc68f73e9"
+        },
+        {
+          "path": "tests/compat/object_storage.expected",
+          "sha256": "4bff02fa98a320ab777ded58f77f31140e5c86314534108d6e8fa3b962fdeecd"
+        },
+        {
+          "path": "tests/compat/object_storage.php",
+          "sha256": "f1bcb01855332a2da3491a177b266b27f08c520b438c43eaeae0fcdb7df4ac7f"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.expected",
+          "sha256": "0a9630dc2428d477302d87cbef2430a867a2deac5999f3d437b7808de2af7cc2"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.php",
+          "sha256": "190e7a0eecbe3f51f59d27bd8662c2ab8fe9c4e3772ea51f504dee133676c54e"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.requires",
+          "sha256": "5642f9ddef2d7a713b996eb6078e789e1a81c7cde3ebee73b83edb0229fc6051"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite.expected",
+          "sha256": "eeb9009c0acbd0accdd7835c5dbb783cf6415233afa20c18f25c49c7b9e7c0b9"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite.php",
+          "sha256": "66a950ec51cd0c69e1c2f424a2a5b08527a46257a04820102aa603e0498639fc"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite_callbacks.expected",
+          "sha256": "48be6aa5b50d3ff23d905264d07fd18f3afb3eca0bddbcfc25d9fd0e37cab81f"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite_callbacks.php",
+          "sha256": "cc277f6662d61c637e35d4331c4d675ad1d272bcf4c27699acb03a9641f05038"
+        },
+        {
+          "path": "tests/compat/promoted_property_metadata.expected",
+          "sha256": "354c28c5baee50deb40131225e2a714d4a4209d2fca40359d4faf66c278f563b"
+        },
+        {
+          "path": "tests/compat/promoted_property_metadata.php",
+          "sha256": "c7d046dbcc1272fb956e168672095042c7b9ecddd7d0a5e6104e40f104a7cf1b"
+        },
+        {
+          "path": "tests/compat/recursive_array_iterator.expected",
+          "sha256": "c4e9427d817c9f55ec5629b80572396628d79e714f74fb9a9f30fcc2764e90e9"
+        },
+        {
+          "path": "tests/compat/recursive_array_iterator.php",
+          "sha256": "1919aa2c0f85ca2e7eaf27ffdb4167c54515fcf89ab95aec00b51baa4226bc9a"
+        },
+        {
+          "path": "tests/compat/reference_assignment_precedence.expected",
+          "sha256": "f3374d5941b22c90763b6b3dc9f2b838cfdd67a1e167038c92259a30ae6f75bb"
+        },
+        {
+          "path": "tests/compat/reference_assignment_precedence.php",
+          "sha256": "c16bd5add63ad6c2a1ae3d11fd71d0a099138e9e72e1ac7b2c0af037439ac9bb"
+        },
+        {
+          "path": "tests/compat/reflection_parameter_owners.expected",
+          "sha256": "12de00410a1757f175bc27fd6c19e9dff622621b0958b585b13fb96db96e61d4"
+        },
+        {
+          "path": "tests/compat/reflection_parameter_owners.php",
+          "sha256": "97cbd07a65725d31d0bcc6fe742d64ef2dbadcf49d1139969b3b1419ced235a5"
+        },
+        {
+          "path": "tests/compat/regex_octal.expected",
+          "sha256": "d2fec0610e0492b6473b04a85feceeab17468194f7fffe0bd27856d37b2aed4b"
+        },
+        {
+          "path": "tests/compat/regex_octal.php",
+          "sha256": "70ba01b40ef42ad18ce0d0e41ceb9b64b6c2a403497a0ccb94a27984326b5d9f"
+        },
+        {
+          "path": "tests/compat/regex_punctuation.expected",
+          "sha256": "95cd3fb66e5401fa23e20cb80ad4213048142ddad2f93174f59d3e8dfaf12b02"
+        },
+        {
+          "path": "tests/compat/regex_punctuation.php",
+          "sha256": "5e3cefb763df2a1a46902d74c99163621610dde9bb7a543c9623275ed2a49711"
+        },
+        {
+          "path": "tests/compat/regex_subroutines.expected",
+          "sha256": "0fee7cdb61ead6e9bd9d0a24bb0deaed970e38b495e6d7e67742e8f6134542a8"
+        },
+        {
+          "path": "tests/compat/regex_subroutines.php",
+          "sha256": "d33bfb6dd5d35025d1489d99a988cc7a60a069ad5f7d3a29d6ab07e9fff8c51d"
+        },
+        {
+          "path": "tests/compat/returned_references.expected",
+          "sha256": "5821ca41b350a41db5bbd9601322877967763b898033f4745dffcae723d34ef3"
+        },
+        {
+          "path": "tests/compat/returned_references.php",
+          "sha256": "cbddaf7be0e382f8150a1a3dd0bb836732aa9fd3a1e3d78fe20a1aa012811bde"
+        },
+        {
+          "path": "tests/compat/review_contracts.expected",
+          "sha256": "932a8d144a839f1ccb92b0fec65f824fccaf53eee3c78a0ef0883e4ece5053b4"
+        },
+        {
+          "path": "tests/compat/review_contracts.php",
+          "sha256": "1aca812b4e83416bf4ad78a1e945c259bdd49273c328ad2303307a5766d604b2"
+        },
+        {
+          "path": "tests/compat/session_shutdown.expected",
+          "sha256": "3fe9ee6fbbf30b4775e84858a2d65c51c3083726664d1743853ab31ef0622b91"
+        },
+        {
+          "path": "tests/compat/session_shutdown.php",
+          "sha256": "4963e345460ed8c566d8a9851ee17029049b71f4c90573a6509c1d77fdf07d8a"
+        },
+        {
+          "path": "tests/compat/spl_lists.expected",
+          "sha256": "94a3fb13b3dd0fb9ba6279f1f240711c705c5f26e0667cddf6fea945ac9e3073"
+        },
+        {
+          "path": "tests/compat/spl_lists.php",
+          "sha256": "a57b58d5fb90494834769a8d49daa3aab5391aa0480afa7ec76790eef3cbc52d"
+        },
+        {
+          "path": "tests/compat/stream_open_contract.expected",
+          "sha256": "70551b0e4d60007309ec174964679cadb782bdfa99f492a532524a235f09ebf9"
+        },
+        {
+          "path": "tests/compat/stream_open_contract.php",
+          "sha256": "70471b8a1bca6a58bb58dbf11d6e8efc6e54a281f447643691f2844a23fb00b3"
+        },
+        {
+          "path": "tests/compat/stream_wrapper_operations.expected",
+          "sha256": "e369399058b46b4cb9ef6e0fb2766ffe36d5f859d734bcd3e4407da5a2a944bb"
+        },
+        {
+          "path": "tests/compat/stream_wrapper_operations.php",
+          "sha256": "c5cba008ab968d55248d31bf5a570f0dde4613c0200865cc82f7aa4b723b2149"
+        },
+        {
+          "path": "tests/compat/strings.expected",
+          "sha256": "85baa20e49877d6eaed84bef6067e1b07e5be0ecf43822eea435e6b2615dc071"
+        },
+        {
+          "path": "tests/compat/strings.php",
+          "sha256": "6e0b4d9c1ff280de0e6aee1e0e201f8d86b64dbc199a6e13bf7f3c4fd727fbe9"
+        },
+        {
+          "path": "tests/compat/tokenizer.expected",
+          "sha256": "10a8f6c58602c9542cbfa48ca8a4ddda36e6138ac4d7b37234af59fc18c3df6c"
+        },
+        {
+          "path": "tests/compat/tokenizer.php",
+          "sha256": "78075436addf353915b49fb61c1f682adc9a3ad93c3bfab0f1e5ae067c4d3212"
+        },
+        {
+          "path": "tests/compat/trait_property_context.expected",
+          "sha256": "a02829505d5264ab41b6054a335d52d29b9575daeab0ef16b0de808fefdb24b0"
+        },
+        {
+          "path": "tests/compat/trait_property_context.php",
+          "sha256": "bc055cf9a609c4557a2ad0902bc85f6dbb151067e6cdd147a951e4b6295e2264"
+        },
+        {
+          "path": "tests/compat/trait_requirements.expected",
+          "sha256": "515a46d51ebec355aa3a7174045640a6bf3a12f7eba2631f963c8f1c1e6403b8"
+        },
+        {
+          "path": "tests/compat/trait_requirements.php",
+          "sha256": "118dd0a3ef09d7a276808d8f9c3e9872a0d10759664de2d1c75ee8b0ba442cb9"
+        },
+        {
+          "path": "tests/compat/unpacked_references.expected",
+          "sha256": "5b5e89288b23e62a03382f9241cc11cf94c3c30c424c37ab3b4d1292474ca8c6"
+        },
+        {
+          "path": "tests/compat/unpacked_references.php",
+          "sha256": "7f707208903c41a5c8c27ea55a1055901c77776240707d978b4a3085e93ccbbd"
+        },
+        {
+          "path": "tests/compat/weak_containers.expected",
+          "sha256": "4c74fb0c84119a34bda9a0694177523b3b8e2d4e706b0dbfcd8c19826c0bc01e"
+        },
+        {
+          "path": "tests/compat/weak_containers.php",
+          "sha256": "cce6d489ebb764d79fd64b6c67d314810a422263ae69c488d783c0c552c934a7"
+        }
+      ]
+    },
+    {
+      "snapshot": 3,
+      "scope": "Coherent workspace, lint and prerequisite checks",
+      "inputs": [
+        {
+          "path": "Cargo.lock",
+          "sha256": "8470966cbfd65b8e0eb8d9e113995ded718218e10ca7ddfb6013a6653f381c67"
+        },
+        {
+          "path": "Cargo.toml",
+          "sha256": "09ffb8fce4dedd834e13254197c164ef072875c393adaec625d5a10010c4f146"
+        },
+        {
+          "path": "crates/phc-cli/Cargo.toml",
+          "sha256": "2372b32e18beaca53c24ac71f54c56ba175c5ac70258cb80c134d93781a4a44f"
+        },
+        {
+          "path": "crates/phc-cli/src/check.rs",
+          "sha256": "3b7505c155a7037d83ed700282d15fd22a712fb1207c23e1f666c130a5504679"
+        },
+        {
+          "path": "crates/phc-cli/src/compat.rs",
+          "sha256": "394c3bd7bb2b67c453d671b2766d8b59374d50fad83bcea56aca1ea6d3669ff2"
+        },
+        {
+          "path": "crates/phc-cli/src/main.rs",
+          "sha256": "b5db93823c6b254514e673c6c1b40133ca9486e43777813729a31bbfbe700c1e"
+        },
+        {
+          "path": "crates/phc-cli/tests/cli.rs",
+          "sha256": "e69d23c3de4cdba63738bb40fe4549229bdebe3724c441d781998f0a547498a1"
+        },
+        {
+          "path": "crates/phc-ext/Cargo.toml",
+          "sha256": "a3fb454af8fb0ee498cc38c03bc8d50d371d36f2f68ebf0437f99c884a65e18d"
+        },
+        {
+          "path": "crates/phc-ext/src/arrays.rs",
+          "sha256": "18cdd8c4e3268bdc057171475111f44b1aec0e837f3f5cd2ea4d3a3aa292fd99"
+        },
+        {
+          "path": "crates/phc-ext/src/constants.rs",
+          "sha256": "5162f9c35e09ce0fb241dd78b6db6c466dc7bea6529d8ffb6eef6844efbac7c3"
+        },
+        {
+          "path": "crates/phc-ext/src/crypto.rs",
+          "sha256": "d4f8c2c605ad8411b83b4f8945c5ac96c462c7d812460ac7308bd6b5fda13a7b"
+        },
+        {
+          "path": "crates/phc-ext/src/date.rs",
+          "sha256": "01a80d0dd2063a05e977925575862b2ec85f3cfa486bf821017644d05d6f3ab6"
+        },
+        {
+          "path": "crates/phc-ext/src/fs.rs",
+          "sha256": "080a61b669108d78583b87098edfcceed6935913fa94ac93494a07e3f455c4b1"
+        },
+        {
+          "path": "crates/phc-ext/src/gd.rs",
+          "sha256": "164b5acb1c6ee1ba32ff8e86aaf173d3d7934729b3bd304d4e6c8b21bc11444e"
+        },
+        {
+          "path": "crates/phc-ext/src/http.rs",
+          "sha256": "b193892eadb11d77ef9e7b8cee5f963b88367c84bce1756e5de9210941250492"
+        },
+        {
+          "path": "crates/phc-ext/src/json.rs",
+          "sha256": "1fe948dcfea90baffac2a449744a6863dc2440c1441aa2d8d6db232458ec9fa5"
+        },
+        {
+          "path": "crates/phc-ext/src/lib.rs",
+          "sha256": "fe9d3e8fd393bf4b766aeb2389e72d76ae1b8fc719793f21442c1a5eddaf9146"
+        },
+        {
+          "path": "crates/phc-ext/src/math.rs",
+          "sha256": "1f236aefe1fd2b109c6704d63ba0104bd7bcb0a80d726a5cd568b86776fccd2c"
+        },
+        {
+          "path": "crates/phc-ext/src/net.rs",
+          "sha256": "4f9ea4ac33e8ef2ee7d8094acd90ce3e75a9c7f2764525bb65d5d8474c777cae"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo.rs",
+          "sha256": "ea68d45cbf8cb3f06e66f95b65fc0cf1f8d0afc29520ed6e1204260a859eb2e6"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo_driver.rs",
+          "sha256": "676673bea4dc9f27b674d117b1280bac0af6848b7aa49a4bbe4083874817a89c"
+        },
+        {
+          "path": "crates/phc-ext/src/pdo_sqlite.rs",
+          "sha256": "f2d44878e011b42f53d42eca9604017a137159509594f457a87e08612ddf3661"
+        },
+        {
+          "path": "crates/phc-ext/src/regex.rs",
+          "sha256": "12d362cee93ef045e743f05dd50165fd0476178675eae98b756a76aa53f0a12c"
+        },
+        {
+          "path": "crates/phc-ext/src/serialize.rs",
+          "sha256": "0b47f5d4c9042f515eda23c394aa593d07330894819e17071a74f4e6faa99f5c"
+        },
+        {
+          "path": "crates/phc-ext/src/session.rs",
+          "sha256": "9057e07d36eeb02d0bfdc78bdb9511e9bd6df57fc3393e2c1c083aa94ac354ad"
+        },
+        {
+          "path": "crates/phc-ext/src/spl.rs",
+          "sha256": "800152d3fb1d636675dd1790d19a255dcaca1f62a3b06ff01e075be07e66a934"
+        },
+        {
+          "path": "crates/phc-ext/src/spl_list.rs",
+          "sha256": "a18047da5d9ce360a6f0a3432974eeabdc71095a854901b8505185d140f6037f"
+        },
+        {
+          "path": "crates/phc-ext/src/strings.rs",
+          "sha256": "00eba7c307fe3885148a9f5301264d63f26e2d1ff9bc4a8737b2c9c0d4024187"
+        },
+        {
+          "path": "crates/phc-ext/src/tests.rs",
+          "sha256": "597e359a59db80b325de6f81ab506b41e04d5cfebdca962b7d651a0eb0b5c15f"
+        },
+        {
+          "path": "crates/phc-ext/src/tokenizer.rs",
+          "sha256": "93eecee36e0d810d2318623869b1cfcf309f197c1f9b028ef8e78921391d6b24"
+        },
+        {
+          "path": "crates/phc-ext/src/verification.rs",
+          "sha256": "56274b4a5eb2cce3cbca84b5c9b5645da8d940a8f966055763b2b74cfb595402"
+        },
+        {
+          "path": "crates/phc-ext/src/xml.rs",
+          "sha256": "db53135b674a11f4ad9910f929c9ba4df72348db5b0d6a4e69157bcd91c5ecb7"
+        },
+        {
+          "path": "crates/phc-ext/src/yaml.rs",
+          "sha256": "c53e4a2ac9a0327e1129297acd0c40c96fbdd4580994540b05b3d0e9e2e16734"
+        },
+        {
+          "path": "crates/phc-ext/src/zlib.rs",
+          "sha256": "a31e7a607e9c91872b58ed9f93782f3799f421245b4a27629848f0da49211a97"
+        },
+        {
+          "path": "crates/phc-ext/tests/security.rs",
+          "sha256": "bc84f3f12e60ee3e3e878992bb8dfcb85574cd0b5a236ecad2d670afc202acc7"
+        },
+        {
+          "path": "crates/phc-server/Cargo.toml",
+          "sha256": "d8f5dbbeac71c571feabf67b08ba659ca4d4b28c58b02fa48dccc1d86f02a7d6"
+        },
+        {
+          "path": "crates/phc-server/src/app.rs",
+          "sha256": "f49e7d903bf3f61e177166050c0752d9638f0015bdd27bde73c140a6a6a0dadc"
+        },
+        {
+          "path": "crates/phc-server/src/config.rs",
+          "sha256": "77d9cc5a6423cb7c81b7e1c14877eb194ee5a8e9dd360ed6ffcde9b7083af884"
+        },
+        {
+          "path": "crates/phc-server/src/engine.rs",
+          "sha256": "1a923a9d883415186aa9cf855fa99cb79ca7374e59bdcb34caee6e2194c77177"
+        },
+        {
+          "path": "crates/phc-server/src/fastcgi.rs",
+          "sha256": "26e38aefa78e38cc0c785b2322970ce40f5f0717ed73fc8eba2ffa970e01542d"
+        },
+        {
+          "path": "crates/phc-server/src/http.rs",
+          "sha256": "d417aa699436babe2faf5399e928519303bd2611ed7bb019e8f40e2cd28af750"
+        },
+        {
+          "path": "crates/phc-server/src/lib.rs",
+          "sha256": "73319305b9bbc62120401b6d5877dc2f8e022c2afe47668576f43bebffb0015c"
+        },
+        {
+          "path": "crates/phc-server/src/metrics.rs",
+          "sha256": "1ae9040bb766180ecfef6cbc9467b8fa1e1f4c942813f0f6fad19011d42ec57e"
+        },
+        {
+          "path": "crates/phc-server/src/pool.rs",
+          "sha256": "206116dd67ea1544cc0eff4234327a6ee40101099aa74bfcf2f31f6e4f678a92"
+        },
+        {
+          "path": "crates/phc-server/src/rate_limit.rs",
+          "sha256": "a66d3afc9a73bb3fda4e40e73928d0aa4b685396d1cfe7cff27d2e4281414406"
+        },
+        {
+          "path": "crates/phc-server/src/request.rs",
+          "sha256": "08c2862560aa091d65658e6c6154df51316712e5fc6a168c9527511a53758ece"
+        },
+        {
+          "path": "crates/phc-server/src/router.rs",
+          "sha256": "4a6487326d0038b70940c5c7c2357117eaea38ed0295cb4d5925c92435883981"
+        },
+        {
+          "path": "crates/phc-server/src/static_files.rs",
+          "sha256": "1bfcb818c43997f7e978618e443cfab83d94fe288d22bd9660b61faeef8406c2"
+        },
+        {
+          "path": "crates/phc-server/tests/e2e.rs",
+          "sha256": "60d641025a0b1f7f7b675bbfd7baa77f64ca67336c3fb10d6301ef24a1916833"
+        },
+        {
+          "path": "crates/phc-server/tests/hardening.rs",
+          "sha256": "1f19d70b5d7c15f74836698d775d5d762acc712c2a3d1c9d5efd6c49901d1236"
+        },
+        {
+          "path": "crates/phc-server/tests/security_fuzz.rs",
+          "sha256": "fb75486cbe74e0c0ae21f6b6f6644e826a3c2a43c89e67ae06711cb44b694909"
+        },
+        {
+          "path": "crates/phc-syntax/Cargo.toml",
+          "sha256": "d717df579dbd7aec75a384727c12f98e0426de1e295e32f8377e276c253105f5"
+        },
+        {
+          "path": "crates/phc-syntax/src/ast.rs",
+          "sha256": "726bac99da17b6749b3e93fafa1b9ddbff0449c1b8631c8fe6b1041cbc5b3cc7"
+        },
+        {
+          "path": "crates/phc-syntax/src/lexer.rs",
+          "sha256": "3b6a439cd1536918d4161cf998dff51eacd50aa7d3bd5f7bf326bb153e28cba5"
+        },
+        {
+          "path": "crates/phc-syntax/src/lib.rs",
+          "sha256": "09731f3ddea6986f836204f0df7d83f175d2ef65a15efba2707c31b40a4d21c8"
+        },
+        {
+          "path": "crates/phc-syntax/src/parser.rs",
+          "sha256": "8aafe9ba2e78f5d9e26a3aa9df471ec134081b1b452a441a56f54c57c1bd51a1"
+        },
+        {
+          "path": "crates/phc-syntax/tests/security_fuzz.rs",
+          "sha256": "d3602e07b55dfdd96931a3368835926964495a36e24dae1dfaa780e3f1949016"
+        },
+        {
+          "path": "crates/phc-value/Cargo.toml",
+          "sha256": "126ae3ad8f20c1c042efdb987796fe1dbaa562ad33d792793a2058f2d50ffa07"
+        },
+        {
+          "path": "crates/phc-value/src/lib.rs",
+          "sha256": "335a4e749362ca03a865117c5030dc1d103ff02686461bf11517d02e437e958d"
+        },
+        {
+          "path": "crates/phc-vm/Cargo.toml",
+          "sha256": "2854cacf2ad75a6efde760a85f9a0be8a404cc7d6302e097f68437ba0c068aca"
+        },
+        {
+          "path": "crates/phc-vm/src/arena.rs",
+          "sha256": "fb6d6c75f690c19267a8b431da3b628f4b5412ffbbcdd7849f3e0637cd6e6abb"
+        },
+        {
+          "path": "crates/phc-vm/src/builtins.rs",
+          "sha256": "e3aced0c69db613c37d17c1ae8c4f3b6f449939fd16d8a18e483a4741b294171"
+        },
+        {
+          "path": "crates/phc-vm/src/call.rs",
+          "sha256": "dbd3bd04829cc7567c61c2f0fab4bde0f86ca7fd26375044b500143cd9e517b4"
+        },
+        {
+          "path": "crates/phc-vm/src/contracts.rs",
+          "sha256": "21d1e4223f864450d2788cd953fc3ea11137ef0a0532f5466e355e568d2bc8f1"
+        },
+        {
+          "path": "crates/phc-vm/src/eval.rs",
+          "sha256": "d0d3c9959a9b6ece6af755fd65189ea633330d54379c040cd1eaadb071df8b6d"
+        },
+        {
+          "path": "crates/phc-vm/src/exec.rs",
+          "sha256": "7974fffcf949e73904bc10c6049d05de90cffbc9bd9d88043151009c72674dd3"
+        },
+        {
+          "path": "crates/phc-vm/src/expr.rs",
+          "sha256": "a9a54e6e29b1b595d7b2c14c0cf4337a2dab88d90306f7c32377ebadcb49c821"
+        },
+        {
+          "path": "crates/phc-vm/src/fiber.rs",
+          "sha256": "6aac1530b3748b39771a12fc86552b968c1dbb37347ae8c63266b518651b4aad"
+        },
+        {
+          "path": "crates/phc-vm/src/filesystem.rs",
+          "sha256": "dd6690fcd68e178c08d743e24cbd90741a6441d1efae10c7c59522378d96bbc0"
+        },
+        {
+          "path": "crates/phc-vm/src/language.rs",
+          "sha256": "212c924266bf859227408c8d54e1c1b3e669bc01c74982dcc2a28ff2738109fa"
+        },
+        {
+          "path": "crates/phc-vm/src/lib.rs",
+          "sha256": "aefec74929c32c32b40fe0f3c6ac8248eca48209c2384b12509bdb07246f15ab"
+        },
+        {
+          "path": "crates/phc-vm/src/ops.rs",
+          "sha256": "9fcf55fe0d3e5b61cc5e1c29b4cb13133c54744257455dad88037433a7c74d33"
+        },
+        {
+          "path": "crates/phc-vm/src/references.rs",
+          "sha256": "d84412defa3ab8cbff6c52e50a559433efe69e0b17a3b2a21a45ec869302841f"
+        },
+        {
+          "path": "crates/phc-vm/src/reflection.rs",
+          "sha256": "32d1bc385f7a87b831370722d3f61fdc5a05ebb672436da693e44114d65f177a"
+        },
+        {
+          "path": "crates/phc-vm/src/registry.rs",
+          "sha256": "c6e6c3ca422cdc6bf67ab94d6d4fc17b3d774e4bb3980da8633e88aa078acd02"
+        },
+        {
+          "path": "crates/phc-vm/src/sapi.rs",
+          "sha256": "d858349e1922c81dfbd7a1ab208c30311f55439fca652c58ea041b4f1bf9ddda"
+        },
+        {
+          "path": "crates/phc-vm/src/weak.rs",
+          "sha256": "8da7cf8d622365f2dd8de739a6064a9330f18c1146df8796c60ee3133ec947cf"
+        },
+        {
+          "path": "fuzz/Cargo.lock",
+          "sha256": "7072865e1646f07351ab66d06e602ce40508d89fdeb1a5b7682457ac0c85d375"
+        },
+        {
+          "path": "fuzz/Cargo.toml",
+          "sha256": "98c152d9e03c1006fb68b099d534f65715396f9bf016977655f26c14467a1d0c"
+        },
+        {
+          "path": "fuzz/fuzz_targets/fastcgi_params.rs",
+          "sha256": "4d58a3eb5f3d8bfedea4bb64d65077c14dedc08632e514c519b9b187f8c69e3f"
+        },
+        {
+          "path": "fuzz/fuzz_targets/native_inputs.rs",
+          "sha256": "8df5ec4c367e1b99751e6fa2a0ea7806bb25f3499e30caa7889c59a9bc0804ba"
+        },
+        {
+          "path": "fuzz/fuzz_targets/php_parser.rs",
+          "sha256": "faafecfea16895f30919a97497cc136fa907c02b9b5b8d28e1d6365648b921e3"
+        },
+        {
+          "path": "rust-toolchain.toml",
+          "sha256": "980c9752cb40dca3265ce4e3e31de1c369b469c9837be059b806ea93fe76799d"
+        },
+        {
+          "path": "tests/compat/array_access_writes.expected",
+          "sha256": "a3219864d45fdf4d8eb68f8a6847b961589c6bb6f2a757193fc26af56dcc164f"
+        },
+        {
+          "path": "tests/compat/array_access_writes.php",
+          "sha256": "1a04910927e2a1433774622cdea0d22a11e52350aa8966cc0db60a93ac66a06f"
+        },
+        {
+          "path": "tests/compat/array_cursor.expected",
+          "sha256": "a50d06acd5ada0db5f80fb969313972e3d03ff2cc17e213bf49ecb4dad4d5bd4"
+        },
+        {
+          "path": "tests/compat/array_cursor.php",
+          "sha256": "18ae7970a09e4134336a07fdb7ea07327368bd763c37e3401854cd2677d99c40"
+        },
+        {
+          "path": "tests/compat/arrays.expected",
+          "sha256": "6bce1a88eb1c2a4a0b63903e58c56e227d5f4f3ff99a6b517b3c950294f219d1"
+        },
+        {
+          "path": "tests/compat/arrays.php",
+          "sha256": "f0df7ccbfa77f73b322bf8e68068ae93d258a4ac0e592cf54bfe4d1a3d79e9a8"
+        },
+        {
+          "path": "tests/compat/c_string_escapes.expected",
+          "sha256": "bf36cc134070a6db7876780b0c3e7e438c9e24b811e929c69f938b852fcefdfc"
+        },
+        {
+          "path": "tests/compat/c_string_escapes.php",
+          "sha256": "ff6d27e2def93318345214e4d57cc888368c4f6405b4d2f3b89c81e6077d32d1"
+        },
+        {
+          "path": "tests/compat/callable_methods.expected",
+          "sha256": "2acbf269d074f04d19fd45f2b97343faa635e3fed6ac8efaf3dc3042d77b1ffc"
+        },
+        {
+          "path": "tests/compat/callable_methods.php",
+          "sha256": "f01743bd62446c7209e8b0de96ffb2198a5976549752d7b29f5649b13aaea260"
+        },
+        {
+          "path": "tests/compat/class_interface_closure.expected",
+          "sha256": "f3277bf101b2f889828564e3fc98e94dc22892ee08e7731c958b3b9d068a2929"
+        },
+        {
+          "path": "tests/compat/class_interface_closure.php",
+          "sha256": "d240b9590fed27ed3ea987e4cf26a0c765a367f24bbdd14452621b776561eaae"
+        },
+        {
+          "path": "tests/compat/custom_session_handler.expected",
+          "sha256": "5d3674b8b569cbcd444b7acaccf108aceeb8a72c000b1ebae51f52cab9ae58f6"
+        },
+        {
+          "path": "tests/compat/custom_session_handler.php",
+          "sha256": "6d975df088d425763cad36be632a05f52b6bebcd836c567892f6a5cc4485d0b9"
+        },
+        {
+          "path": "tests/compat/cycles.expected",
+          "sha256": "951de711403415e754d7f41497290e5ca3741b62781cab770e925cba3987f9be"
+        },
+        {
+          "path": "tests/compat/cycles.php",
+          "sha256": "cdf67ccee7b83154836a5c2e81db97b2ab7891f4417deab049fe29426ec63348"
+        },
+        {
+          "path": "tests/compat/cycles.stderr",
+          "sha256": "857192d0feaffeac09e2d086a90a9fc7aa904228d7a39bd684db773d3ce4abf7"
+        },
+        {
+          "path": "tests/compat/date_constants.expected",
+          "sha256": "29f085ac0c056c783f87169f020f079cf73385c54f6eb00fa3070a13d62a6129"
+        },
+        {
+          "path": "tests/compat/date_constants.php",
+          "sha256": "4a965809fa89ecbeda5e20ad8f406be86c3fa967eb68cc6c3f357ccc2a8671b0"
+        },
+        {
+          "path": "tests/compat/date_misc.expected",
+          "sha256": "236ca636335c8bed2fa822d2303924c5d9435154b68bd56f8b0877b185c814fe"
+        },
+        {
+          "path": "tests/compat/date_misc.php",
+          "sha256": "232eeba1c8542ebfc994475cd0c50eb15b3f9416ac86a252693242321fe6beeb"
+        },
+        {
+          "path": "tests/compat/declared_symbols.expected",
+          "sha256": "ec0698dc8ce751650ca73c8edee0d6907cb1761e9a75ad803e5e1709e1a657fa"
+        },
+        {
+          "path": "tests/compat/declared_symbols.php",
+          "sha256": "8d046d9df0a072981d5a53eae7349b7d982a93c5641d442c97bc1d3dfd118452"
+        },
+        {
+          "path": "tests/compat/defined_class_constants.expected",
+          "sha256": "2ab2343ec23f5d5749b3f27bfcca95f19112c78c6577230e953ec4cbdf7510ee"
+        },
+        {
+          "path": "tests/compat/defined_class_constants.php",
+          "sha256": "a65a974bac6afb46bf673e137ee5be19f723a67739d1b122aa6d69e1d6377c3d"
+        },
+        {
+          "path": "tests/compat/eval.expected",
+          "sha256": "8dd30ea0b5f48c0ec81335684877c3adceeb93f8678f3b8bed77002ccbc427cc"
+        },
+        {
+          "path": "tests/compat/eval.php",
+          "sha256": "0bac16db79626a84eafb525152825202811b658f7db931fd8b2cad9c98b209a4"
+        },
+        {
+          "path": "tests/compat/exception_trace.expected",
+          "sha256": "c64f8c80507e3cf9489bb67c91d4d20a64960b70253b5f164e2aedf618d3f7da"
+        },
+        {
+          "path": "tests/compat/exception_trace.php",
+          "sha256": "0247160416ff33256be97085009a10d92791ce35b7c94e13887670bdcd7beb1a"
+        },
+        {
+          "path": "tests/compat/fibers.expected",
+          "sha256": "bdcd2b5943d8cadbb7bbe96c77f3c61e435c529ea17037a852cf9e8455785ebd"
+        },
+        {
+          "path": "tests/compat/fibers.php",
+          "sha256": "eaa848e3a05abeade3c9984402d6da0584351f1142503193e29ed251b19910a9"
+        },
+        {
+          "path": "tests/compat/file_metadata.expected",
+          "sha256": "1bed5a06765313f496edbd48533df4fef28a10de40f471f3e17c622768a93c1b"
+        },
+        {
+          "path": "tests/compat/file_metadata.php",
+          "sha256": "a2cab55ec5d300acd0c10f4817fe60b10119dea612cf2bc66cf4d02ad1f5ec87"
+        },
+        {
+          "path": "tests/compat/function_arguments.expected",
+          "sha256": "5c6b537248d8d4dcb619ec6e49c4987d3fb332fe42a8cbb427019ed6f8b83d0d"
+        },
+        {
+          "path": "tests/compat/function_arguments.php",
+          "sha256": "7534dd2caff3507b5d436324cad6c0c92d235f136d3dee7975783642e1a5eacb"
+        },
+        {
+          "path": "tests/compat/goto.expected",
+          "sha256": "628dcc5c0c4cb469288dba5b166dc1f95fc519514881467ffbf5e6f8fe5b8ece"
+        },
+        {
+          "path": "tests/compat/goto.php",
+          "sha256": "3694bacfe19b381e1eac3b6d884c2ae2b649baeb41cf50ed11b14388044b158d"
+        },
+        {
+          "path": "tests/compat/headers_sent_outputs.expected",
+          "sha256": "a3d37c83fa3f08d41fb1d99ac17f27fcd714cb37b300e9039ecd921c6112dd88"
+        },
+        {
+          "path": "tests/compat/headers_sent_outputs.php",
+          "sha256": "849f2cf87674718245c144275218862ea03c7de65b823e15e24500155857c3d0"
+        },
+        {
+          "path": "tests/compat/json_regex.expected",
+          "sha256": "bd98f16073785acaf9f6bc6377e13f32e410a37312e3a2329b8173808286d653"
+        },
+        {
+          "path": "tests/compat/json_regex.php",
+          "sha256": "3e6ad978a212a7ccca131a43d746d710e82d71e562f398a38710ebda15515241"
+        },
+        {
+          "path": "tests/compat/language_contracts.expected",
+          "sha256": "b08ae712ff8986db2f780645db53aff3497ead8db52849a918d639d2afa3924a"
+        },
+        {
+          "path": "tests/compat/language_contracts.php",
+          "sha256": "609ae7452d93c2ea16080d61c9e29a0cb91090f7c886b12707ee5f501c6ddeb9"
+        },
+        {
+          "path": "tests/compat/namespace_class_resolution.expected",
+          "sha256": "639e953338cd0c84b73e81c776be707e0ccd439a791225cd70f29a297bc2effd"
+        },
+        {
+          "path": "tests/compat/namespace_class_resolution.php",
+          "sha256": "78557ecc438e2d4f119513b70edb8baed006f53226d9e0404a9f58cbf8b16050"
+        },
+        {
+          "path": "tests/compat/nested_generators.expected",
+          "sha256": "24556cc5656b27c587df5dd38ce4b4b2f6c79c63f78eee46049d8b5661d62817"
+        },
+        {
+          "path": "tests/compat/nested_generators.php",
+          "sha256": "fe739cab29b97bedf818e05003e006a8ec3abbf232d2e0eb31c602a6e2f20a06"
+        },
+        {
+          "path": "tests/compat/numeric_literals.expected",
+          "sha256": "87574b7600928709f8ce0dda5063122e963ab5a7d319b7b44f9b5c1b45c922ba"
+        },
+        {
+          "path": "tests/compat/numeric_literals.php",
+          "sha256": "1a70a5c6d48dce53fa79b64e0419ce5c6ddfbd992c5c1d9f497d762fc68f73e9"
+        },
+        {
+          "path": "tests/compat/object_storage.expected",
+          "sha256": "4bff02fa98a320ab777ded58f77f31140e5c86314534108d6e8fa3b962fdeecd"
+        },
+        {
+          "path": "tests/compat/object_storage.php",
+          "sha256": "f1bcb01855332a2da3491a177b266b27f08c520b438c43eaeae0fcdb7df4ac7f"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.expected",
+          "sha256": "0a9630dc2428d477302d87cbef2430a867a2deac5999f3d437b7808de2af7cc2"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.php",
+          "sha256": "190e7a0eecbe3f51f59d27bd8662c2ab8fe9c4e3772ea51f504dee133676c54e"
+        },
+        {
+          "path": "tests/compat/pdo_pgsql.requires",
+          "sha256": "5642f9ddef2d7a713b996eb6078e789e1a81c7cde3ebee73b83edb0229fc6051"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite.expected",
+          "sha256": "eeb9009c0acbd0accdd7835c5dbb783cf6415233afa20c18f25c49c7b9e7c0b9"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite.php",
+          "sha256": "66a950ec51cd0c69e1c2f424a2a5b08527a46257a04820102aa603e0498639fc"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite_callbacks.expected",
+          "sha256": "48be6aa5b50d3ff23d905264d07fd18f3afb3eca0bddbcfc25d9fd0e37cab81f"
+        },
+        {
+          "path": "tests/compat/pdo_sqlite_callbacks.php",
+          "sha256": "cc277f6662d61c637e35d4331c4d675ad1d272bcf4c27699acb03a9641f05038"
+        },
+        {
+          "path": "tests/compat/promoted_property_metadata.expected",
+          "sha256": "354c28c5baee50deb40131225e2a714d4a4209d2fca40359d4faf66c278f563b"
+        },
+        {
+          "path": "tests/compat/promoted_property_metadata.php",
+          "sha256": "c7d046dbcc1272fb956e168672095042c7b9ecddd7d0a5e6104e40f104a7cf1b"
+        },
+        {
+          "path": "tests/compat/recursive_array_iterator.expected",
+          "sha256": "c4e9427d817c9f55ec5629b80572396628d79e714f74fb9a9f30fcc2764e90e9"
+        },
+        {
+          "path": "tests/compat/recursive_array_iterator.php",
+          "sha256": "1919aa2c0f85ca2e7eaf27ffdb4167c54515fcf89ab95aec00b51baa4226bc9a"
+        },
+        {
+          "path": "tests/compat/reference_assignment_precedence.expected",
+          "sha256": "f3374d5941b22c90763b6b3dc9f2b838cfdd67a1e167038c92259a30ae6f75bb"
+        },
+        {
+          "path": "tests/compat/reference_assignment_precedence.php",
+          "sha256": "c16bd5add63ad6c2a1ae3d11fd71d0a099138e9e72e1ac7b2c0af037439ac9bb"
+        },
+        {
+          "path": "tests/compat/reflection_parameter_owners.expected",
+          "sha256": "12de00410a1757f175bc27fd6c19e9dff622621b0958b585b13fb96db96e61d4"
+        },
+        {
+          "path": "tests/compat/reflection_parameter_owners.php",
+          "sha256": "97cbd07a65725d31d0bcc6fe742d64ef2dbadcf49d1139969b3b1419ced235a5"
+        },
+        {
+          "path": "tests/compat/regex_octal.expected",
+          "sha256": "d2fec0610e0492b6473b04a85feceeab17468194f7fffe0bd27856d37b2aed4b"
+        },
+        {
+          "path": "tests/compat/regex_octal.php",
+          "sha256": "70ba01b40ef42ad18ce0d0e41ceb9b64b6c2a403497a0ccb94a27984326b5d9f"
+        },
+        {
+          "path": "tests/compat/regex_punctuation.expected",
+          "sha256": "95cd3fb66e5401fa23e20cb80ad4213048142ddad2f93174f59d3e8dfaf12b02"
+        },
+        {
+          "path": "tests/compat/regex_punctuation.php",
+          "sha256": "5e3cefb763df2a1a46902d74c99163621610dde9bb7a543c9623275ed2a49711"
+        },
+        {
+          "path": "tests/compat/regex_subroutines.expected",
+          "sha256": "0fee7cdb61ead6e9bd9d0a24bb0deaed970e38b495e6d7e67742e8f6134542a8"
+        },
+        {
+          "path": "tests/compat/regex_subroutines.php",
+          "sha256": "d33bfb6dd5d35025d1489d99a988cc7a60a069ad5f7d3a29d6ab07e9fff8c51d"
+        },
+        {
+          "path": "tests/compat/returned_references.expected",
+          "sha256": "5821ca41b350a41db5bbd9601322877967763b898033f4745dffcae723d34ef3"
+        },
+        {
+          "path": "tests/compat/returned_references.php",
+          "sha256": "cbddaf7be0e382f8150a1a3dd0bb836732aa9fd3a1e3d78fe20a1aa012811bde"
+        },
+        {
+          "path": "tests/compat/review_contracts.expected",
+          "sha256": "932a8d144a839f1ccb92b0fec65f824fccaf53eee3c78a0ef0883e4ece5053b4"
+        },
+        {
+          "path": "tests/compat/review_contracts.php",
+          "sha256": "1aca812b4e83416bf4ad78a1e945c259bdd49273c328ad2303307a5766d604b2"
+        },
+        {
+          "path": "tests/compat/session_shutdown.expected",
+          "sha256": "3fe9ee6fbbf30b4775e84858a2d65c51c3083726664d1743853ab31ef0622b91"
+        },
+        {
+          "path": "tests/compat/session_shutdown.php",
+          "sha256": "4963e345460ed8c566d8a9851ee17029049b71f4c90573a6509c1d77fdf07d8a"
+        },
+        {
+          "path": "tests/compat/spl_lists.expected",
+          "sha256": "94a3fb13b3dd0fb9ba6279f1f240711c705c5f26e0667cddf6fea945ac9e3073"
+        },
+        {
+          "path": "tests/compat/spl_lists.php",
+          "sha256": "a57b58d5fb90494834769a8d49daa3aab5391aa0480afa7ec76790eef3cbc52d"
+        },
+        {
+          "path": "tests/compat/stream_open_contract.expected",
+          "sha256": "70551b0e4d60007309ec174964679cadb782bdfa99f492a532524a235f09ebf9"
+        },
+        {
+          "path": "tests/compat/stream_open_contract.php",
+          "sha256": "70471b8a1bca6a58bb58dbf11d6e8efc6e54a281f447643691f2844a23fb00b3"
+        },
+        {
+          "path": "tests/compat/stream_wrapper_operations.expected",
+          "sha256": "e369399058b46b4cb9ef6e0fb2766ffe36d5f859d734bcd3e4407da5a2a944bb"
+        },
+        {
+          "path": "tests/compat/stream_wrapper_operations.php",
+          "sha256": "c5cba008ab968d55248d31bf5a570f0dde4613c0200865cc82f7aa4b723b2149"
+        },
+        {
+          "path": "tests/compat/strings.expected",
+          "sha256": "85baa20e49877d6eaed84bef6067e1b07e5be0ecf43822eea435e6b2615dc071"
+        },
+        {
+          "path": "tests/compat/strings.php",
+          "sha256": "6e0b4d9c1ff280de0e6aee1e0e201f8d86b64dbc199a6e13bf7f3c4fd727fbe9"
+        },
+        {
+          "path": "tests/compat/tokenizer.expected",
+          "sha256": "10a8f6c58602c9542cbfa48ca8a4ddda36e6138ac4d7b37234af59fc18c3df6c"
+        },
+        {
+          "path": "tests/compat/tokenizer.php",
+          "sha256": "78075436addf353915b49fb61c1f682adc9a3ad93c3bfab0f1e5ae067c4d3212"
+        },
+        {
+          "path": "tests/compat/trait_property_context.expected",
+          "sha256": "a02829505d5264ab41b6054a335d52d29b9575daeab0ef16b0de808fefdb24b0"
+        },
+        {
+          "path": "tests/compat/trait_property_context.php",
+          "sha256": "bc055cf9a609c4557a2ad0902bc85f6dbb151067e6cdd147a951e4b6295e2264"
+        },
+        {
+          "path": "tests/compat/trait_requirements.expected",
+          "sha256": "515a46d51ebec355aa3a7174045640a6bf3a12f7eba2631f963c8f1c1e6403b8"
+        },
+        {
+          "path": "tests/compat/trait_requirements.php",
+          "sha256": "118dd0a3ef09d7a276808d8f9c3e9872a0d10759664de2d1c75ee8b0ba442cb9"
+        },
+        {
+          "path": "tests/compat/unpacked_references.expected",
+          "sha256": "5b5e89288b23e62a03382f9241cc11cf94c3c30c424c37ab3b4d1292474ca8c6"
+        },
+        {
+          "path": "tests/compat/unpacked_references.php",
+          "sha256": "7f707208903c41a5c8c27ea55a1055901c77776240707d978b4a3085e93ccbbd"
+        },
+        {
+          "path": "tests/compat/weak_containers.expected",
+          "sha256": "4c74fb0c84119a34bda9a0694177523b3b8e2d4e706b0dbfcd8c19826c0bc01e"
+        },
+        {
+          "path": "tests/compat/weak_containers.php",
+          "sha256": "cce6d489ebb764d79fd64b6c67d314810a422263ae69c488d783c0c552c934a7"
+        }
+      ]
+    }
+  ]
+}

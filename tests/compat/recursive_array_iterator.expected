@@ -1,0 +1,5 @@
+0:a:integer;1:b:integer;2:c:integer;1:d:integer;
+0:a:integer;0:nested:array;1:b:integer;1:deep:array;2:c:integer;0:empty:array;0:object:object;1:d:integer;
+0:a:integer;1:b:integer;2:c:integer;1:deep:array;0:nested:array;0:empty:array;1:d:integer;0:object:object;
+a:integer;b:integer;c:integer;object:object;
+a:1:1

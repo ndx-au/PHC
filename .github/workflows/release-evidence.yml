@@ -1,0 +1,48 @@
+name: Release evidence
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evidence:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, pdo_pgsql
+          coverage: none
+      - run: rustup toolchain install 1.89.0 --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable install cargo-audit --version 0.22.2 --locked
+      - run: cargo +stable install cargo-deny --version 0.20.2 --locked
+      - run: scripts/security-check.sh
+      - run: cargo test -p phc-cli --test cli --locked -- --include-ignored
+      - run: scripts/test-postgres.sh
+      - name: Redacted history scan
+        run: >-
+          docker run --rm --network none --memory 256m --cpus 1 -v "$PWD:/repo:ro"
+          zricethezav/gitleaks@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055
+          git /repo --config /repo/.gitleaks.toml --redact --no-banner
+      - name: Build inventory and checksum bundle
+        run: scripts/release-build.sh dist/phc
+      - name: Attest the complete checksum manifest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/phc/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: phc-linux-release-evidence
+          path: dist/phc
+          if-no-files-found: error
+          retention-days: 30

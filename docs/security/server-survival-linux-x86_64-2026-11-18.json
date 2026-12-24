@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "binary_sha256": "b115a7af65e21eb3af72dfbf8b5e146e92536204751700ab9df619929cfc1c3e",
+  "platform": "Linux",
+  "listen": "127.0.0.1:59401",
+  "results": [
+    {
+      "case": "startup",
+      "ok": true
+    },
+    {
+      "case": "slow-request-bounded",
+      "elapsed_seconds": 2.003,
+      "client_timeout": false,
+      "status": 504,
+      "ok": true
+    },
+    {
+      "case": "post-timeout-ok",
+      "status": 200,
+      "body": "ok",
+      "ok": true
+    },
+    {
+      "case": "multipart-cleanup",
+      "status": 200,
+      "body": "got",
+      "leftover_files": [],
+      "ok": true
+    }
+  ],
+  "passed": true
+}

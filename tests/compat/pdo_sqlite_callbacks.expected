@@ -1,0 +1,12 @@
+Pdo\Sqlite:1
+8:1
+a|2|c
+[null,1.25,"hello"]
+c,b,a
+7
+callback failure
+6:2
+collation failure
+9
+1:1:1
+0

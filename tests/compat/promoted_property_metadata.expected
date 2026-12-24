@@ -1,0 +1,10 @@
+1:initial:argument
+1:5
+{"counter":4,"inherited":3,"loose":null,"message":null}
+4
+get:message;set:message;lazy
+set:message;reset
+readonly-rejected
+first
+magic-get;magic-set;resolved
+once;warning:2;null

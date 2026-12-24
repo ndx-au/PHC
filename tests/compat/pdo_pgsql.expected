@@ -1,0 +1,166 @@
+pgsql
+array(2) {
+  ["id"]=>
+  int(1)
+  ["created"]=>
+  string(24) "2024-03-01 10:20:30.5+00"
+}
+2
+array(2) {
+  [0]=>
+  array(24) {
+    ["id"]=>
+    int(1)
+    ["email"]=>
+    string(6) "a@x.io"
+    ["active"]=>
+    bool(true)
+    ["qty"]=>
+    int(3)
+    ["big"]=>
+    int(9007199254740993)
+    ["small"]=>
+    int(-7)
+    ["price"]=>
+    string(7) "1234.50"
+    ["ratio"]=>
+    float(0.1)
+    ["r4"]=>
+    float(1.5)
+    ["created"]=>
+    string(24) "2024-03-01 10:20:30.5+00"
+    ["day"]=>
+    string(10) "2024-02-29"
+    ["at_time"]=>
+    string(11) "13:45:01.25"
+    ["plain_ts"]=>
+    string(19) "2024-01-02 03:04:05"
+    ["meta"]=>
+    string(24) "{"b": true, "k": [1, 2]}"
+    ["raw"]=>
+    string(17) "{"z": 1,  "a": 2}"
+    ["uid"]=>
+    string(36) "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+    ["tags"]=>
+    string(35) "{alpha,"with space","q\"uote",NULL}"
+    ["nums"]=>
+    string(7) "{1,2,3}"
+    ["mood"]=>
+    string(5) "happy"
+    ["span"]=>
+    string(29) "1 year 2 mons 3 days 04:05:06"
+    ["ip"]=>
+    string(11) "192.168.0.1"
+    ["net"]=>
+    string(10) "10.0.0.0/8"
+    ["ch"]=>
+    string(3) "ab "
+    ["vc"]=>
+    string(5) "hello"
+  }
+  [1]=>
+  array(24) {
+    ["id"]=>
+    int(2)
+    ["email"]=>
+    string(6) "b@x.io"
+    ["active"]=>
+    bool(false)
+    ["qty"]=>
+    NULL
+    ["big"]=>
+    int(0)
+    ["small"]=>
+    int(0)
+    ["price"]=>
+    string(5) "-0.05"
+    ["ratio"]=>
+    float(-2.5E-7)
+    ["r4"]=>
+    float(0)
+    ["created"]=>
+    string(24) "2024-03-01 10:20:30.5+00"
+    ["day"]=>
+    NULL
+    ["at_time"]=>
+    NULL
+    ["plain_ts"]=>
+    NULL
+    ["meta"]=>
+    NULL
+    ["raw"]=>
+    NULL
+    ["uid"]=>
+    NULL
+    ["tags"]=>
+    string(2) "{}"
+    ["nums"]=>
+    NULL
+    ["mood"]=>
+    string(3) "sad"
+    ["span"]=>
+    string(9) "-00:00:01"
+    ["ip"]=>
+    string(3) "::1"
+    ["net"]=>
+    NULL
+    ["ch"]=>
+    NULL
+    ["vc"]=>
+    string(0) ""
+  }
+}
+array(1) {
+  [0]=>
+  string(6) "b@x.io"
+}
+array(5) {
+  ["n"]=>
+  int(2)
+  ["s"]=>
+  int(3)
+  ["a"]=>
+  string(20) "617.2250000000000000"
+  ["m"]=>
+  string(24) "2024-03-01 10:20:30.5+00"
+  ["has_now"]=>
+  bool(true)
+}
+2
+1
+2|2
+array(3) {
+  ["b"]=>
+  string(4) "true"
+  ["has_k"]=>
+  bool(true)
+  ["lit"]=>
+  string(1) "?"
+}
+23505 | SQLSTATE[23505]: Unique violation: 7 ERROR:  duplicate key value violates unique constraint "phc_items_email_key" | 23505
+42P01 SQLSTATE[42P01]: Undefined table: 7 ERROR:  relation "missing_table" does not exist
+22P02
+2
+rolled back 23505
+2
+array(2) {
+  [0]=>
+  string(1) "a"
+  [1]=>
+  int(1)
+}
+array(6) {
+  ["a"]=>
+  int(1)
+  ["b"]=>
+  int(2)
+  ["c"]=>
+  bool(true)
+  ["d"]=>
+  NULL
+  ["e"]=>
+  float(3)
+  ["f"]=>
+  string(20) "12345678901234567890"
+}
+'it''s'

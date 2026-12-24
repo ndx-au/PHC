@@ -1,0 +1,146 @@
+// Ephemeral Mode 1 provisioning and authenticated directory client.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"MODULE/core/crypto"
+	"MODULE/core/identity"
+	w "MODULE/core/wire"
+	"MODULE/directory/consensus"
+	"MODULE/directory/snapshot"
+	"MODULE/enrollment"
+	"MODULE/overlay/transport"
+)
+
+// Issue unique mTLS credentials for the three local principals and directory.
+func certificates() map[string]string {
+	now := time.Now()
+	caPub, caKey, err := ed25519.GenerateKey(rand.Reader)
+	check(err)
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, caPub, caKey)
+	check(err)
+	write("ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	pins := map[string]string{}
+	for i, name := range []string{"directory", "provider", "alice", "bob", "admin"} {
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		check(err)
+		cert := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 2)), NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
+			KeyUsage: x509.KeyUsageDigitalSignature, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+		der, err = x509.CreateCertificate(rand.Reader, cert, ca, pub, caKey)
+		check(err)
+		write(name+".pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+		pk, err := x509.MarshalPKCS8PrivateKey(key)
+		check(err)
+		write(name+".key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}))
+		spki, err := x509.MarshalPKIXPublicKey(pub)
+		check(err)
+		pins[name] = fmt.Sprintf("%x", sha256.Sum256(spki))
+	}
+	return pins
+}
+
+func online(n *enrollment.Network, devices []device, url string, now uint64) {
+	pins := certificates()
+	viewers := map[string]string{}
+	n.Pin.OnlineMode = 1
+	for i, name := range []string{"provider", "alice", "bob"} {
+		d := devices[i]
+		d.Pin = n.Pin
+		viewers[pins[name]] = d.DeviceID
+		write(name+".json", encode(struct {
+			device
+			Stream, CA, Cert, Key string
+		}{d, url + "/v3/stream", "ca.pem", name + ".pem", name + ".key"}))
+	}
+	first, err := n.OnlineRecords(1, 1, w.ID{}, nil, now)
+	check(err)
+	write("bootstrap.json", encode(map[string]any{"Pin": n.Pin, "Records": first, "DirectorySeed": n.Offline,
+		"CA": string(read("ca.pem")), "Viewers": viewers, "Admins": []string{pins["admin"]}}))
+	// Prepare a signed replacement graph.
+	previous, err := w.Parse(first[2])
+	check(err)
+	var tombstones [][]byte
+	if os.Args[1] == "init-ingress" {
+		withdrawWrite(n)
+	} else {
+		provider, err := identity.ParseDeviceID(devices[0].DeviceID)
+		check(err)
+		target := w.ID(provider)
+		check(n.Revoke(target))
+		k, err := crypto.FromSeed(4, n.Seed)
+		check(err)
+		r, err := k.Sign(w.Body{Kind: 10, Suite: 1, Start: now, End: n.End, Sequence: 1, Fields: w.RevocationTombstone{Zone: n.Pin.Authority.Zone, TargetKind: 1, Target: target, Reason: 1}})
+		check(err)
+		tomb, err := r.Marshal()
+		check(err)
+		tombstones = [][]byte{tomb}
+	}
+	records, err := n.OnlineRecords(1, 2, previous.Body.ID(), tombstones, now+1)
+	check(err)
+	var data bytes.Buffer
+	check(snapshot.Write(&data, records))
+	write("revoke.bin", data.Bytes())
+	write("url", []byte(url))
+}
+
+func client(name string) *http.Client {
+	cert, err := tls.LoadX509KeyPair(name+".pem", name+".key")
+	check(err)
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(read("ca.pem")) {
+		panic("bad CA")
+	}
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: consensus.TLS(cert, roots), ForceAttemptHTTP2: true}}
+}
+
+func revoke() {
+	httpClient := client("admin")
+	httpClient.Timeout = 5 * time.Second
+	response, err := httpClient.Post(string(read("url"))+"/v3/records?expected_generation=1", "application/octet-stream", bytes.NewReader(read("revoke.bin")))
+	check(err)
+	defer response.Body.Close()
+	if response.StatusCode != 204 {
+		panic(response.Status)
+	}
+}
+
+func follow(cfg transport.Config) {
+	var e *transport.Engine
+	err := snapshot.Follow(context.Background(), client("provider"), string(read("url"))+"/v3/stream", func(raw [][]byte) error {
+		if e == nil {
+			var err error
+			e, err = transport.OpenView(cfg, raw)
+			check(err)
+			go serve(e)
+		} else {
+			check(e.ApplyView(raw))
+		}
+		fmt.Println("provider view", e.Snapshot().Generation(), e.Snapshot().Expires())
+		return nil
+	})
+	// The revoked provider loses its directory subscription. Keep the old
+	// session alive only until its signed expiry so the caller must enforce
+	// withdrawal itself, independently of the provider process lifetime.
+	if _, pending := os.Stat("withdraw"); pending == nil && err == io.EOF && e != nil {
+		write("detached", []byte("EOF"))
+		select {}
+	}
+	check(err)
+}

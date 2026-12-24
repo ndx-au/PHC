@@ -1,0 +1,9 @@
+pluginId=1
+secret=0
+publicId=1
+own=1
+counter=1
+missing=0
+public=0 protected=1 static=0
+method base
+base.secret=1

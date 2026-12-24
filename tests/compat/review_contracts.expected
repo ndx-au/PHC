@@ -1,0 +1,33 @@
+int(7)
+string(1) "b"
+NULL
+int(7)
+blocked
+bool(false)
+bool(true)
+string(8) "fallback"
+string(8) "fallback"
+2,2
+2
+1,2
+2
+extract-type
+catch-type
+ok
+detached,2
+static-int
+static-nullable
+NULL
+runtime-types
+callable-type
+unserialize-type
+pdo-type
+pdo-readonly:1
+x
+7
+iterable-param
+callable-param
+bad-param
+string(2) "42"
+string(2) "42"
+string(2) "42"

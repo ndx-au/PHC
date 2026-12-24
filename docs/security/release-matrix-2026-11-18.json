@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "date": "2026-11-18",
+  "note": "Workflow definitions and local evidence inventory. YAML alone is not hosted readiness.",
+  "gates": [
+    {
+      "id": "ci-rust-min-stable",
+      "workflow": ".github/workflows/ci.yml",
+      "local_status": "not_re-run_here",
+      "hosted_status": "not_exercised_this_session"
+    },
+    {
+      "id": "ci-postgres-tls",
+      "workflow": ".github/workflows/ci.yml",
+      "local_status": "scripts/test-postgres.sh via zero-skip path passed 2026-11-18",
+      "hosted_status": "not_exercised_this_session"
+    },
+    {
+      "id": "ci-mysql-mariadb",
+      "workflow": ".github/workflows/ci.yml",
+      "local_status": "scripts/test-mysql.sh via zero-skip path passed 2026-11-18",
+      "hosted_status": "not_exercised_this_session"
+    },
+    {
+      "id": "ci-mysql-8.4",
+      "workflow": ".github/workflows/ci.yml",
+      "local_status": "defined in matrix; not re-run this session",
+      "hosted_status": "not_exercised_this_session"
+    },
+    {
+      "id": "compat-zero-skip",
+      "command": "scripts/test-mysql.sh scripts/test-postgres.sh",
+      "local_status": "96/96 PHC + 96/96 reference, 0 skips",
+      "hosted_status": "covered by postgres job path when hosted"
+    },
+    {
+      "id": "application-wordpress",
+      "workflow": ".github/workflows/application-acceptance.yml",
+      "local_status": "four engine/runtime lanes green earlier this worktree",
+      "hosted_status": "workflow defined; not dispatched this session"
+    },
+    {
+      "id": "application-drupal",
+      "workflow": ".github/workflows/application-acceptance.yml",
+      "local_status": "four backend/runtime lanes green earlier this worktree",
+      "hosted_status": "workflow defined; not dispatched this session"
+    },
+    {
+      "id": "fuzz-security",
+      "workflow": ".github/workflows/fuzz.yml",
+      "local_status": "60s\u00d76 targets baseline recorded",
+      "hosted_status": "workflow defined; not dispatched this session"
+    },
+    {
+      "id": "release-evidence",
+      "workflow": ".github/workflows/release-evidence.yml",
+      "local_status": "scripts/release-build.sh + SSH verify passed locally",
+      "hosted_status": "manual main-only; not dispatched this session"
+    }
+  ],
+  "hosted_provenance_remaining": [
+    "Protected hosted attestation on clean main",
+    "Consumer verification of hosted artifact",
+    "Independent clean rebuild digest comparison"
+  ],
+  "closes_r08": false
+}

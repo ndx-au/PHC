@@ -1,0 +1,22 @@
+0,1
+Array
+(
+    [a] => 1
+    [b] => 2
+    [3] => 3
+)
+Array
+(
+    [A] => 1
+    [B] => 2
+    [3] => 3
+)
+Array
+(
+    [foo] => 2
+)
+Array
+(
+    [0] => ONLY_FULL_GROUP_BY
+    [1] => ANSI
+)

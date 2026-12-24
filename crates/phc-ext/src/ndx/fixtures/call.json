@@ -1,0 +1,1 @@
+{"target_device_id":"ndi:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba","service_name":"inventory","action":"read","consequence":1,"method":"GET","path":"/items/123"}

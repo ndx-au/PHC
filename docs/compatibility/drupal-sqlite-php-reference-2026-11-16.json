@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "application": "drupal",
+  "backend": "sqlite",
+  "runtime": "php-reference",
+  "provenance": {
+    "revision": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+    "tracked_diff_sha256": "dda41673b04b3e1fb5df310ecfa7e876fd1777c90d3063cf2604ecd8fd77a98a",
+    "runner_sha256": "f78e03538d0ff5c09bd468423230251783077db87c88539b0e7a4c76bb1fa23d",
+    "lock_sha256": "dff3a441530d189f19d18420c5f773e52450cab1b1c65f85e3788d19f3ec511f",
+    "binary_sha256": "c984d1f078b3b0c457520723e36ab0fdf34d53a587495784228e2e52e7e23e44",
+    "server_helper_sha256": "931cd2e0c3aa2cf490856f02c88ee5463ae7c535d93f2e2cbb7b800893b0d0d5",
+    "fixture_helper_sha256": "2cd8e1f0b4dbc88ecf2663e11fe84f31c2f7a286975277c36a7095a916a3c630"
+  },
+  "checks": [
+    {
+      "name": "fresh-standard-web-install",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "anonymous-page-and-browser-login",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "basic-page-type-and-body-through-browser",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "server-required-field-validation",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "csrf-rejection-without-content-side-effect",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "basic-page-browser-create-and-read",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "content-type-browser-create-and-overview",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "restart-session-content-and-type-persistence",
+      "kind": "browser",
+      "passed": true
+    },
+    {
+      "name": "logout-denial-and-anonymous-persistence",
+      "kind": "browser-and-api",
+      "passed": true
+    }
+  ],
+  "passed": true,
+  "cleanup_passed": true,
+  "stage": "complete",
+  "fixture": {
+    "version": "11.4.11",
+    "composer_lock_sha256": "d808e4377187c624130f76f86e4b3ef3524e8b53f344588a5e81cbcff2977f9b"
+  },
+  "browser": "159.0.8154.6",
+  "elapsed_seconds": 64.899
+}

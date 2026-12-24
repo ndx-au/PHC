@@ -1,0 +1,12 @@
+mkdir:700:9
+bool(true)
+metadata:6:420
+bool(true)
+metadata:1:[123,456]
+bool(true)
+rename:renamed
+bool(true)
+unlink
+rmdir:8
+bool(true)
+bool(true)

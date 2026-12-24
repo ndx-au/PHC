@@ -1,0 +1,4 @@
+autoload-parent
+namespaced:Namespaced\Error
+global-caught
+no-global-class-fallback

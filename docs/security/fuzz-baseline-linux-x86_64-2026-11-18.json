@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "date": "2026-11-18",
+  "platform": "Linux x86_64",
+  "seed": 424242,
+  "seconds_per_target": 60,
+  "nightly": "rustc 1.101.0-nightly (48f4b0553 2026-10-23)",
+  "cargo_fuzz": "0.13.1",
+  "fuzz_cargo_lock_sha256": "aa4b31791125df69e2d2a24176c3b8f41b555e500d411bacec36fd7534107034",
+  "source_tree_note": "uncommitted worktree; hashes are for local evidence only",
+  "targets": [
+    {
+      "target": "php_parser",
+      "executions": 31523,
+      "cov": 2083,
+      "ft": 5330,
+      "corpus_inputs": 903,
+      "corpus_size": "20Kb",
+      "max_len": 41,
+      "exec_per_sec": 516,
+      "rss_mb": 332,
+      "exit": 0
+    },
+    {
+      "target": "fastcgi_params",
+      "executions": 472344,
+      "cov": 275,
+      "ft": 1110,
+      "corpus_inputs": 141,
+      "corpus_size": "121Kb",
+      "max_len": 7246,
+      "exec_per_sec": 7743,
+      "rss_mb": 462,
+      "exit": 0
+    },
+    {
+      "target": "fastcgi_transport",
+      "executions": 3394529,
+      "cov": 235,
+      "ft": 487,
+      "corpus_inputs": 111,
+      "corpus_size": "8010b",
+      "max_len": 16384,
+      "exec_per_sec": 55648,
+      "rss_mb": 533,
+      "exit": 0
+    },
+    {
+      "target": "native_inputs",
+      "executions": 1261,
+      "cov": 7199,
+      "ft": 9385,
+      "corpus_inputs": 212,
+      "corpus_size": "2206b",
+      "max_len": 15,
+      "exec_per_sec": 20,
+      "rss_mb": 432,
+      "exit": 0
+    },
+    {
+      "target": "multipart_body",
+      "executions": 24691,
+      "cov": 2774,
+      "ft": 3754,
+      "corpus_inputs": 135,
+      "corpus_size": "2983b",
+      "max_len": 104,
+      "exec_per_sec": 404,
+      "rss_mb": 260,
+      "exit": 0
+    },
+    {
+      "target": "array_walk_refs",
+      "executions": 898,
+      "cov": 5990,
+      "ft": 10341,
+      "corpus_inputs": 91,
+      "corpus_size": "605b",
+      "max_len": 9,
+      "exec_per_sec": 14,
+      "rss_mb": 446,
+      "exit": 0
+    }
+  ],
+  "asan_reports": 0,
+  "crashes": 0,
+  "http2_remaining": true,
+  "closes_r06": false,
+  "closes_r13": false,
+  "passed": true
+}

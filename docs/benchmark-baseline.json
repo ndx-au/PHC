@@ -1,0 +1,452 @@
+{
+  "schema": 2,
+  "build": "release",
+  "binary_sha256": "b115a7af65e21eb3af72dfbf8b5e146e92536204751700ab9df619929cfc1c3e",
+  "os": "Linux",
+  "architecture": "x86_64",
+  "baseline_commit": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+  "working_tree_modified": true,
+  "concurrency": 4,
+  "workers": 4,
+  "cold_dynamic_ms": 3.952,
+  "peak_sampled_rss_kib": 18356,
+  "results": {
+    "warm_dynamic": {
+      "requests": 40,
+      "requests_per_second": 323.04,
+      "p50_ms": 3.405,
+      "p95_ms": 5.34,
+      "max_ms": 8.524
+    },
+    "static": {
+      "requests": 40,
+      "requests_per_second": 1025.05,
+      "p50_ms": 2.769,
+      "p95_ms": 4.723,
+      "max_ms": 5.93
+    },
+    "same_session": {
+      "requests": 40,
+      "requests_per_second": 913.16,
+      "p50_ms": 3.463,
+      "p95_ms": 5.749,
+      "max_ms": 5.984
+    },
+    "multipart": {
+      "requests": 40,
+      "requests_per_second": 890.81,
+      "p50_ms": 3.757,
+      "p95_ms": 5.179,
+      "max_ms": 5.501
+    },
+    "sqlite": {
+      "requests": 40,
+      "requests_per_second": 889.6,
+      "p50_ms": 3.264,
+      "p95_ms": 7.26,
+      "max_ms": 10.379
+    }
+  },
+  "repeated_request_growth": [
+    {
+      "batch": 0,
+      "peak_rss_kib_after": 18296,
+      "rss_delta_kib": 36,
+      "requests": 40,
+      "requests_per_second": 928.98,
+      "p50_ms": 3.486,
+      "p95_ms": 5.513,
+      "max_ms": 6.707
+    },
+    {
+      "batch": 1,
+      "peak_rss_kib_after": 18324,
+      "rss_delta_kib": 28,
+      "requests": 40,
+      "requests_per_second": 820.66,
+      "p50_ms": 3.734,
+      "p95_ms": 5.423,
+      "max_ms": 6.593
+    },
+    {
+      "batch": 2,
+      "peak_rss_kib_after": 18332,
+      "rss_delta_kib": 8,
+      "requests": 40,
+      "requests_per_second": 822.75,
+      "p50_ms": 3.839,
+      "p95_ms": 5.448,
+      "max_ms": 7.815
+    },
+    {
+      "batch": 3,
+      "peak_rss_kib_after": 18356,
+      "rss_delta_kib": 24,
+      "requests": 40,
+      "requests_per_second": 854.07,
+      "p50_ms": 3.725,
+      "p95_ms": 5.884,
+      "max_ms": 5.998
+    }
+  ],
+  "final_metrics": [
+    "phc_rejected_busy_total 0",
+    "phc_script_cache_entries 4",
+    "phc_pgsql_pool_idle 0"
+  ],
+  "limitations": "Local smoke baseline; no PHP-FPM comparison, CPU isolation, sustained soak or profile. RSS sampled every 10ms. Cold means first script parse in an already running server. Variance across --runs is recorded separately; no regression threshold is asserted yet.",
+  "active_shutdown_ms": 7.695,
+  "runs": 3,
+  "batches": 4,
+  "variance": {
+    "warm_dynamic": {
+      "p50_ms_min": 3.405,
+      "p50_ms_max": 4.024,
+      "p50_ms_spread": 0.619,
+      "rps_min": 323.04,
+      "rps_max": 835.77,
+      "rps_spread": 512.73
+    },
+    "static": {
+      "p50_ms_min": 2.769,
+      "p50_ms_max": 3.19,
+      "p50_ms_spread": 0.421,
+      "rps_min": 939.62,
+      "rps_max": 1025.05,
+      "rps_spread": 85.43
+    },
+    "same_session": {
+      "p50_ms_min": 3.135,
+      "p50_ms_max": 3.811,
+      "p50_ms_spread": 0.676,
+      "rps_min": 802.57,
+      "rps_max": 920.0,
+      "rps_spread": 117.43
+    },
+    "multipart": {
+      "p50_ms_min": 3.757,
+      "p50_ms_max": 4.48,
+      "p50_ms_spread": 0.723,
+      "rps_min": 719.94,
+      "rps_max": 890.81,
+      "rps_spread": 170.87
+    },
+    "sqlite": {
+      "p50_ms_min": 3.264,
+      "p50_ms_max": 4.174,
+      "p50_ms_spread": 0.91,
+      "rps_min": 781.48,
+      "rps_max": 889.6,
+      "rps_spread": 108.12
+    }
+  },
+  "run_cold_dynamic_ms": [
+    3.952,
+    3.466,
+    3.706
+  ],
+  "run_peak_rss_kib": [
+    18356,
+    18424,
+    18408
+  ],
+  "all_runs": [
+    {
+      "schema": 2,
+      "build": "release",
+      "binary_sha256": "b115a7af65e21eb3af72dfbf8b5e146e92536204751700ab9df619929cfc1c3e",
+      "os": "Linux",
+      "architecture": "x86_64",
+      "baseline_commit": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+      "working_tree_modified": true,
+      "concurrency": 4,
+      "workers": 4,
+      "cold_dynamic_ms": 3.952,
+      "peak_sampled_rss_kib": 18356,
+      "results": {
+        "warm_dynamic": {
+          "requests": 40,
+          "requests_per_second": 323.04,
+          "p50_ms": 3.405,
+          "p95_ms": 5.34,
+          "max_ms": 8.524
+        },
+        "static": {
+          "requests": 40,
+          "requests_per_second": 1025.05,
+          "p50_ms": 2.769,
+          "p95_ms": 4.723,
+          "max_ms": 5.93
+        },
+        "same_session": {
+          "requests": 40,
+          "requests_per_second": 913.16,
+          "p50_ms": 3.463,
+          "p95_ms": 5.749,
+          "max_ms": 5.984
+        },
+        "multipart": {
+          "requests": 40,
+          "requests_per_second": 890.81,
+          "p50_ms": 3.757,
+          "p95_ms": 5.179,
+          "max_ms": 5.501
+        },
+        "sqlite": {
+          "requests": 40,
+          "requests_per_second": 889.6,
+          "p50_ms": 3.264,
+          "p95_ms": 7.26,
+          "max_ms": 10.379
+        }
+      },
+      "repeated_request_growth": [
+        {
+          "batch": 0,
+          "peak_rss_kib_after": 18296,
+          "rss_delta_kib": 36,
+          "requests": 40,
+          "requests_per_second": 928.98,
+          "p50_ms": 3.486,
+          "p95_ms": 5.513,
+          "max_ms": 6.707
+        },
+        {
+          "batch": 1,
+          "peak_rss_kib_after": 18324,
+          "rss_delta_kib": 28,
+          "requests": 40,
+          "requests_per_second": 820.66,
+          "p50_ms": 3.734,
+          "p95_ms": 5.423,
+          "max_ms": 6.593
+        },
+        {
+          "batch": 2,
+          "peak_rss_kib_after": 18332,
+          "rss_delta_kib": 8,
+          "requests": 40,
+          "requests_per_second": 822.75,
+          "p50_ms": 3.839,
+          "p95_ms": 5.448,
+          "max_ms": 7.815
+        },
+        {
+          "batch": 3,
+          "peak_rss_kib_after": 18356,
+          "rss_delta_kib": 24,
+          "requests": 40,
+          "requests_per_second": 854.07,
+          "p50_ms": 3.725,
+          "p95_ms": 5.884,
+          "max_ms": 5.998
+        }
+      ],
+      "final_metrics": [
+        "phc_rejected_busy_total 0",
+        "phc_script_cache_entries 4",
+        "phc_pgsql_pool_idle 0"
+      ],
+      "limitations": "Local smoke baseline; no PHP-FPM comparison, CPU isolation, sustained soak or profile. RSS sampled every 10ms. Cold means first script parse in an already running server. Variance across --runs is recorded separately; no regression threshold is asserted yet.",
+      "active_shutdown_ms": 7.695
+    },
+    {
+      "schema": 2,
+      "build": "release",
+      "binary_sha256": "b115a7af65e21eb3af72dfbf8b5e146e92536204751700ab9df619929cfc1c3e",
+      "os": "Linux",
+      "architecture": "x86_64",
+      "baseline_commit": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+      "working_tree_modified": true,
+      "concurrency": 4,
+      "workers": 4,
+      "cold_dynamic_ms": 3.466,
+      "peak_sampled_rss_kib": 18424,
+      "results": {
+        "warm_dynamic": {
+          "requests": 40,
+          "requests_per_second": 734.23,
+          "p50_ms": 4.024,
+          "p95_ms": 7.095,
+          "max_ms": 9.461
+        },
+        "static": {
+          "requests": 40,
+          "requests_per_second": 939.62,
+          "p50_ms": 2.896,
+          "p95_ms": 5.201,
+          "max_ms": 7.358
+        },
+        "same_session": {
+          "requests": 40,
+          "requests_per_second": 802.57,
+          "p50_ms": 3.811,
+          "p95_ms": 6.204,
+          "max_ms": 8.64
+        },
+        "multipart": {
+          "requests": 40,
+          "requests_per_second": 738.27,
+          "p50_ms": 4.48,
+          "p95_ms": 6.261,
+          "max_ms": 6.836
+        },
+        "sqlite": {
+          "requests": 40,
+          "requests_per_second": 852.96,
+          "p50_ms": 3.768,
+          "p95_ms": 6.13,
+          "max_ms": 8.045
+        }
+      },
+      "repeated_request_growth": [
+        {
+          "batch": 0,
+          "peak_rss_kib_after": 18376,
+          "rss_delta_kib": 44,
+          "requests": 40,
+          "requests_per_second": 823.92,
+          "p50_ms": 3.662,
+          "p95_ms": 6.058,
+          "max_ms": 6.704
+        },
+        {
+          "batch": 1,
+          "peak_rss_kib_after": 18380,
+          "rss_delta_kib": 4,
+          "requests": 40,
+          "requests_per_second": 841.24,
+          "p50_ms": 3.456,
+          "p95_ms": 5.542,
+          "max_ms": 9.116
+        },
+        {
+          "batch": 2,
+          "peak_rss_kib_after": 18412,
+          "rss_delta_kib": 32,
+          "requests": 40,
+          "requests_per_second": 790.65,
+          "p50_ms": 3.984,
+          "p95_ms": 5.823,
+          "max_ms": 8.053
+        },
+        {
+          "batch": 3,
+          "peak_rss_kib_after": 18424,
+          "rss_delta_kib": 12,
+          "requests": 40,
+          "requests_per_second": 844.57,
+          "p50_ms": 3.597,
+          "p95_ms": 6.022,
+          "max_ms": 6.542
+        }
+      ],
+      "final_metrics": [
+        "phc_rejected_busy_total 0",
+        "phc_script_cache_entries 4",
+        "phc_pgsql_pool_idle 0"
+      ],
+      "limitations": "Local smoke baseline; no PHP-FPM comparison, CPU isolation, sustained soak or profile. RSS sampled every 10ms. Cold means first script parse in an already running server. Variance across --runs is recorded separately; no regression threshold is asserted yet.",
+      "active_shutdown_ms": 7.664
+    },
+    {
+      "schema": 2,
+      "build": "release",
+      "binary_sha256": "b115a7af65e21eb3af72dfbf8b5e146e92536204751700ab9df619929cfc1c3e",
+      "os": "Linux",
+      "architecture": "x86_64",
+      "baseline_commit": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+      "working_tree_modified": true,
+      "concurrency": 4,
+      "workers": 4,
+      "cold_dynamic_ms": 3.706,
+      "peak_sampled_rss_kib": 18408,
+      "results": {
+        "warm_dynamic": {
+          "requests": 40,
+          "requests_per_second": 835.77,
+          "p50_ms": 3.522,
+          "p95_ms": 6.007,
+          "max_ms": 7.912
+        },
+        "static": {
+          "requests": 40,
+          "requests_per_second": 991.34,
+          "p50_ms": 3.19,
+          "p95_ms": 4.577,
+          "max_ms": 5.028
+        },
+        "same_session": {
+          "requests": 40,
+          "requests_per_second": 920.0,
+          "p50_ms": 3.135,
+          "p95_ms": 5.143,
+          "max_ms": 5.954
+        },
+        "multipart": {
+          "requests": 40,
+          "requests_per_second": 719.94,
+          "p50_ms": 4.275,
+          "p95_ms": 8.325,
+          "max_ms": 10.028
+        },
+        "sqlite": {
+          "requests": 40,
+          "requests_per_second": 781.48,
+          "p50_ms": 4.174,
+          "p95_ms": 6.071,
+          "max_ms": 8.043
+        }
+      },
+      "repeated_request_growth": [
+        {
+          "batch": 0,
+          "peak_rss_kib_after": 18352,
+          "rss_delta_kib": 24,
+          "requests": 40,
+          "requests_per_second": 787.53,
+          "p50_ms": 3.9,
+          "p95_ms": 5.936,
+          "max_ms": 7.053
+        },
+        {
+          "batch": 1,
+          "peak_rss_kib_after": 18364,
+          "rss_delta_kib": 12,
+          "requests": 40,
+          "requests_per_second": 849.95,
+          "p50_ms": 3.677,
+          "p95_ms": 5.462,
+          "max_ms": 7.523
+        },
+        {
+          "batch": 2,
+          "peak_rss_kib_after": 18372,
+          "rss_delta_kib": 8,
+          "requests": 40,
+          "requests_per_second": 808.08,
+          "p50_ms": 3.852,
+          "p95_ms": 6.12,
+          "max_ms": 6.939
+        },
+        {
+          "batch": 3,
+          "peak_rss_kib_after": 18408,
+          "rss_delta_kib": 36,
+          "requests": 40,
+          "requests_per_second": 950.05,
+          "p50_ms": 3.367,
+          "p95_ms": 4.588,
+          "max_ms": 5.348
+        }
+      ],
+      "final_metrics": [
+        "phc_rejected_busy_total 0",
+        "phc_script_cache_entries 4",
+        "phc_pgsql_pool_idle 0"
+      ],
+      "limitations": "Local smoke baseline; no PHP-FPM comparison, CPU isolation, sustained soak or profile. RSS sampled every 10ms. Cold means first script parse in an already running server. Variance across --runs is recorded separately; no regression threshold is asserted yet.",
+      "active_shutdown_ms": 7.844
+    }
+  ]
+}

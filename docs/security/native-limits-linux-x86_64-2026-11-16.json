@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "binary_sha256": "e0fc99c6bca78a0a46667e63a595150fa2b5af4123c4dd170788fcdb6480038b",
+  "platform": "Linux",
+  "bounds": {
+    "address_space_mib": 512,
+    "cpu_seconds": 15,
+    "wall_seconds": 20,
+    "file_mib": 20,
+    "open_files": 128
+  },
+  "results": [
+    {
+      "case": "baseline",
+      "adapter_sha256": "54d4cf58f5b4ea4981343fd5721d48ed6ee2a105ca21a81fe31ef654351e771e",
+      "elapsed_seconds": 0.044,
+      "peak_rss_kib": 10996,
+      "exit": 0,
+      "matches_expected": true
+    },
+    {
+      "case": "yaml-events",
+      "adapter_sha256": "5c68e3228f65e57efb20dfd2b63e1be2a657ada57cf2de6c4c6c08417a38110f",
+      "elapsed_seconds": 0.028,
+      "peak_rss_kib": 12124,
+      "exit": 0,
+      "matches_expected": true
+    },
+    {
+      "case": "yaml-aliases",
+      "adapter_sha256": "92d339c17356a6e4dd375d6a7084b4ace3d9dbb59e8c229d9dffaa1955cdc5bd",
+      "elapsed_seconds": 0.026,
+      "peak_rss_kib": 13144,
+      "exit": 0,
+      "matches_expected": true
+    },
+    {
+      "case": "yaml-nesting",
+      "adapter_sha256": "88ebbccf5722fbaaa936e7766b208671d918d3eb9e6364ffe063533137643eed",
+      "elapsed_seconds": 0.04,
+      "peak_rss_kib": 11712,
+      "exit": 0,
+      "matches_expected": true
+    },
+    {
+      "case": "image-headers",
+      "adapter_sha256": "69a3a55a86865faf863961360a848384551b506ec8d1839ab3e65cac1fefac52",
+      "elapsed_seconds": 0.033,
+      "peak_rss_kib": 11364,
+      "exit": 0,
+      "matches_expected": true
+    },
+    {
+      "case": "decompression",
+      "adapter_sha256": "6d176037f0df8ef85e783dca4a4f72dd8122bef94722f7cec93052e8f1c4d0fd",
+      "elapsed_seconds": 0.072,
+      "peak_rss_kib": 17300,
+      "exit": 0,
+      "matches_expected": true
+    },
+    {
+      "case": "xml-copies",
+      "adapter_sha256": "df005c5bc22753a5fc4a9949f0d179f317d9e647bc0e5f99b647356effec6583",
+      "elapsed_seconds": 0.156,
+      "peak_rss_kib": 13580,
+      "exit": 0,
+      "matches_expected": true
+    },
+    {
+      "case": "session-sparse",
+      "adapter_sha256": "4487698188ddaba27ce5055ca455632a76a8de6d87434761e7334ea9e87201f5",
+      "elapsed_seconds": 0.031,
+      "peak_rss_kib": 11400,
+      "exit": 0,
+      "matches_expected": true
+    }
+  ],
+  "target": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "kernel": "6.12.113+deb13-amd64"
+  },
+  "lock_sha256": "dff3a441530d189f19d18420c5f773e52450cab1b1c65f85e3788d19f3ec511f"
+}

@@ -1,0 +1,26 @@
+# Trusted disposable fixture. Paths resolve beside this generated configuration.
+[server]
+listen = "127.0.0.1:8093"
+document_root = "public"
+front_controller = "index.php"
+mode = "isolate"
+workers = 2
+queue = 8
+php_stack_mb = 16
+request_timeout_secs = 120
+max_upload_mb = 4
+max_body_mb = 8
+
+[sandbox]
+allowed_roots = ["public"]
+allow_network = true
+env_allowlist = []
+
+[limits]
+memory_mb = 256
+
+[ini]
+memory_limit = "256M"
+max_execution_time = "120"
+display_errors = "0"
+"date.timezone" = "UTC"

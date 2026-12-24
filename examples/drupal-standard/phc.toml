@@ -1,0 +1,31 @@
+# Template copied into scratch/drupal-standard/ by scripts/drupal-standard.sh.
+# Paths are relative to this file once copied next to Composer’s web/ docroot.
+
+[server]
+listen = "127.0.0.1:8088"
+document_root = "web"
+front_controller = "index.php"
+mode = "isolate"
+workers = 2
+queue = 8
+request_timeout_secs = 900
+php_stack_mb = 16
+requests_per_second = 0
+
+[sandbox]
+allowed_roots = [".", "web", "vendor"]
+allow_network = false
+allow_file_databases = true
+env_allowlist = ["HOME", "PATH", "LANG"]
+
+[limits]
+memory_mb = 256
+max_call_depth = 8192
+
+[ini]
+# Advertise URL streams for HTTP client construction; sandbox still blocks network.
+allow_url_fopen = "1"
+memory_limit = "256M"
+max_execution_time = "900"
+display_errors = "1"
+"date.timezone" = "UTC"

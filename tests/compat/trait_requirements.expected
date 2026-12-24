@@ -1,0 +1,5 @@
+parent:BaseImplementation:RequiredMethod:RequiredMethod=RequiredMethod;
+trait:TraitFirst:Implementation,RequiredMethod:Implementation=Implementation;RequiredMethod=RequiredMethod;
+trait:RequirementFirst:RequiredMethod,Implementation:RequiredMethod=RequiredMethod;Implementation=Implementation;
+own:OwnImplementation:Nested:Nested=Nested;
+RequiredMethod

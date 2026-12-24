@@ -1,0 +1,117 @@
+sqlite
+1 1
+2 1
+3 1
+array(5) {
+  ["id"]=>
+  int(1)
+  ["email"]=>
+  string(6) "a@x.io"
+  ["age"]=>
+  int(30)
+  ["score"]=>
+  float(1.5)
+  ["note"]=>
+  NULL
+}
+array(5) {
+  [0]=>
+  int(3)
+  [1]=>
+  string(6) "c@x.io"
+  [2]=>
+  int(30)
+  [3]=>
+  float(0)
+  [4]=>
+  string(13) "?:not_a_param"
+}
+bool(false)
+Array
+(
+    [a@x.io] => 30
+    [b@x.io] => 25
+    [c@x.io] => 30
+)
+Array
+(
+    [30] => Array
+        (
+            [0] => a@x.io
+            [1] => c@x.io
+        )
+
+    [25] => Array
+        (
+            [0] => b@x.io
+        )
+
+)
+Array
+(
+    [a@x.io] => Array
+        (
+            [age] => 30
+            [1] => 30
+            [id] => 1
+            [2] => 1
+        )
+
+    [b@x.io] => Array
+        (
+            [age] => 25
+            [1] => 25
+            [id] => 2
+            [2] => 2
+        )
+
+    [c@x.io] => Array
+        (
+            [age] => 30
+            [1] => 30
+            [id] => 3
+            [2] => 3
+        )
+
+)
+c@x.io,b@x.io,a@x.io
+int(3)
+stdClass b@x.io it's
+User a@x.io ctor:a@x.io
+c@x.io
+Array
+(
+    [email] => a@x.io
+)
+PDOException | 23000 | SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: users.email | 23000
+SQLSTATE[HY000]: General error: 1 no such column: nope
+bool(true)
+3
+3
+bool(false)
+There is no active transaction
+'O''Reilly'
+bool(false)
+Array
+(
+    [0] => HY000
+    [1] => 1
+    [2] => near "SELEC": syntax error
+)
+Array
+(
+    [one] => 1
+    [two] => x
+    [three] => 
+    [four] => 2.5
+)
+array(2) {
+  ["one"]=>
+  string(1) "1"
+  ["f"]=>
+  string(3) "2.5"
+}
+Array
+(
+    [0] => drivers-ok
+)

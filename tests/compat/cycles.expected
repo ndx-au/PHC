@@ -1,0 +1,102 @@
+object(stdClass)#1 (2) {
+  ["self"]=>
+  *RECURSION*
+  ["list"]=>
+  array(2) {
+    [0]=>
+    int(1)
+    [1]=>
+    *RECURSION*
+  }
+}
+stdClass Object
+(
+    [self] => stdClass Object
+ *RECURSION*
+    [list] => Array
+        (
+            [0] => 1
+            [1] => stdClass Object
+ *RECURSION*
+        )
+
+)
+
+(object) array(
+   'self' => NULL,
+   'list' => 
+  array (
+    0 => 1,
+    1 => NULL,
+  ),
+)
+object(Node)#2 (3) {
+  ["name"]=>
+  string(1) "x"
+  ["next"]=>
+  object(Node)#3 (3) {
+    ["name"]=>
+    string(1) "y"
+    ["next"]=>
+    *RECURSION*
+    ["children"]=>
+    array(0) {
+    }
+  }
+  ["children"]=>
+  array(1) {
+    [0]=>
+    object(Node)#3 (3) {
+      ["name"]=>
+      string(1) "y"
+      ["next"]=>
+      *RECURSION*
+      ["children"]=>
+      array(0) {
+      }
+    }
+  }
+}
+Node Object
+(
+    [name] => x
+    [next] => Node Object
+        (
+            [name] => y
+            [next] => Node Object
+ *RECURSION*
+            [children] => Array
+                (
+                )
+
+        )
+
+    [children] => Array
+        (
+            [0] => Node Object
+                (
+                    [name] => y
+                    [next] => Node Object
+ *RECURSION*
+                    [children] => Array
+                        (
+                        )
+
+                )
+
+        )
+
+)
+
+bool(false)
+Recursion detected
+O:4:"Node":3:{s:4:"name";s:1:"x";s:4:"next";O:4:"Node":3:{s:4:"name";s:1:"y";s:4:"next";r:1;s:8:"children";a:0:{}}s:8:"children";a:1:{i:0;r:3;}}
+bool(true)
+bool(true)
+y
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+6
+{"level":2,"inner":{"level":1,"inner":{"level":0,"inner":[]}}}

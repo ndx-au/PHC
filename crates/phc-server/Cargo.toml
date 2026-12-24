@@ -1,0 +1,45 @@
+[package]
+name = "phc-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+ndx = ["phc-ext/ndx"]
+ndx-ingress = ["ndx", "phc-ext/ndx-ingress"]
+default = ["xsl3", "markdown-xml"]
+xsl3 = ["phc-ext/xsl3"]
+markdown-xml = ["phc-ext/markdown-xml"]
+
+[dependencies]
+phc-value.workspace = true
+phc-syntax.workspace = true
+phc-vm.workspace = true
+phc-ext.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+multer.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+tempfile.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+sha2 = "0.10"
+hex = "0.4"
+rustix = { version = "1", features = ["process", "fs"] }
+
+[target.'cfg(target_os = "openbsd")'.dependencies]
+rustix = { version = "1", features = ["event"] }

@@ -1,0 +1,13 @@
+0
+1
+0
+0
+0
+0
+-1
+0
+0
+0
+0
+substr_compare(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+substr_compare(): Argument #4 ($length) must be greater than or equal to 0

@@ -1,0 +1,68 @@
+[package]
+name = "phc-security-fuzz"
+version = "0.0.0"
+publish = false
+license = "MIT OR Apache-2.0"
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libfuzzer-sys = "=0.4.10"
+phc-syntax = { path = "../crates/phc-syntax", version = "0.1.0" }
+phc-server = { path = "../crates/phc-server", version = "0.1.0" }
+phc-ext = { path = "../crates/phc-ext", version = "0.1.0" }
+phc-vm = { path = "../crates/phc-vm", version = "0.1.0" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt"] }
+
+[[bin]]
+name = "php_parser"
+path = "fuzz_targets/php_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fastcgi_params"
+path = "fuzz_targets/fastcgi_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "native_inputs"
+path = "fuzz_targets/native_inputs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "array_walk_refs"
+path = "fuzz_targets/array_walk_refs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fastcgi_transport"
+path = "fuzz_targets/fastcgi_transport.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multipart_body"
+path = "fuzz_targets/multipart_body.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,15 @@
+string(8) ""module""
+string(1) "7"
+{"extension_type":"module","count":7}
+string(3) "123"
+{"override":"Value"}
+bool(false)
+bool(true)
+string(46) "Non-backed enums have no default serialization"
+string(3) "[0]"
+bool(true)
+11:Non-backed enums have no default serialization
+string(1) "0"
+bool(true)
+string(3) "[0]"
+bool(true)

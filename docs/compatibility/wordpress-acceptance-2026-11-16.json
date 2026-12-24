@@ -1,0 +1,307 @@
+{
+  "schema": 1,
+  "date": "2026-11-16",
+  "scope": "Local Linux x86_64; uncommitted runtime/harness changes; hosted evidence remains open",
+  "runs": [
+    {
+      "schema": 1,
+      "application": "wordpress",
+      "engine": "mariadb",
+      "runtime": "phc",
+      "checks": [
+        {
+          "name": "fresh-web-install",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "login-dashboard",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "invalid-rest-nonce-denied",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "rest-create-publish",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "first-and-concurrent-media-persistence",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "block-editor-save",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "media-upload-through-browser",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "permalink-public-content",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "restart-session-content-media",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "logout-and-unauthorised-denial",
+          "kind": "browser-and-api",
+          "passed": true
+        }
+      ],
+      "provenance": {
+        "revision": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+        "tracked_diff_sha256": "27c697cee346cfb0634631185109d43de6c2d68e3e39cd30023b885fa03b443b",
+        "runner_sha256": "fc1702f7be09c90b8a34c73d9a80b792e28ab48e99b55e2318262665a6766837",
+        "lock_sha256": "dff3a441530d189f19d18420c5f773e52450cab1b1c65f85e3788d19f3ec511f",
+        "binary_sha256": "e0fc99c6bca78a0a46667e63a595150fa2b5af4123c4dd170788fcdb6480038b"
+      },
+      "passed": true,
+      "cleanup_passed": true,
+      "stage": "complete",
+      "fixture": {
+        "version": "7.1.3",
+        "archive_sha256": "eb58a90ed55147f90f7bd55d0d3334960a69b7e8a4cc142c8ddfea8965218227",
+        "image": "mariadb@sha256:611a2fcc5fa7c6ceb8644c6f74b25ede004ff6c3a6b38c8f8c23d3bbf6c26430"
+      },
+      "browser": "159.0.8154.6",
+      "elapsed_seconds": 319.542
+    },
+    {
+      "schema": 1,
+      "application": "wordpress",
+      "engine": "mysql",
+      "runtime": "phc",
+      "checks": [
+        {
+          "name": "fresh-web-install",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "login-dashboard",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "invalid-rest-nonce-denied",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "rest-create-publish",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "first-and-concurrent-media-persistence",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "block-editor-save",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "media-upload-through-browser",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "permalink-public-content",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "restart-session-content-media",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "logout-and-unauthorised-denial",
+          "kind": "browser-and-api",
+          "passed": true
+        }
+      ],
+      "provenance": {
+        "revision": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+        "tracked_diff_sha256": "27c697cee346cfb0634631185109d43de6c2d68e3e39cd30023b885fa03b443b",
+        "runner_sha256": "fc1702f7be09c90b8a34c73d9a80b792e28ab48e99b55e2318262665a6766837",
+        "lock_sha256": "dff3a441530d189f19d18420c5f773e52450cab1b1c65f85e3788d19f3ec511f",
+        "binary_sha256": "e0fc99c6bca78a0a46667e63a595150fa2b5af4123c4dd170788fcdb6480038b"
+      },
+      "passed": true,
+      "cleanup_passed": true,
+      "stage": "complete",
+      "fixture": {
+        "version": "7.1.3",
+        "archive_sha256": "eb58a90ed55147f90f7bd55d0d3334960a69b7e8a4cc142c8ddfea8965218227",
+        "image": "mysql@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902"
+      },
+      "browser": "159.0.8154.6",
+      "elapsed_seconds": 331.738
+    },
+    {
+      "schema": 1,
+      "application": "wordpress",
+      "engine": "mariadb",
+      "runtime": "php-reference",
+      "checks": [
+        {
+          "name": "fresh-web-install",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "login-dashboard",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "invalid-rest-nonce-denied",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "rest-create-publish",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "first-and-concurrent-media-persistence",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "block-editor-save",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "media-upload-through-browser",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "permalink-public-content",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "restart-session-content-media",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "logout-and-unauthorised-denial",
+          "kind": "browser-and-api",
+          "passed": true
+        }
+      ],
+      "provenance": {
+        "revision": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+        "tracked_diff_sha256": "27c697cee346cfb0634631185109d43de6c2d68e3e39cd30023b885fa03b443b",
+        "runner_sha256": "fc1702f7be09c90b8a34c73d9a80b792e28ab48e99b55e2318262665a6766837",
+        "lock_sha256": "dff3a441530d189f19d18420c5f773e52450cab1b1c65f85e3788d19f3ec511f",
+        "binary_sha256": "c984d1f078b3b0c457520723e36ab0fdf34d53a587495784228e2e52e7e23e44"
+      },
+      "passed": true,
+      "cleanup_passed": true,
+      "stage": "complete",
+      "fixture": {
+        "version": "7.1.3",
+        "archive_sha256": "eb58a90ed55147f90f7bd55d0d3334960a69b7e8a4cc142c8ddfea8965218227",
+        "image": "mariadb@sha256:611a2fcc5fa7c6ceb8644c6f74b25ede004ff6c3a6b38c8f8c23d3bbf6c26430"
+      },
+      "browser": "159.0.8154.6",
+      "elapsed_seconds": 41.973
+    },
+    {
+      "schema": 1,
+      "application": "wordpress",
+      "engine": "mysql",
+      "runtime": "php-reference",
+      "checks": [
+        {
+          "name": "fresh-web-install",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "login-dashboard",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "invalid-rest-nonce-denied",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "rest-create-publish",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "first-and-concurrent-media-persistence",
+          "kind": "api",
+          "passed": true
+        },
+        {
+          "name": "block-editor-save",
+          "kind": "browser",
+          "passed": true
+        },
+        {
+          "name": "media-upload-through-browser",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "permalink-public-content",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "restart-session-content-media",
+          "kind": "browser-and-api",
+          "passed": true
+        },
+        {
+          "name": "logout-and-unauthorised-denial",
+          "kind": "browser-and-api",
+          "passed": true
+        }
+      ],
+      "provenance": {
+        "revision": "f1c38a602c96facbccaaeb289a322309a237dfd9",
+        "tracked_diff_sha256": "27c697cee346cfb0634631185109d43de6c2d68e3e39cd30023b885fa03b443b",
+        "runner_sha256": "fc1702f7be09c90b8a34c73d9a80b792e28ab48e99b55e2318262665a6766837",
+        "lock_sha256": "dff3a441530d189f19d18420c5f773e52450cab1b1c65f85e3788d19f3ec511f",
+        "binary_sha256": "c984d1f078b3b0c457520723e36ab0fdf34d53a587495784228e2e52e7e23e44"
+      },
+      "passed": true,
+      "cleanup_passed": true,
+      "stage": "complete",
+      "fixture": {
+        "version": "7.1.3",
+        "archive_sha256": "eb58a90ed55147f90f7bd55d0d3334960a69b7e8a4cc142c8ddfea8965218227",
+        "image": "mysql@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902"
+      },
+      "browser": "159.0.8154.6",
+      "elapsed_seconds": 53.323
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+[package]
+name = "phc-ext"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+ndx = ["dep:hyper", "dep:hyper-util", "dep:tokio", "dep:http-body-util"]
+ndx-ingress = ["ndx"]
+default = ["xsl3", "markdown-xml"]
+xsl3 = ["dep:xee-xslt-compiler", "dep:xee-interpreter", "dep:xee-name"]
+markdown-xml = ["dep:comrak"]
+
+[dependencies]
+http-body-util = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+phc-value.workspace = true
+phc-syntax.workspace = true
+phc-vm.workspace = true
+cap-std = "4.0.3"
+indexmap.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+fancy-regex.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+md-5.workspace = true
+hmac.workspace = true
+hex.workspace = true
+bytes.workspace = true
+base64.workspace = true
+rand.workspace = true
+argon2.workspace = true
+bcrypt.workspace = true
+time.workspace = true
+tz-rs.workspace = true
+tzdb_data.workspace = true
+ureq.workspace = true
+crc32fast.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+rusqlite.workspace = true
+postgres.workspace = true
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls-ring"] }
+rustls.workspace = true
+webpki-roots.workspace = true
+tokio-postgres-rustls.workspace = true
+rustix = { version = "1", features = ["fs"] }
+flate2.workspace = true
+quick-xml.workspace = true
+image.workspace = true
+saphyr = { workspace = true }
+saphyr-parser.workspace = true
+xxhash-rust.workspace = true
+aes.workspace = true
+cbc.workspace = true
+ctr.workspace = true
+aes-gcm.workspace = true
+ring.workspace = true
+x509-parser.workspace = true
+xee-xslt-compiler = { workspace = true, optional = true }
+xee-interpreter = { workspace = true, optional = true }
+xee-name = { workspace = true, optional = true }
+xee-xpath = { workspace = true }
+xot = { workspace = true }
+comrak = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,13 @@
+{
+    "name": "phc/symfony-profile",
+    "description": "PHC qualification fixture for Symfony Routing and HttpFoundation",
+    "type": "project",
+    "license": "(MIT OR Apache-2.0)",
+    "require": {
+        "php": "8.4.*",
+        "ext-pdo_sqlite": "*",
+        "symfony/http-foundation": "7.4.*",
+        "symfony/routing": "7.4.*"
+    },
+    "config": { "allow-plugins": false }
+}

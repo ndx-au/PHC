@@ -1,0 +1,15 @@
+BranchContract,OtherContract,RootContract
+BranchContract,OtherContract,RootContract
+BranchContract,OtherContract,RootContract
+BranchContract,OtherContract,RootContract
+BranchContract,CompositeContract,OtherContract,RootContract
+BranchContract,CompositeContract,OtherContract,RootContract
+BranchContract,OtherContract,RootContract
+BranchContract,OtherContract,RootContract
+bool(true)
+ParentEntity
+array(0) {
+}
+bool(false)
+BranchContract,OtherContract,RootContract
+CaseSensitiveEntity

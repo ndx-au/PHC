@@ -1,0 +1,106 @@
+name: Application acceptance
+on:
+  workflow_dispatch:
+  workflow_call:
+  schedule:
+    - cron: '13 5 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: application-acceptance-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  wordpress:
+    name: WordPress (${{ matrix.engine }}, ${{ matrix.runtime }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [mariadb, mysql]
+        runtime: [phc, php-reference]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.4'
+          extensions: mysqli, gd, mbstring, xml, curl
+          coverage: none
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Build exact PHC revision
+        if: matrix.runtime == 'phc'
+        run: cargo build --release -p phc-cli --locked
+      - name: Install browser prerequisites
+        run: |
+          mkdir -p scratch dist/acceptance
+          python3 -m venv scratch/acceptance-tools
+          scratch/acceptance-tools/bin/pip install -r scripts/requirements-acceptance.txt
+          scratch/acceptance-tools/bin/python -m playwright install --with-deps chromium
+      - name: Fresh browser and API acceptance
+        env:
+          PHC_ACCEPT_ENGINE: ${{ matrix.engine }}
+          PHC_ACCEPT_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          phc_accept_args=(--engine "$PHC_ACCEPT_ENGINE" --output dist/acceptance/result.json)
+          if [ "$PHC_ACCEPT_RUNTIME" = php-reference ]; then
+            phc_accept_args+=(--reference)
+          fi
+          scratch/acceptance-tools/bin/python scripts/accept-wordpress.py "${phc_accept_args[@]}"
+      - name: Retain public-safe results only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wordpress-${{ matrix.engine }}-${{ matrix.runtime }}
+          path: dist/acceptance/result.json
+          if-no-files-found: error
+          retention-days: 30
+  drupal:
+    name: Drupal (${{ matrix.backend }}, ${{ matrix.runtime }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [sqlite, pgsql]
+        runtime: [phc, php-reference]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
+        with:
+          php-version: '8.4'
+          extensions: sqlite3, pdo_sqlite, pgsql, pdo_pgsql, gd, mbstring, xml, curl
+          coverage: none
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Build exact PHC revision
+        if: matrix.runtime == 'phc'
+        run: cargo build --release -p phc-cli --locked
+      - name: Install browser and Composer prerequisites
+        run: |
+          mkdir -p scratch dist/acceptance
+          sudo apt-get update
+          sudo apt-get install -y composer
+          python3 -m venv scratch/acceptance-tools
+          scratch/acceptance-tools/bin/pip install -r scripts/requirements-acceptance.txt
+          scratch/acceptance-tools/bin/python -m playwright install --with-deps chromium
+      - name: Fresh browser acceptance
+        env:
+          PHC_ACCEPT_BACKEND: ${{ matrix.backend }}
+          PHC_ACCEPT_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          phc_accept_args=(--backend "$PHC_ACCEPT_BACKEND" --output dist/acceptance/result.json)
+          if [ "$PHC_ACCEPT_RUNTIME" = php-reference ]; then
+            phc_accept_args+=(--reference)
+          fi
+          scratch/acceptance-tools/bin/python scripts/accept-drupal.py "${phc_accept_args[@]}"
+      - name: Retain public-safe results only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drupal-${{ matrix.backend }}-${{ matrix.runtime }}
+          path: dist/acceptance/result.json
+          if-no-files-found: error
+          retention-days: 30

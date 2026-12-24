@@ -1,0 +1,23 @@
+[package]
+name = "phc-vm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+phc-value.workspace = true
+phc-syntax.workspace = true
+indexmap.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+cap-std = "4.0.3"
+
+[dev-dependencies]
+tempfile.workspace = true

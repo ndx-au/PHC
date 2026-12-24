@@ -1,0 +1,15 @@
+connect=1
+errno=0
+charset_set=1
+charset=utf8mb4
+insert=1 affected=1
+num=2 fields=3
+field=id
+1|alpha|NULL
+2|beta|'O\'Reilly
+line'
+assoc=alpha
+bad=false failed=1
+ping=1
+select_db=1
+closed

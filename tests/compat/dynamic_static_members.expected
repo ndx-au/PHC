@@ -1,0 +1,13 @@
+DynamicTarget:one
+DynamicTarget:two
+instance:inside
+int(7)
+int(7)
+constant name rejected
+int(9)
+int(11)
+name:VALUE,load:LateConstant,name:go,load:LateMethod
+DynamicTarget:single:1
+DynamicChild
+literal dynamic class rejected
+method name rejected

@@ -1,0 +1,7 @@
+{
+  "version": "11.4.11",
+  "project": "drupal/recommended-project",
+  "composer_json_sha256": "d04a7a37b3dbde5b853942fa5fb798f804de9f0e438a4122343aa3c590a4c565",
+  "composer_lock_sha256": "d808e4377187c624130f76f86e4b3ef3524e8b53f344588a5e81cbcff2977f9b",
+  "postgres_image": "postgres:16-alpine"
+}

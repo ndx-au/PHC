@@ -1,0 +1,4 @@
+# Tooling-only, exact-version license decision. No production crate/advisory is exempted.
+# libfuzzer-sys declares (MIT OR Apache-2.0) AND NCSA; see its packaged README/Cargo.toml.
+# Preserve upstream notices if redistributing the fuzzer; it is not in the runtime bundle.
+exceptions = [{ crate = "libfuzzer-sys@=0.4.10", allow = ["NCSA"] }]

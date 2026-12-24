@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "application": "drupal",
+  "backend": "pgsql",
+  "runtime": "phc",
+  "provenance": {
+    "revision": "22e4a56d4cfce9d5ea9fb3c12b4a737b104363e6",
+    "tracked_diff_sha256": "55c337d128f88733cfb240e122b4cd95a0edcdcbe982cc3314cce27caa09323b",
+    "runner_sha256": "539d335abbaa94acec943401a0cb549d4614317ad195e9848f34c414a9cee67c",
+    "lock_sha256": "0cf4f59fbc5ad072b02cd73e5687c66dc63dca8972c0cf9d3e7aa58e768a2377",
+    "binary_sha256": "91c7ad582c466d85ad3bdc59c19079fe36007c7a0db8c06f0136a8bf7fe595f3",
+    "server_helper_sha256": "1e89b23d8aba72885d5e452614da3b8c5f3c51fc581810ccd4860236db374a63",
+    "fixture_helper_sha256": "6ddc16a50f5a2ec0a93e1c70ddd259da667ad827f24d7429254e78206da9f994"
+  },
+  "checks": [],
+  "passed": false,
+  "cleanup_passed": true,
+  "execution": {
+    "backend": "supervised",
+    "workers": 2,
+    "worker_memory_mb": 768
+  },
+  "stage": "web-install-standard-profile",
+  "fixture": {
+    "version": "11.4.11",
+    "composer_lock_sha256": "d808e4377187c624130f76f86e4b3ef3524e8b53f344588a5e81cbcff2977f9b",
+    "image": "postgres@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777",
+    "pg_trgm": "1.6"
+  },
+  "browser": "159.0.8154.6",
+  "error_type": "CheckFailed",
+  "elapsed_seconds": 682.817
+}

@@ -1,0 +1,62 @@
+6|5
+de|empty
+007|-=ab-=-
+Hello World-foo Bar_baz|élan|aBC
+The quick brown
+fox sat over
+the lazy dog
+xx||12
+a,b,,c|a,b
+cc|3
+Hello There
+03.14|ab    |*****pad|ff|FF|10|101|1.234568e+4|+5|3
+hello world %
+1,234,568|1,234,567.89|1.234,50|1
+&lt;a href=&#039;x&#039;&gt;T&amp;amp;C &quot;q&quot;&lt;/a&gt;
+a &amp; b
+<p>café 'x' &amp;
+Hello World
+a<br />
+b|O\'Re\"il|O'Re
+cba|ababab|Ho ell|Hello world
+-1|0|0|1|-1
+int(2)
+int(3)
+int(2)
+bool(false)
+bool(true)
+bool(true)
+bool(true)
+@example.com|user|/c
+2|John O'reilly
+ab|cd|
+Array
+(
+    [0] => ab
+    [1] => cd
+    [2] => e
+)
+["a","\u00f1","b"]
+éllo|HÉLLO|2
+3|4|R163
+900150983cd24fb0d6963f7d28e17f72|a9993e364706816aba3e25717850c26c9cd0d89d|891568578
+aGkgdGhlcmU/|hi there?
+616263|abc
+a+b%26c%3Dd%2F%C3%A9|a%20b%26c|a b c
+a=1&b%5B0%5D=1&b%5B1%5D=2&c=x+y
+x&lt;y|1\+1=2\?
+2024-03-07
+12|26|10|34|1000
+1500|y|n|y
+Hello_World|1|[ -2.3]
+7
+$20.00
+int(-1)
+bool(true)
+bool(true)
+bool(false)
+bool(true)
+bool(true)
+25,Bob
+0.3|1.0E+100|7|-0|0.33333333333333
+eol|9223372036854775807|8

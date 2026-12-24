@@ -1,0 +1,36 @@
+name: Coverage-guided security fuzzing
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '47 4 * * 1'
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-10-24 --profile minimal
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo +stable fmt --manifest-path fuzz/Cargo.toml -- --check
+      - run: cargo +stable install cargo-fuzz --version 0.13.1 --locked
+      - run: cargo +stable install cargo-audit --version 0.22.2 --locked
+      - run: cargo +stable install cargo-deny --version 0.20.2 --locked
+      - run: cargo +stable audit --file fuzz/Cargo.lock
+      - run: cargo +stable deny --manifest-path fuzz/Cargo.toml --locked check
+      - name: Bounded instrumented campaigns
+        env:
+          PHC_FUZZ_SECONDS: '60'
+        run: scripts/fuzz-security.sh
+      - name: Retain corpus and failure inputs for review
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: phc-security-fuzz-inputs
+          path: |
+            fuzz/corpus
+            fuzz/artifacts
+          retention-days: 30

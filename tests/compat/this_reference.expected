@@ -1,0 +1,7 @@
+callback=owner
+initialized
+separate=1
+capture-null=1
+receiver=initialized
+fresh=1
+Using $this when not in object context

@@ -1,0 +1,8 @@
+0:keep:1:KeyFilter
+1:keep2:3:KeyFilter
+1:2;3:4;
+drop:integer:ChildCallback;no:integer:ChildCallback;
+bool(true)
+bool(true)
+7,8
+child failure
