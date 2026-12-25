@@ -29,6 +29,16 @@ class FixtureTests(unittest.TestCase):
                       'container': 'synthetic-container', 'reference': False}
         fixture.save_state(self.root, self.state)
 
+    def test_postgres_waits_for_tcp_after_socket_only_initialization(self):
+        with patch.object(fixture.time, 'sleep') as sleep, patch.object(
+                fixture, 'command', side_effect=[SimpleNamespace(returncode=2),
+                                                 SimpleNamespace(returncode=0)]) as probe:
+            fixture.wait_for_postgres('synthetic-container')
+        sleep.assert_called_once_with(0.5)
+        for attempt in probe.call_args_list:
+            self.assertEqual(attempt.args[:6], ('docker', 'exec', 'synthetic-container',
+                                                'pg_isready', '-h', '127.0.0.1'))
+
     def test_retained_nested_external_and_symlink_roots_are_rejected(self):
         link = self.repo / 'scratch/drupal-acceptance-link'
         link.symlink_to(self.repo, target_is_directory=True)
