@@ -75,13 +75,7 @@ impl RequestIsolate {
         let PhpValue::Array(array) = value else {
             return value.clone();
         };
-        if array.is_empty() {
-            return value.clone();
-        }
-        let needs_walk = array
-            .iter()
-            .any(|(k, v)| array.reference(&k).is_some() || matches!(v, PhpValue::Array(_)));
-        if !needs_walk {
+        if array.is_reference_free() {
             return value.clone();
         }
         fn snapshot(
@@ -118,6 +112,8 @@ impl RequestIsolate {
                         .unwrap_or_default();
                     seen_refs.remove(&id);
                     Some(updated)
+                } else if matches!(v, PhpValue::Array(child) if child.is_reference_free()) {
+                    None
                 } else if matches!(v, PhpValue::Array(_)) {
                     Some(snapshot(iso, v, seen_refs, seen_arrays, depth + 1))
                 } else {

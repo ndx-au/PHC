@@ -61,6 +61,7 @@ impl PathSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     Read,
+    Argument,
     Quiet,
     Write,
     Remove,
@@ -84,7 +85,8 @@ pub enum Op {
     Swap,
     PropertyArgument(u32),
     LocalArgument(u16),
-    DimArgument(u16),
+    DimArgument(u16, Option<u16>),
+    ExtendDimArgument,
     ReturnedArgument,
     BindArgument {
         callee: u32,
@@ -544,7 +546,8 @@ fn verify_body(
                 (1, 1, true, None)
             }
             Op::ReturnedArgument => (1, 1, true, None),
-            Op::LocalArgument(slot) | Op::DimArgument(slot) => {
+            Op::ExtendDimArgument => (2, 1, true, None),
+            Op::LocalArgument(slot) | Op::DimArgument(slot, _) => {
                 if slot as usize >= local_count {
                     return Err(VerifyError::LocalOutOfBounds {
                         pc,
@@ -553,7 +556,7 @@ fn verify_body(
                     });
                 }
                 (
-                    if matches!(op, Op::DimArgument(_)) {
+                    if matches!(op, Op::DimArgument(..)) {
                         2
                     } else {
                         1
@@ -1415,8 +1418,34 @@ impl Compiler {
                     None => None,
                     Some(_) => Some(self.allocate_slot(&format!("\0key{}", self.code.len()))?),
                 };
+                let mut root = iterable;
+                while let Expr::ArrayDimFetch { target, .. } = root {
+                    root = target;
+                }
+                let bind_source = *by_ref
+                    && !matches!(iterable, Expr::Variable(_))
+                    && matches!(
+                        root,
+                        Expr::Variable(_)
+                            | Expr::VariableVariable(_)
+                            | Expr::StaticProperty { .. }
+                            | Expr::PropertyFetch {
+                                nullsafe: false,
+                                ..
+                            }
+                    );
                 let source = if *by_ref && let Expr::Variable(name) = iterable {
                     self.intern_local(name)?
+                } else if bind_source {
+                    // Hold the original container across iterations. Evaluate a
+                    // dynamic receiver and dimension expressions exactly once.
+                    let name = format!("\0bound_iter{}", self.code.len());
+                    let temp = self.allocate_slot(&name)?;
+                    let path = self.path(iterable)?;
+                    let dest = self.path(&Expr::Variable(name))?;
+                    self.emit(Op::Access(path, Access::Bind(dest)))?;
+                    self.emit(Op::Pop)?;
+                    temp
                 } else {
                     let temp = self.allocate_slot(&format!("\0iter{}", self.code.len()))?;
                     self.compile_expr(iterable)?;
@@ -1456,7 +1485,9 @@ impl Compiler {
                 for jump in ctx.break_patches {
                     self.patch_jump(jump, self.code.len())?;
                 }
-                if !by_ref {
+                if bind_source {
+                    self.emit(Op::Unset(source))?;
+                } else if !by_ref {
                     self.emit(Op::PushNull)?;
                     self.emit(Op::StoreLocalPop(source))?;
                 }
@@ -1845,8 +1876,12 @@ impl Compiler {
         }
         Ok(labels)
     }
-    fn argument(&mut self, value: &Expr) -> Result<(), CompileError> {
+    fn argument(&mut self, value: &Expr, invoke_position: Option<u16>) -> Result<(), CompileError> {
         match value {
+            Expr::StaticProperty { .. } => {
+                let path = self.path(value)?;
+                self.emit(Op::Access(path, Access::Argument))?;
+            }
             Expr::PropertyFetch {
                 target,
                 property,
@@ -1869,7 +1904,23 @@ impl Compiler {
                 let slot = self.allocate_slot(var)?;
                 self.compile_expr(target)?;
                 self.compile_expr(index)?;
-                self.emit(Op::DimArgument(slot))?;
+                self.emit(Op::DimArgument(slot, invoke_position))?;
+            }
+            Expr::ArrayDimFetch {
+                target,
+                index: Some(index),
+            } if matches!(
+                target.as_ref(),
+                Expr::PropertyFetch { .. }
+                    | Expr::StaticProperty { .. }
+                    | Expr::ArrayDimFetch { .. }
+            ) =>
+            {
+                // Preserve the receiver and each evaluated key for a possible
+                // by-reference parameter, even when dispatch is dynamic.
+                self.argument(target, None)?;
+                self.compile_expr(index)?;
+                self.emit(Op::ExtendDimArgument)?;
             }
             Expr::Variable(var) => {
                 self.compile_expr(value)?;
@@ -1890,10 +1941,12 @@ impl Compiler {
         kind: InvokeKind,
         line: u32,
     ) -> Result<(), CompileError> {
-        for arg in args {
-            self.argument(&arg.value)?;
-        }
         let argc = u16::try_from(args.len()).map_err(|_| CompileError::ChunkTooLarge)?;
+        let mut positional = true;
+        for (position, arg) in args.iter().enumerate() {
+            positional &= arg.name.is_none() && !arg.unpack;
+            self.argument(&arg.value, positional.then_some(position as u16))?;
+        }
         self.current_line = line;
         let labels = self.labels_for(args)?;
         self.emit(Op::Invoke { kind, argc, labels })?;
@@ -2640,7 +2693,7 @@ impl Compiler {
                     if arg.name.is_some() || arg.unpack {
                         return Err(CompileError::Unsupported("complex method argument"));
                     }
-                    self.argument(&arg.value)?;
+                    self.argument(&arg.value, None)?;
                 }
                 let argc = u16::try_from(args.len())
                     .map_err(|_| CompileError::Unsupported("argument count"))?;
@@ -2939,12 +2992,14 @@ impl Compiler {
                             position: position as u16,
                         })?;
                     } else {
-                        self.argument(&arg.value)?;
+                        self.argument(&arg.value, None)?;
                         if !complex
                             && let Some(callee) = name_const
                             && matches!(
                                 arg.value,
-                                Expr::ArrayDimFetch { .. } | Expr::PropertyFetch { .. }
+                                Expr::ArrayDimFetch { .. }
+                                    | Expr::PropertyFetch { .. }
+                                    | Expr::StaticProperty { .. }
                             )
                         {
                             self.emit(Op::BindArgument {

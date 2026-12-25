@@ -118,6 +118,7 @@ impl RequestIsolate {
         spec: PathSpec,
         action: Access,
         inputs: &mut [PhpValue],
+        argument: &mut Option<LPath>,
     ) -> Result<PhpValue, VmSignal> {
         let pos = if let Access::Element(keyed) = action {
             1 + usize::from(keyed)
@@ -158,7 +159,7 @@ impl RequestIsolate {
                 self.unset_path(&path)?;
                 Ok(PhpValue::Null)
             }
-            Access::Read | Access::Quiet => {
+            Access::Read | Access::Argument | Access::Quiet => {
                 if action == Access::Quiet
                     && self
                         .property_contract(&path.base)
@@ -167,10 +168,16 @@ impl RequestIsolate {
                     return Ok(PhpValue::Null);
                 }
                 self.property_access(&path.base)?;
-                if action == Access::Read && matches!(path.base, LBase::StaticProp(..)) {
-                    return self.read_initialized_property(&path);
+                let value = if action != Access::Quiet && matches!(path.base, LBase::StaticProp(..))
+                {
+                    self.read_initialized_property(&path)?
+                } else {
+                    self.read_path(&path).unwrap_or_default()
+                };
+                if action == Access::Argument {
+                    *argument = Some(path);
                 }
-                Ok(self.read_path(&path).unwrap_or_default())
+                Ok(value)
             }
             Access::Write => {
                 let value = std::mem::take(&mut inputs[end]);

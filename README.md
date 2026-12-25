@@ -10,7 +10,7 @@ PHC has passed documented application acceptance workloads for stock Drupal 11 (
 
 **Need secure service-to-service communication?** Optional integration with [ndx-ip](https://github.com/ndx-au/ndx-ip) lets two network-disabled PHP applications communicate over hybrid post-quantum TLS 1.3 (`X25519MLKEM768` / `SecP384r1MLKEM1024`) with zero TCP listener on the backend and **no NDX Sentinel installation or subscription required**. You control the identities and infrastructure.
 
-**Pre-release.** Suitable for evaluation, compatibility testing, and contributions. Production qualification is ongoing.
+**v0.1.0-alpha.1 is an experimental alpha.** Use it for evaluation and compatibility testing. PHC has yet to qualify for 1.0 GA. See the [changelog](CHANGELOG.md) for changes and known limits.
 
 [User Manual](docs/manual/README.md) · [Compatibility](docs/compatibility.md) · [Extension matrix](docs/compatibility/extension-matrix.md) · [PHP-to-PHP NDX Demo](examples/ndx-php-to-php/README.md) · [Security Model](SECURITY.md) · [Roadmap](ROADMAP.md)
 
@@ -57,7 +57,9 @@ See [examples/ndx-php-to-php](examples/ndx-php-to-php/README.md) and the [archit
 
 ## Pre-Release Readiness Matrix
 
-PHC is **pre-release**. Source is available for evaluation, compatibility testing, and contributions; production qualification is ongoing.
+PHC compiles PHP to three-address register bytecode. Workers share immutable compiled units and keep request state local. Fibers suspend VM frames and resume native callbacks without creating an OS thread per fiber.
+
+Extension coverage is [partial](docs/compatibility/extension-matrix.md). HTTP responses are buffered, and explicit SAPI flush is unsupported. The [P34 benchmarks](docs/decisions/p34-ndx-transport-and-1-0-gate.md) show performance gaps against PHP-FPM 8.4, including JSON processing.
 
 | Capability | Public status |
 |---|---|
@@ -69,10 +71,10 @@ PHC is **pre-release**. Source is available for evaluation, compatibility testin
 | Linux, OpenBSD 8.0, macOS arm64, and WSL2 | Linux cgroup v2, OpenBSD `RLIMIT_DATA`, macOS sampled RSS supervision, and WSL2 parity qualified |
 | NDX outbound calls and verified ingress | Implemented and opt-in (`--features ndx,ndx-ingress`) |
 | **M11** runtime and performance hardening | Completed (`53.5×` typed OOP, `58.1×` CoW array, `2,922×` DOM `loadXML`; see [P21](docs/decisions/p21-linux-qualification.md), [P22](docs/performance/p22-linux.md), [P23](docs/performance/p23-linux.md)) |
-| **M12–M15** pre-1.0 architecture redesign | Planned — ownership boundaries, 16-byte value/object foundation, unified iterative bytecode VM, 4 MiB default worker stacks (see [ROADMAP.md](ROADMAP.md)) |
+| **M12–M15** pre-1.0 architecture redesign | Implemented with 16-byte values and strings, 56-byte objects, a unified VM and a 4 MiB default PHP stack |
 | **R06** protocol coverage and sustained fuzzing | Open |
 | **R08** hosted provenance and independent rebuild | Open |
-| **R09** repository administration qualification | In progress (branch protection active on staging) |
+| **R09** repository administration qualification | Open |
 | **R13** native resource assurance | Open |
 | Production release | Pending qualification |
 
@@ -93,7 +95,7 @@ See the [release checklist](docs/release-checklist.md) and [remediation record](
 |-------|------|
 | `phc-value` | `PhpValue`, copy-on-write `PhpArray`, binary-safe strings |
 | `phc-syntax` | PHP 8 lexer (HTML / `<?php` / `<?=`) and parser |
-| `phc-vm` | Per-request isolate, safe-Rust bytecode VM + AST fallback, cycle-collecting GC, incremental memory metering, OOP |
+| `phc-vm` | Per-request isolate, register VM and immutable `CompiledUnit` repository, cycle-collecting GC, incremental memory metering, OOP |
 | `phc-ext` | Native stdlib: strings, arrays, PCRE, JSON, `pack`/`unpack`, OpenSSL, date, fs, `finfo`, cURL (`curl_multi_*`), GD (incl. WebP/alpha/rotate), DOM/SimpleXML/XPath 3.1 (`xee-xpath`/`xot`), PDO, `mysqli`, sessions, plus default-on `xsl3` (XSLT 3.0) and `markdown-xml` (CommonMark XML 1.0) |
 | `phc-server` | HTTP (Hyper) and optional FastCGI, upload guards, worker pool, Linux/OpenBSD/macOS/WSL2 supervision |
 | `phc-cli` | `phc` binary |

@@ -18,10 +18,10 @@ unsafe_code = "forbid"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libfuzzer-sys = "=0.4.13"
-phc-syntax = { path = "../crates/phc-syntax", version = "0.1.0" }
-phc-server = { path = "../crates/phc-server", version = "0.1.0" }
-phc-ext = { path = "../crates/phc-ext", version = "0.1.0" }
-phc-vm = { path = "../crates/phc-vm", version = "0.1.0" }
+phc-syntax = { path = "../crates/phc-syntax", version = "0.1.0-alpha.1" }
+phc-server = { path = "../crates/phc-server", version = "0.1.0-alpha.1" }
+phc-ext = { path = "../crates/phc-ext", version = "0.1.0-alpha.1" }
+phc-vm = { path = "../crates/phc-vm", version = "0.1.0-alpha.1" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt"] }
 

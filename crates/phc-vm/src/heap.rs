@@ -654,6 +654,11 @@ impl<'a> Trace<'a> {
                             && self.objects.insert(id)
                         {
                             if let Some(rid) = object.native_resource() {
+                                if let Some(resource) = iso.resources.get(rid) {
+                                    for child in resource.owned_objects() {
+                                        self.object(child)?;
+                                    }
+                                }
                                 if let Some(f) =
                                     iso.resources.get_downcast::<crate::fiber::FiberState>(rid)
                                 {

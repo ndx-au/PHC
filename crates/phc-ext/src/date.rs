@@ -14,6 +14,74 @@ use tz::{DateTime, LocalTimeType, TimeZoneRef, datetime::FoundDateTimeKind};
 #[derive(Default)]
 pub struct DateState {
     pub default_tz: Option<String>,
+    last_parse: ParseDiagnostics,
+}
+
+#[derive(Default)]
+struct ParseDiagnostics {
+    warnings: Vec<(usize, &'static str)>,
+    errors: Vec<(usize, &'static str)>,
+}
+
+impl ParseDiagnostics {
+    fn validate(&mut self, pos: usize, date: [i64; 3], time: [i64; 3]) {
+        let [y, m, d] = date;
+        let [h, i, s] = time;
+        if h > 23 || i > 59 || s > 59 {
+            self.warnings.push((pos, "The parsed time was invalid"));
+        }
+        if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y as i32, m as u32) as i64 {
+            self.warnings.push((pos, "The parsed date was invalid"));
+        }
+    }
+
+    fn value(&self) -> PhpValue {
+        if self.errors.is_empty() && self.warnings.is_empty() {
+            return PhpValue::Bool(false);
+        }
+        let mut out = phc_value::PhpArray::new();
+        for (count, key, entries) in [
+            ("warning_count", "warnings", &self.warnings),
+            ("error_count", "errors", &self.errors),
+        ] {
+            let mut messages = phc_value::PhpArray::new();
+            for &(position, message) in entries {
+                messages.insert(position as i64, PhpValue::from_string(message));
+            }
+            out.insert(count, PhpValue::Int(entries.len() as i64));
+            out.insert(key, crate::arr_val(messages));
+        }
+        crate::arr_val(out)
+    }
+}
+
+fn date_get_last_errors(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
+    Ok(iso.ext_state.get_mut::<DateState>().last_parse.value())
+}
+
+fn dt_last_errors(
+    iso: &mut RequestIsolate,
+    _this: Option<ObjectId>,
+    ctx: &mut CallContext,
+) -> NativeResult {
+    date_get_last_errors(iso, ctx)
+}
+
+fn create_datetime(
+    iso: &mut RequestIsolate,
+    text: &str,
+    base: i64,
+    zone: Zone,
+) -> Option<(i64, u32, Option<Zone>)> {
+    let report = &mut iso.ext_state.get_mut::<DateState>().last_parse;
+    *report = ParseDiagnostics::default();
+    let result = parse_datetime_with_report(text, base, zone, report);
+    if result.is_none() {
+        report
+            .errors
+            .push((0, "The timezone could not be found in the database"));
+    }
+    result
 }
 
 // ----- zones -----
@@ -775,6 +843,15 @@ pub fn apply_relative(local: PlainDateTime, rel: &Relative) -> Option<PlainDateT
 
 /// Parses a date/time string relative to `base_ts`. Returns (timestamp, micros, explicit zone).
 pub fn parse_datetime(text: &str, base_ts: i64, zone: Zone) -> Option<(i64, u32, Option<Zone>)> {
+    parse_datetime_with_report(text, base_ts, zone, &mut ParseDiagnostics::default())
+}
+
+fn parse_datetime_with_report(
+    text: &str,
+    base_ts: i64,
+    zone: Zone,
+    report: &mut ParseDiagnostics,
+) -> Option<(i64, u32, Option<Zone>)> {
     let base_local = zone.local(base_ts);
     let p = parse_text(text, base_local)?;
     if let Some(ts) = p.ts {
@@ -782,6 +859,7 @@ pub fn parse_datetime(text: &str, base_ts: i64, zone: Zone) -> Option<(i64, u32,
         let dt = apply_relative(local, &p.rel)?;
         return Some((dt.assume_utc().unix_timestamp(), 0, p.zone));
     }
+    report.validate(text.len() + 1, [p.y, p.m, p.d], [p.h, p.i, p.s]);
     let eff_zone = p.zone.unwrap_or(zone);
     let local = make_datetime(p.y, p.m, p.d, p.h, p.i, p.s)?;
     let dt = apply_relative(local, &p.rel)?;
@@ -803,6 +881,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("gmmktime", gmmktime),
         ("strtotime", strtotime),
         ("date_parse", date_parse),
+        ("date_get_last_errors", date_get_last_errors),
         ("checkdate", checkdate),
         ("date_default_timezone_set", date_default_timezone_set),
         ("date_default_timezone_get", date_default_timezone_get),
@@ -1142,6 +1221,7 @@ fn register_classes(reg: &mut ExtensionRegistry) {
         c.add_native_method("setTimezone", dt_set_timezone);
         c.add_native_method("getOffset", dt_get_offset);
         c.add_native_method("getMicrosecond", dt_get_micro);
+        c.add_static_native_method("getLastErrors", dt_last_errors);
         c.add_static_native_method("createFromFormat", dt_create_from_format);
         c.add_static_native_method("createFromInterface", dt_create_from_interface);
         c.add_static_native_method("createFromMutable", dt_create_from_interface);
@@ -1266,7 +1346,7 @@ fn dt_construct(
         None => default_zone(iso),
     };
     let (now, now_us) = now_ts();
-    match parse_datetime(&text, now, zone) {
+    match create_datetime(iso, &text, now, zone) {
         Some((ts, us, explicit)) => {
             let us = if text.trim().eq_ignore_ascii_case("now") || text.trim().is_empty() {
                 now_us
@@ -1361,7 +1441,7 @@ fn dt_modify(
     let orig = this(iso, this_id)?;
     let text = arg_str(iso, ctx, 0)?;
     let st = read_dt(iso, orig);
-    match parse_datetime(&text, st.ts, st.zone) {
+    match create_datetime(iso, &text, st.ts, st.zone) {
         Some((ts, _, z)) => {
             let id = target(iso, orig)?;
             write_dt(
@@ -1663,7 +1743,34 @@ fn dt_set_timezone(
 }
 
 /// `DateTime::createFromFormat` parser (PHP format characters).
-pub fn parse_with_format(format: &str, text: &str, zone: Zone) -> Option<(i64, u32, Zone)> {
+fn parse_with_format(
+    iso: &mut RequestIsolate,
+    format: &str,
+    text: &str,
+    zone: Zone,
+) -> Option<(i64, u32, Zone)> {
+    let report = &mut iso.ext_state.get_mut::<DateState>().last_parse;
+    *report = ParseDiagnostics::default();
+    let mut offset = 0;
+    let result = parse_formatted(format, text, zone, report, &mut offset);
+    if result.is_none() && report.errors.is_empty() {
+        let message = if offset == text.len() {
+            "Not enough data available to satisfy format"
+        } else {
+            "Unexpected character"
+        };
+        report.errors.push((offset, message));
+    }
+    result
+}
+
+fn parse_formatted(
+    format: &str,
+    text: &str,
+    zone: Zone,
+    report: &mut ParseDiagnostics,
+    offset: &mut usize,
+) -> Option<(i64, u32, Zone)> {
     let now = zone.local(now_ts().0);
     let (mut y, mut m, mut d) = (None::<i64>, None::<i64>, None::<i64>);
     let (mut h, mut i, mut s, mut us) = (None::<i64>, None::<i64>, None::<i64>, None::<i64>);
@@ -1690,6 +1797,7 @@ pub fn parse_with_format(format: &str, text: &str, zone: Zone) -> Option<(i64, u
     };
     let mut fchars = format.chars();
     while let Some(fc) = fchars.next() {
+        *offset = pos;
         match fc {
             'Y' => y = Some(take_num(&mut pos, 4)?),
             'y' => y = Some(expand_year(&take_num(&mut pos, 2)?.to_string())?),
@@ -1773,6 +1881,7 @@ pub fn parse_with_format(format: &str, text: &str, zone: Zone) -> Option<(i64, u
         }
     }
     if pos != t.len() {
+        report.errors.push((pos, "Trailing data"));
         return None;
     }
     if let Some(u) = unix {
@@ -1793,10 +1902,12 @@ pub fn parse_with_format(format: &str, text: &str, zone: Zone) -> Option<(i64, u
             hour += 12;
         }
     }
-    let dt = make_datetime(
+    let date = [
         dflt(y, now.year() as i64, 1970),
         dflt(m, now.month() as i64, 1),
         dflt(d, now.day() as i64, 1),
+    ];
+    let time = [
         hour,
         if time_given || reset_all {
             i.unwrap_or(0)
@@ -1808,7 +1919,9 @@ pub fn parse_with_format(format: &str, text: &str, zone: Zone) -> Option<(i64, u
         } else {
             now.second() as i64
         },
-    )?;
+    ];
+    report.validate(pos, date, time);
+    let dt = make_datetime(date[0], date[1], date[2], time[0], time[1], time[2])?;
     Some((
         zone_out.to_ts(dt),
         us.unwrap_or(0).clamp(0, 999_999) as u32,
@@ -1836,7 +1949,7 @@ fn dt_create_from_format(
     } else {
         class
     };
-    match parse_with_format(&fmt, &text, zone) {
+    match parse_with_format(iso, &fmt, &text, zone) {
         Some((ts, us, z)) => Ok(PhpValue::Object(new_dt(
             iso,
             &class,
@@ -2143,7 +2256,7 @@ fn date_create_impl(iso: &mut RequestIsolate, ctx: &CallContext, class: &str) ->
         None => default_zone(iso),
     };
     let (now, now_us) = now_ts();
-    match parse_datetime(&text, now, zone) {
+    match create_datetime(iso, &text, now, zone) {
         Some((ts, us, z)) => {
             let us = if text.trim().eq_ignore_ascii_case("now") {
                 now_us
@@ -2183,7 +2296,7 @@ fn date_create_from_format_impl(
         Some(z) => z,
         None => default_zone(iso),
     };
-    match parse_with_format(&fmt, &text, zone) {
+    match parse_with_format(iso, &fmt, &text, zone) {
         Some((ts, us, z)) => Ok(PhpValue::Object(new_dt(
             iso,
             class,

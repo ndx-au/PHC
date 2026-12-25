@@ -2050,7 +2050,7 @@ fn mb_check_encoding(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeR
     let bytes = b(iso, ctx, 0)?;
     Ok(PhpValue::Bool(match enc {
         Some(Encoding::Utf8) => std::str::from_utf8(&bytes).is_ok(),
-        Some(Encoding::Latin1) => true,
+        Some(Encoding::Latin1 | Encoding::Windows1252) => true,
         Some(Encoding::Ascii) => bytes.is_ascii(),
         None => false,
     }))
@@ -2099,6 +2099,7 @@ fn mb_strimwidth(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
 enum Encoding {
     Utf8,
     Latin1,
+    Windows1252,
     Ascii,
 }
 
@@ -2106,13 +2107,37 @@ fn encoding(name: &str) -> Option<Encoding> {
     match name.to_ascii_uppercase().as_str() {
         "UTF8" | "UTF-8" => Some(Encoding::Utf8),
         "ISO-8859-1" | "LATIN1" => Some(Encoding::Latin1),
+        "CP1252" | "WINDOWS-1252" => Some(Encoding::Windows1252),
         "ASCII" | "US-ASCII" => Some(Encoding::Ascii),
         _ => None,
     }
 }
 
-fn convert(bytes: &[u8], from: &str, to: &str) -> PhpValue {
+// Only the C1 range differs from Latin-1. mbstring maps the five
+// unassigned bytes to their control characters, while iconv rejects them.
+const CP1252_C1: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+fn convert(bytes: &[u8], from: &str, to: &str, mb: bool) -> PhpValue {
     let text = match encoding(from) {
+        Some(Encoding::Windows1252) => {
+            let mut text = String::with_capacity(bytes.len());
+            for &byte in bytes {
+                let ch = if (0x80..=0x9f).contains(&byte) {
+                    let ch = CP1252_C1[usize::from(byte - 0x80)];
+                    if !mb && ch.is_control() {
+                        return PhpValue::Bool(false);
+                    }
+                    ch
+                } else {
+                    char::from(byte)
+                };
+                text.push(ch);
+            }
+            text
+        }
         Some(Encoding::Latin1) => bytes.iter().copied().map(char::from).collect::<String>(),
         Some(Encoding::Ascii) if !bytes.is_ascii() => return PhpValue::Bool(false),
         Some(_) => match std::str::from_utf8(bytes) {
@@ -2124,6 +2149,22 @@ fn convert(bytes: &[u8], from: &str, to: &str) -> PhpValue {
     match encoding(to) {
         Some(Encoding::Utf8) => str_val(text),
         Some(Encoding::Ascii) if text.is_ascii() => str_val(text),
+        Some(Encoding::Windows1252) => {
+            let mut out = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                let byte = match ch as u32 {
+                    0..=127 | 160..=255 => ch as u8,
+                    _ if !mb && ch.is_control() => return PhpValue::Bool(false),
+                    _ => match CP1252_C1.iter().position(|&c| c == ch) {
+                        Some(i) => 0x80 + i as u8,
+                        None if mb => b'?',
+                        None => return PhpValue::Bool(false),
+                    },
+                };
+                out.push(byte);
+            }
+            owned_bytes(out)
+        }
         Some(Encoding::Latin1) => text
             .chars()
             .map(|c| u8::try_from(c as u32))
@@ -2141,17 +2182,17 @@ fn mb_convert_encoding(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nativ
     } else {
         arg_str(iso, ctx, 2)?
     };
-    Ok(convert(&b(iso, ctx, 0)?, &from, &to))
+    Ok(convert(&b(iso, ctx, 0)?, &from, &to, true))
 }
 
 fn iconv(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let from = arg_str(iso, ctx, 0)?;
     let to = arg_str(iso, ctx, 1)?;
-    Ok(convert(&b(iso, ctx, 2)?, &from, &to))
+    Ok(convert(&b(iso, ctx, 2)?, &from, &to, false))
 }
 
 fn utf8_encode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    Ok(convert(&b(iso, ctx, 0)?, "Latin1", "UTF-8"))
+    Ok(convert(&b(iso, ctx, 0)?, "Latin1", "UTF-8", false))
 }
 
 fn utf8_decode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {

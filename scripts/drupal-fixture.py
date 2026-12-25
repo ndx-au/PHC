@@ -82,6 +82,18 @@ def remove_tree(root):
     shutil.rmtree(root)
 
 
+def wait_for_postgres(container):
+    # The entrypoint starts a socket-only server while creating the database.
+    # Only the final server listens on TCP and survives initialization.
+    for _ in range(120):
+        ready = command('docker', 'exec', container, 'pg_isready', '-h', '127.0.0.1',
+                        '-U', 'phc_fixture', '-d', 'phc_fixture', check=False)
+        if ready.returncode == 0:
+            return
+        time.sleep(0.5)
+    raise RuntimeError('Owned PostgreSQL did not become ready')
+
+
 def provision(root, backend, reference):
     root = fixture_root(root)
     if root.exists():
@@ -166,13 +178,7 @@ def provision(root, backend, reference):
         command('docker', 'run', '-d', '--name', state['container'], '--label', OWNER + '=' + token,
                 '--memory', '768m', '--memory-swap', '768m', '--cpus', '2', '--pids-limit', '256', '--env-file', str(root / 'database.env'),
                 '--tmpfs', '/var/lib/postgresql/data', '-p', '127.0.0.1::5432', digest)
-        for _ in range(120):
-            ready = command('docker', 'exec', state['container'], 'pg_isready', '-U', 'phc_fixture', '-d', 'phc_fixture', check=False)
-            if ready.returncode == 0:
-                break
-            time.sleep(0.5)
-        else:
-            raise RuntimeError('Owned PostgreSQL did not become ready')
+        wait_for_postgres(state['container'])
         command('docker', 'exec', state['container'], 'psql', '-U', 'phc_fixture', '-d', 'phc_fixture',
                 '-v', 'ON_ERROR_STOP=1', '-c', 'CREATE EXTENSION pg_trgm')
         port = int(command('docker', 'port', state['container'], '5432/tcp').stdout.strip().rsplit(':', 1)[1])

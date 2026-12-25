@@ -379,6 +379,20 @@ pub fn register(reg: &mut ExtensionRegistry) {
             .map(|l| PhpValue::Int(l as i64))
             .unwrap_or(PhpValue::Bool(false)))
     });
+    f("flush", |iso, ctx| {
+        if !ctx.is_empty() {
+            return Err(iso.throw_error(
+                "ArgumentCountError",
+                &format!("flush() expects exactly 0 arguments, {} given", ctx.len()),
+            ));
+        }
+        // The transport holds the body until request completion. Commit web
+        // headers now, leaving user buffers and their accounting untouched.
+        if !iso.is_cli {
+            iso.response.headers_sent = true;
+        }
+        Ok(PhpValue::Null)
+    });
     f("ob_flush", |iso, _| {
         Ok(PhpValue::Bool(iso.output.ob_flush()))
     });

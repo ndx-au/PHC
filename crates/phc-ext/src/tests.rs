@@ -1184,6 +1184,20 @@ fn bound_closure_private_props_survive_into_methods() {
 }
 
 #[test]
+fn recursive_iterator_retains_ancestors_and_children_during_collection() {
+    let out = run(r#"<?php
+        $it = new RecursiveIteratorIterator(new RecursiveArrayIterator([['a', 'b'], 'c']));
+        foreach ($it as $v) {
+            echo $v;
+            gc_collect_cycles();
+        }
+        $it->rewind();
+        echo $it->current();
+    "#);
+    assert_eq!(out, "abca");
+}
+
+#[test]
 fn recursive_iterator_set_max_depth_limits_children() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.php"), "<?php\n").unwrap();
@@ -1668,6 +1682,20 @@ fn mkdir_applies_private_mode_when_creating_the_directory() {
 #[test]
 fn compat_custom_session_handler() {
     compat("custom_session_handler");
+}
+
+#[test]
+fn compat_windows_1252() {
+    compat("windows_1252");
+}
+
+#[test]
+fn compat_live_parameters() {
+    for disabled in [false, true] {
+        compat_with("live_parameters", |iso| {
+            iso.disable_specialization = disabled
+        });
+    }
 }
 
 #[test]

@@ -471,6 +471,7 @@ impl Engine {
         let (client, https) = effective_client(&self.cfg, &job.head);
         let mut iso = self.base_isolate(https, cache, generation);
         iso.limits.deadline = Some(job.deadline);
+        iso.limits.ignore_user_abort = Arc::clone(&job.ignore_user_abort);
         iso.limits.cancelled = Arc::clone(&job.cancelled);
         #[cfg(feature = "ndx")]
         if let (Some(policy), Some(client)) = (self.cfg.outbound(), &self.broker) {

@@ -83,14 +83,29 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_with_header_timeout(app, listener, shutdown, Duration::from_secs(30)).await
+}
+
+async fn serve_with_header_timeout(
+    app: Arc<App>,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()>,
+    header_timeout: Duration,
+) -> std::io::Result<()> {
     let mut builder = Builder::new(TokioExecutor::new());
     builder
         .http1()
-        .header_read_timeout(Duration::from_secs(30))
+        .keep_alive(true)
+        .header_read_timeout(header_timeout)
         .timer(hyper_util::rt::TokioTimer::new());
-    builder.http2().max_concurrent_streams(128);
+    builder
+        .http2()
+        .max_concurrent_streams(128)
+        .keep_alive_interval(header_timeout)
+        .keep_alive_timeout(header_timeout)
+        .timer(hyper_util::rt::TokioTimer::new());
     let mut tasks = tokio::task::JoinSet::new();
-    let lifetime = Duration::from_secs(app.cfg.limits.request_timeout_secs + 30);
+    let request_timeout = Duration::from_secs(app.cfg.limits.request_timeout_secs);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let local = listener.local_addr()?;
     tokio::pin!(shutdown);
@@ -108,15 +123,30 @@ pub async fn serve(
                 let Ok(connection_permit)=Arc::clone(&app.connections).try_acquire_owned() else {drop(stream); continue;};
                 let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
+                let activity = Arc::new(tokio::sync::Notify::new());
+                let started = Arc::clone(&activity);
                 let svc = service_fn(move |req| {
+                    started.notify_one();
                     let app = Arc::clone(&app);
                     async move { Ok::<_, Infallible>(handle(app, req, peer, local).await) }
                 });
                 let conn = builder.serve_connection(TokioIo::new(stream), svc).into_owned();
                 let conn = graceful.watch(conn);
                 tasks.spawn(async move {
-                    let _permit=connection_permit;
-                    let _ = tokio::time::timeout(lifetime,conn).await;
+                    let _permit = connection_permit;
+                    // Hyper's header timer starts after protocol detection and does
+                    // not cover stalled response writes. Bound both, giving each
+                    // dispatch its full body/execution budget plus write headroom.
+                    let watchdog = async {
+                        let mut wait = header_timeout;
+                        while tokio::time::timeout(wait, activity.notified()).await.is_ok() {
+                            wait = request_timeout + header_timeout;
+                        }
+                    };
+                    tokio::select! {
+                        _ = conn => {}
+                        _ = watchdog => {}
+                    }
                 });
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {},
@@ -133,4 +163,82 @@ pub async fn serve(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP drain timed out"))?;
     tasks.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    async fn connect(header_timeout: Duration) -> (tempfile::TempDir, Arc<App>, TcpStream) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("public");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("asset.txt"), "ok").unwrap();
+        let mut cfg = crate::AppConfig::for_document_root(&root).unwrap();
+        cfg.runtime.workers = 1.into();
+        cfg.http.max_connections = 1.into();
+        cfg.http.max_in_flight = 1.into();
+        cfg.limits.request_timeout_secs = 1;
+        cfg.php.session.save_path = Some(dir.path().join("sessions"));
+        let app = App::new(cfg).unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_with_header_timeout(
+            Arc::clone(&app),
+            listener,
+            std::future::pending(),
+            header_timeout,
+        ));
+        let stream = TcpStream::connect(addr).await.unwrap();
+        (dir, app, stream)
+    }
+
+    #[tokio::test]
+    async fn active_keep_alive_outlives_request_and_header_budgets() {
+        use http_body_util::BodyExt;
+        let (_dir, _app, stream) = connect(Duration::from_secs(1)).await;
+        let (mut client, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        timeout(Duration::from_secs(6), async {
+            for i in 0..12 {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let req = hyper::Request::get("/asset.txt")
+                    .header("host", "localhost")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                let resp = client.send_request(req).await.unwrap();
+                assert_eq!(resp.status(), 200);
+                assert_eq!(resp.collect().await.unwrap().to_bytes(), "ok");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_header_times_out_and_releases_permit() {
+        let (_dir, app, mut stream) = connect(Duration::from_millis(250)).await;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: local")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), async {
+            while app.connections.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+            let _permit = app.connections.acquire().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }

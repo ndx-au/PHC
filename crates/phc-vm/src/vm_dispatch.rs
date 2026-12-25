@@ -8,6 +8,7 @@
 
 use crate::bytecode::{Chunk, Op, VerifiedChunk, verify_chunk};
 use crate::eval::{RequestIsolate, VmError, VmSignal};
+use crate::language::{FiberIteration, Suspended};
 use crate::specialization::{FunctionTarget, Site, integer_binary};
 use crate::{
     VarSlot,
@@ -22,6 +23,7 @@ use std::sync::Arc;
 // Receiver, scope and file context live in the matching CallFrame and
 // Invocation. The suspended caller occupies parked_registers[base..].
 struct VmFrame {
+    iteration: Option<Box<(FiberIteration, Box<Suspended>)>>,
     code: Arc<VerifiedChunk>,
     inv: Invocation,
     base: usize,
@@ -39,6 +41,7 @@ pub(crate) enum Transfer {
 }
 
 struct Control {
+    item_ready: bool,
     arguments: Vec<(usize, crate::eval::LPath)>,
     local_args: Vec<(usize, u16)>,
     silence: u32,
@@ -164,6 +167,7 @@ impl FiberRun {
 }
 
 enum Step {
+    Advance(FiberIteration),
     Switch((phc_value::ObjectId, crate::fiber::Action), usize, usize),
     Suspend(PhpValue, usize, usize),
     Native(
@@ -278,6 +282,15 @@ impl RequestIsolate {
                 *binding = Binding::Clean;
             }
         }
+    }
+
+    fn frame_is_live(&self, code: &VerifiedChunk) -> bool {
+        code.live
+            || self
+                .frame()
+                .vars
+                .values()
+                .any(|slot| matches!(slot, VarSlot::Ref(_)))
     }
 
     fn reload_bindings(&self, chunk: &Chunk, locals: &mut [PhpValue], bindings: &mut [Binding]) {
@@ -431,6 +444,7 @@ impl RequestIsolate {
         let mut stack = Vec::<VmFrame>::new();
         let mut pc = 0;
         let mut state = Control {
+            item_ready: false,
             arguments: vec![],
             local_args: vec![],
             silence: self.silence_depth,
@@ -495,7 +509,9 @@ impl RequestIsolate {
             } else {
                 match injected.take() {
                     Some(e) => Err(e),
-                    None => self.run_registers(code, locals, active, pc, &mut state),
+                    None => {
+                        self.run_registers(code, locals, active, pc, &mut state, fiber.is_some())
+                    }
                 }
             };
             while let Ok(Step::Native(mut ctx, result, resume, dst)) = step {
@@ -604,6 +620,52 @@ impl RequestIsolate {
             }
             let mut branch = None;
             let mut result = match step {
+                Ok(Step::Advance(mut iteration)) => {
+                    let base = self.parked_registers.len();
+                    self.parked_registers
+                        .extend(locals.drain(..).map(VarSlot::Value));
+                    match iteration.enter(self) {
+                        Ok(Some((mut saved, error))) => {
+                            let inv = saved.inv.clone();
+                            let code = inv.bytecode.clone().expect("verified generator");
+                            *locals = std::mem::take(&mut saved.registers);
+                            locals.resize(code.frame_slots, PhpValue::Null);
+                            pc = saved.pc;
+                            let boundary = self.unwinds.len();
+                            self.unwinds.append(&mut saved.pending);
+                            stack.push(VmFrame {
+                                iteration: Some(Box::new((iteration, saved))),
+                                code,
+                                inv,
+                                base,
+                                return_slot: 0,
+                                resume: state.fault_pc,
+                                direct: false,
+                                caller: state,
+                            });
+                            state = Control {
+                                item_ready: false,
+                                arguments: vec![],
+                                local_args: vec![],
+                                silence: self.silence_depth,
+                                boundary,
+                                fault_pc: pc.saturating_sub(1),
+                            };
+                            injected = error;
+                            continue;
+                        }
+                        Ok(None) => {
+                            self.restore_window(locals, base);
+                            state.item_ready = true;
+                            pc = state.fault_pc;
+                            continue;
+                        }
+                        Err(error) => {
+                            self.restore_window(locals, base);
+                            Err(error)
+                        }
+                    }
+                }
                 Ok(Step::Switch(command, resume, dst)) => {
                     if let Some(run) = fiber.as_mut()
                         && !run.closing
@@ -631,26 +693,31 @@ impl RequestIsolate {
                 Ok(Step::Native(..)) => unreachable!(),
                 Ok(Step::Call(inv, args, mut named, resume, dst)) => {
                     let mut inv = *inv;
-                    // The caller may have register-only locals. Publish their
-                    // current values before binding a parameter to a cell.
+                    // Binding the first reference switches the entire caller to
+                    // frame-backed reads on resume, including unrelated locals.
                     if active.is_empty()
-                        && !code.live
+                        && !self.frame_is_live(code)
                         && inv.params.iter().any(|p| p.by_ref)
-                        && let Some(paths) = self.argument_paths.take()
+                        && self.argument_paths.as_ref().is_some_and(|paths| {
+                            paths.iter().any(|arg| {
+                                matches!(
+                                    &arg.path,
+                                    Some(crate::eval::LPath {
+                                        base: crate::eval::LBase::Var(_),
+                                        ..
+                                    })
+                                )
+                            })
+                        })
                     {
-                        for arg in &paths {
-                            if let Some(crate::eval::LPath {
-                                base: crate::eval::LBase::Var(name),
-                                ..
-                            }) = &arg.path
-                                && !matches!(self.frame().vars.get(name), Some(VarSlot::Ref(_)))
-                                && let Some(index) =
-                                    code.chunk().local_names.iter().position(|n| n == name)
+                        for (name, value) in code.chunk().local_names.iter().zip(locals.iter()) {
+                            if !name.starts_with('\0')
+                                && name != "this"
+                                && !crate::eval::is_superglobal_name(name)
                             {
-                                self.set_var(name, locals[index].clone());
+                                self.set_var(name, value.clone());
                             }
                         }
-                        self.argument_paths = Some(paths);
                     }
                     let base = self.parked_registers.len();
                     self.parked_registers
@@ -673,6 +740,7 @@ impl RequestIsolate {
                                 );
                                 locals.resize(code.frame_slots, PhpValue::Null);
                                 stack.push(VmFrame {
+                                    iteration: None,
                                     code,
                                     inv,
                                     base,
@@ -682,6 +750,7 @@ impl RequestIsolate {
                                     caller: state,
                                 });
                                 state = Control {
+                                    item_ready: false,
                                     arguments: vec![],
                                     local_args: vec![],
                                     silence: self.silence_depth,
@@ -713,6 +782,23 @@ impl RequestIsolate {
                     }
                 }
                 Ok(Step::Yield(key, value, from, resume, dst)) => {
+                    if let Some(frame) = stack.pop_if(|frame| frame.iteration.is_some()) {
+                        let (mut iteration, mut saved) = *frame.iteration.expect("generator frame");
+                        saved.pc = resume;
+                        saved.dst = dst;
+                        saved.pending = self.unwinds.split_off(state.boundary);
+                        saved.registers = std::mem::take(locals);
+                        let result = iteration.pause(self, saved, key, value, from);
+                        self.restore_window(locals, frame.base);
+                        state = frame.caller;
+                        pc = frame.resume;
+                        if result {
+                            state.item_ready = true;
+                        } else {
+                            queued = Some(Step::Advance(iteration));
+                        }
+                        continue;
+                    }
                     if let Some(saved) = generator.as_mut()
                         && stack.is_empty()
                     {
@@ -778,6 +864,20 @@ impl RequestIsolate {
                     return result;
                 };
                 let closing = fiber.as_ref().is_some_and(|run| run.closing);
+                if let Some(iteration) = frame.iteration {
+                    let (mut iteration, _) = *iteration;
+                    self.ctx_stack.pop();
+                    self.frames.pop();
+                    self.restore_window(locals, frame.base);
+                    state = frame.caller;
+                    pc = frame.resume;
+                    match iteration.finish(self, result.map(Option::unwrap_or_default)) {
+                        Ok(true) => state.item_ready = true,
+                        Ok(false) => queued = Some(Step::Advance(iteration)),
+                        Err(e) => injected = Some(e),
+                    }
+                    continue 'dispatch;
+                }
                 let value = result.and_then(|v| {
                     if closing {
                         Ok(PhpValue::Null)
@@ -1050,6 +1150,7 @@ impl RequestIsolate {
         bindings: &mut [Binding],
         mut pc: usize,
         state: &mut Control,
+        fiber_dispatch: bool,
     ) -> Result<Step, VmSignal> {
         let chunk = verified.chunk();
         locals.resize(verified.frame_slots, PhpValue::Null);
@@ -1075,12 +1176,7 @@ impl RequestIsolate {
 
         let unit_id = self.current_ctx().unit.id;
         let specialize = !self.disable_specialization;
-        let live = verified.live
-            || self
-                .frame()
-                .vars
-                .values()
-                .any(|slot| matches!(slot, VarSlot::Ref(_)));
+        let live = self.frame_is_live(verified);
 
         while pc < code.len() {
             state.fault_pc = pc;
@@ -1266,19 +1362,65 @@ impl RequestIsolate {
                     }
                 }
                 Op::LocalArgument(slot) => state.local_args.push((dst, slot)),
-                Op::DimArgument(slot) => {
+                Op::DimArgument(slot, invoke_position) => {
+                    use crate::eval::{LBase, LPath};
                     let key = std::mem::take(&mut locals[b]);
                     let target = std::mem::take(&mut locals[a]);
-                    if matches!(target, PhpValue::Array(_)) {
-                        state.arguments.push((
-                            dst,
-                            crate::eval::LPath {
-                                base: crate::eval::LBase::Var(
-                                    chunk.local_names[slot as usize].clone(),
-                                ),
-                                dims: vec![Some(self.array_key(&key)?)],
-                            },
-                        ));
+                    let mut quiet = false;
+                    if matches!(target, PhpValue::Array(_) | PhpValue::Null) {
+                        let name = &chunk.local_names[slot as usize];
+                        let k = self.array_key(&key)?;
+                        // Invoke places the receiver and method immediately before
+                        // its arguments. A missing cell passed by reference is a
+                        // write context, whereas an ordinary read must still warn.
+                        if let Some(pos) = invoke_position
+                            && !matches!(&target, PhpValue::Array(arr) if arr.get(&k).is_some())
+                            && let Some(start) = a.checked_sub(usize::from(pos) + 2)
+                        {
+                            let class = match &locals[start] {
+                                PhpValue::Object(id) => self.object_class_lower(*id),
+                                value => value.to_php_string().to_ascii_lowercase(),
+                            };
+                            quiet = self
+                                .method_parameters(&class, &locals[start + 1].to_php_string())
+                                .is_some_and(|params| {
+                                    params
+                                        .get(usize::from(pos))
+                                        .or_else(|| params.last().filter(|p| p.variadic))
+                                        .is_some_and(|p| p.by_ref)
+                                });
+                        }
+                        let path = if name == "GLOBALS" {
+                            LPath {
+                                base: LBase::Var(format!("\0g:{k}")),
+                                dims: vec![],
+                            }
+                        } else {
+                            LPath {
+                                base: LBase::Var(name.clone()),
+                                dims: vec![Some(k)],
+                            }
+                        };
+                        state.arguments.push((dst, path));
+                    }
+                    locals[dst] = if quiet {
+                        PhpValue::Null
+                    } else {
+                        self.read_dim(&target, &key)?
+                    };
+                }
+                Op::ExtendDimArgument => {
+                    let key = std::mem::take(&mut locals[b]);
+                    let target = std::mem::take(&mut locals[a]);
+                    if let Some((_, path)) =
+                        state.arguments.last_mut().filter(|(slot, _)| *slot == a)
+                    {
+                        if matches!(target, PhpValue::Array(_) | PhpValue::Null) {
+                            path.dims.push(Some(self.array_key(&key)?));
+                        } else {
+                            // String offsets and overloaded reads are not array cells.
+                            state.arguments.pop();
+                        }
                     }
                     locals[dst] = self.read_dim(&target, &key)?;
                 }
@@ -1462,9 +1604,10 @@ impl RequestIsolate {
                     let (args, named, paths) =
                         self.register_args(chunk, locals, b + 1, labels, argc, state)?;
                     let site = Site::new(unit_id, verified, ins_pc);
-                    if matches!(kind, InvokeKind::Static(_))
-                        && name.eq_ignore_ascii_case("suspend")
-                        && target.to_php_string().eq_ignore_ascii_case("fiber")
+                    if name.eq_ignore_ascii_case("suspend")
+                        && (matches!(kind, InvokeKind::Static(_))
+                            && target.to_php_string().eq_ignore_ascii_case("fiber")
+                            || matches!(target, PhpValue::Object(id) if self.object_class_lower(id) == "fiber"))
                     {
                         return Ok(Step::Suspend(
                             args.into_iter()
@@ -1519,8 +1662,12 @@ impl RequestIsolate {
                         return Ok(Step::Native(ctx, result, pc, dst));
                     }
                     let mut args = args;
-                    if let Some(command) =
-                        crate::fiber::nested_action(self, &target, &name, &mut args)?
+                    // Re-entrant PHP (e.g. __get) has its own dispatch loop.
+                    // Only the fiber owner can yield to the iterative scheduler.
+                    // Other loops run the child via the rooted native method.
+                    if fiber_dispatch
+                        && let Some(command) =
+                            crate::fiber::nested_action(self, &target, &name, &mut args)?
                     {
                         return Ok(Step::Switch(command, pc, dst));
                     }
@@ -1546,7 +1693,17 @@ impl RequestIsolate {
                     )?;
                 }
                 Op::Access(path, action) => {
-                    let value = self.access_registers(chunk, path, action, &mut locals[dst..])?;
+                    let mut argument = None;
+                    let value = self.access_registers(
+                        chunk,
+                        path,
+                        action,
+                        &mut locals[dst..],
+                        &mut argument,
+                    )?;
+                    if let Some(path) = argument {
+                        state.arguments.push((dst, path));
+                    }
                     self.reload_bindings(chunk, locals, bindings);
                     locals[dst] = value;
                 }
@@ -1689,7 +1846,7 @@ impl RequestIsolate {
                         value => value.to_int() as usize,
                     };
                     let src = &chunk.local_names[usize::from(source)];
-                    if by_ref && index == 0 && src.starts_with('\0') {
+                    if by_ref && index == 0 && src.starts_with("\0iter") {
                         if let Some(reference) = self.returned_reference.take() {
                             self.bind_ref(src, reference);
                         } else {
@@ -1759,12 +1916,19 @@ impl RequestIsolate {
                         PhpValue::Object(id)
                             if self.instance_of(&self.object_class_lower(id), "iterator") =>
                         {
+                            let resumable =
+                                fiber_dispatch && self.object_class_lower(id) == "generator";
+                            if resumable && !std::mem::take(&mut state.item_ready) {
+                                return Ok(Step::Advance(FiberIteration::new(id, index == 0)));
+                            }
                             self.with_rooted_frame(locals, |iso| -> Result<_, VmSignal> {
-                                iso.call_method(
-                                    id,
-                                    if index == 0 { "rewind" } else { "next" },
-                                    vec![],
-                                )?;
+                                if !resumable {
+                                    iso.call_method(
+                                        id,
+                                        if index == 0 { "rewind" } else { "next" },
+                                        vec![],
+                                    )?;
+                                }
                                 if iso.call_method(id, "valid", vec![])?.is_truthy() {
                                     let v = iso.call_method(id, "current", vec![])?;
                                     Ok(Some((iso.call_method(id, "key", vec![])?, v)))
@@ -2297,6 +2461,18 @@ impl RequestIsolate {
                             .filter(|c| c.target.is_none())
                             .cloned()
                             .map(Invocation::closure),
+                        // Static callables need the same argument paths as a
+                        // direct method call, including references that escape.
+                        PhpValue::String(name)
+                            if dynamic && name.as_str().is_some_and(|s| s.contains("::")) =>
+                        {
+                            self.callback_target(&target)
+                        }
+                        PhpValue::Array(pair)
+                            if matches!(pair.get_int(0), Some(PhpValue::String(_))) =>
+                        {
+                            self.callback_target(&target)
+                        }
                         PhpValue::String(name) if dynamic => {
                             let raw = name.as_str().unwrap_or_default();
                             self.register_target(
@@ -2413,17 +2589,21 @@ impl RequestIsolate {
                         continue;
                     }
                     let mut paths = state.paths(chunk, start, argc, None);
-                    // A nested backtrace can inspect the caller's current parameters.
-                    for (name, value) in chunk
-                        .local_names
-                        .iter()
-                        .zip(locals.iter())
-                        .take(usize::from(chunk.param_count))
-                    {
-                        if let Some(crate::arena::VarSlot::Value(slot)) =
-                            self.frame_mut().vars.get_mut(name)
+                    // Live frames already hold current parameters. Publishing stale
+                    // registers here would undo path writes and native out arguments.
+                    if !live {
+                        // A nested backtrace can inspect the caller's current parameters.
+                        for (name, value) in chunk
+                            .local_names
+                            .iter()
+                            .zip(locals.iter())
+                            .take(usize::from(chunk.param_count))
                         {
-                            *slot = value.clone();
+                            if let Some(crate::arena::VarSlot::Value(slot)) =
+                                self.frame_mut().vars.get_mut(name)
+                            {
+                                *slot = value.clone();
+                            }
                         }
                     }
                     let call_args: Vec<PhpValue> =
@@ -2528,8 +2708,20 @@ impl RequestIsolate {
                         });
                         return Ok(Step::Native(ctx, result, pc, dst));
                     }
+                    // PHP also permits static Fiber::suspend through an instance.
+                    // Suspend the current continuation, regardless of the receiver.
+                    if fn_name.eq_ignore_ascii_case("suspend")
+                        && matches!(receiver, Some(PhpValue::Object(id)) if self.object_class_lower(id) == "fiber")
+                    {
+                        return Ok(Step::Suspend(
+                            call_args.into_iter().next().unwrap_or_default(),
+                            pc,
+                            dst,
+                        ));
+                    }
                     let mut call_args = call_args;
-                    if let Some(target) = &receiver
+                    if fiber_dispatch
+                        && let Some(target) = &receiver
                         && let Some(command) =
                             crate::fiber::nested_action(self, target, &fn_name, &mut call_args)?
                     {
@@ -2698,6 +2890,31 @@ mod tests {
         );
         assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
         assert_eq!(iso.take_output(), b"45");
+    }
+
+    #[test]
+    fn property_dimensions_keep_argument_identity_and_evaluate_keys_once() {
+        let (output, outcome) = run_source_for_test(
+            r#"<?php
+            class Bag {
+                function init(&$slot) { $slot[] = 42; }
+            }
+            class Store {
+                private array $data = [];
+                function load($bag) {
+                    $i = 0;
+                    $this->data[$i] ??= [];
+                    $copy = $this->data;
+                    $bag->init($this->data[$i++]);
+                    $bag->init(slot: $this->data[0]);
+                    echo $i, ':', $this->data[0][0], ',', $this->data[0][1], ':', (int)empty($copy[0]);
+                }
+            }
+            (new Store)->load(new Bag);
+        "#,
+        );
+        assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+        assert_eq!(output, "1:42,42:1");
     }
 
     #[test]

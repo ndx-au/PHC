@@ -38,3 +38,13 @@ function factory() {
     $fiber->start(); return $fiber;
 }
 $moved = factory(); $moved->resume(); echo $moved->getReturn(), "\n";
+
+$instance = new Fiber(function () {
+    $current = Fiber::getCurrent();
+    $value = $current->suspend('via-instance');
+    return Fiber::getCurrent()->suspend($value);
+});
+echo $instance->start(), "\n";
+echo $instance->resume('again'), "\n";
+$instance->resume('finished');
+echo $instance->getReturn(), "\n";

@@ -42,6 +42,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("extension_loaded", extension_loaded),
         ("get_loaded_extensions", get_loaded_extensions),
         ("setlocale", setlocale),
+        ("ignore_user_abort", ignore_user_abort),
         ("connection_aborted", connection_state),
         ("connection_status", connection_state),
         ("gc_collect_cycles", gc_collect_cycles),
@@ -65,6 +66,16 @@ pub fn register(reg: &mut ExtensionRegistry) {
     for (name, f) in fns {
         reg.register_function(name, *f);
     }
+}
+
+fn ignore_user_abort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    use std::sync::atomic::Ordering;
+    let flag = &iso.limits.ignore_user_abort;
+    let previous = match ctx.arg(0).filter(|v| !v.is_null()) {
+        Some(value) => flag.swap(value.to_bool(), Ordering::AcqRel),
+        None => flag.load(Ordering::Acquire),
+    };
+    Ok(PhpValue::Int(i64::from(previous)))
 }
 
 fn connection_state(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
@@ -159,6 +170,10 @@ fn header(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
 }
 
 fn header_remove(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    if iso.response.headers_sent {
+        iso.warn("Cannot modify header information - headers already sent")?;
+        return Ok(PhpValue::Null);
+    }
     match ctx.arg(0) {
         None | Some(PhpValue::Null) => iso.response.headers.clear(),
         Some(_) => {
@@ -182,7 +197,7 @@ fn headers_list(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResul
 }
 
 fn headers_sent(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    // The response is held by this SAPI until request completion.
+    // An explicit SAPI flush has no source output location.
     if !ctx.is_empty() {
         ctx.set_out_arg(0, str_val(""));
     }
@@ -198,6 +213,9 @@ fn http_response_code(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Native
         let code = v.to_int();
         if !(100..=599).contains(&code) {
             return Err(iso.throw_error("ValueError", "http_response_code(): Argument #1 ($response_code) must be a valid HTTP status code"));
+        }
+        if iso.response.headers_sent {
+            return Ok(PhpValue::Bool(false));
         }
         iso.response.status_code = code as u16;
     }

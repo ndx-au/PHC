@@ -1534,6 +1534,11 @@ struct FlatWalk {
     ready: bool,
 }
 impl PhpResource for FlatWalk {
+    fn owned_objects(&self) -> Vec<ObjectId> {
+        std::iter::once(self.root)
+            .chain(self.stack.iter().map(|frame| frame.id))
+            .collect()
+    }
     fn estimated_bytes(&self) -> usize {
         self.stack.len() * 32
     }
@@ -1594,7 +1599,9 @@ fn rii_seek(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal> {
     let (mut stack, mode, max_depth) = {
         let w = flat_mut(iso, id).unwrap();
         w.ready = false;
-        (std::mem::take(&mut w.stack), w.mode, w.max_depth)
+        // Callbacks may collect cycles. Leave the ancestor chain visible to
+        // the heap walker and publish each new child before calling rewind.
+        (w.stack.clone(), w.mode, w.max_depth)
     };
     let result = (|| {
         loop {
@@ -1634,12 +1641,13 @@ fn rii_seek(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal> {
                             "getChildren() must return a RecursiveIterator",
                         ));
                     };
-                    iso.call_method(child, "rewind", vec![])?;
                     stack.push(WalkFrame {
                         id: child,
                         phase: 0,
                         children: false,
                     });
+                    flat_mut(iso, id).unwrap().stack.clone_from(&stack);
+                    iso.call_method(child, "rewind", vec![])?;
                     continue;
                 }
             }
