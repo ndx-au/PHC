@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -20,11 +20,11 @@ authors = ["NDX Pty Ltd <agents@ndx.video>"]
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-phc-value = { path = "crates/phc-value", version = "0.1.0" }
-phc-syntax = { path = "crates/phc-syntax", version = "0.1.0" }
-phc-vm = { path = "crates/phc-vm", version = "0.1.0" }
-phc-ext = { path = "crates/phc-ext", version = "0.1.0", default-features = false }
-phc-server = { path = "crates/phc-server", version = "0.1.0", default-features = false }
+phc-value = { path = "crates/phc-value", version = "0.1.0-alpha.1" }
+phc-syntax = { path = "crates/phc-syntax", version = "0.1.0-alpha.1" }
+phc-vm = { path = "crates/phc-vm", version = "0.1.0-alpha.1" }
+phc-ext = { path = "crates/phc-ext", version = "0.1.0-alpha.1", default-features = false }
+phc-server = { path = "crates/phc-server", version = "0.1.0-alpha.1", default-features = false }
 
 indexmap = { version = "2.7", features = ["serde"] }
 slotmap = "1.0"

@@ -68,7 +68,11 @@ def bundle(binary, output, metadata):
         "relationships": sorted(relationships, key=lambda r: (r["spdxElementId"], r["relatedSpdxElement"])),
     }
     (output / "sbom.spdx.json").write_text(json.dumps(sbom, sort_keys=True, indent=2) + "\n")
+    version = next(p["version"] for p in metadata["packages"]
+                   if p["name"] == "phc-cli" and p["id"] in metadata["workspace_members"])
+    shutil.copyfile(ROOT / "CHANGELOG.md", output / f"CHANGELOG-{version}.md")
     info = {
+        "version": version,
         "head": command("git", "rev-parse", "HEAD"),
         "dirty": bool(command("git", "status", "--porcelain")),
         "lockfile_sha256": sha(ROOT / "Cargo.lock"),

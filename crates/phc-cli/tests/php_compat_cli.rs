@@ -96,6 +96,13 @@ fn cli_flag_m_v_and_ini() {
     let v_out = String::from_utf8_lossy(&v.stdout);
     assert!(v_out.contains("PHP 8.4"), "got: {v_out}");
     assert!(v_out.contains("PHC"), "got: {v_out}");
+    assert!(v_out.contains(env!("CARGO_PKG_VERSION")), "got: {v_out}");
+    let version = Command::new(phc_bin()).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        concat!("phc ", env!("CARGO_PKG_VERSION"))
+    );
 
     let ini = Command::new(phc_bin())
         .args(["-n", "--ini"])
