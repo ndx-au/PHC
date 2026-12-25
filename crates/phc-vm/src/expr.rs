@@ -29,6 +29,9 @@ impl RequestIsolate {
                     Ok(key) => key,
                     Err(_) => return Ok(None),
                 };
+                if let Some(id) = a.reference(&key) {
+                    return Ok(self.refs.get(id).map(|v| self.reference_snapshot(v)));
+                }
                 Ok(a.get(&key).cloned())
             }
             PhpValue::String(s) => Ok(string_offset(s, &k)),
@@ -193,7 +196,13 @@ impl RequestIsolate {
             PhpValue::Array(a) => {
                 let k = self.array_key(key)?;
                 if let Some(id) = a.reference(&k) {
-                    return Ok(self.refs.get(id).cloned().unwrap_or_default());
+                    // A cell can itself hold array elements bound by recursive
+                    // calls. Native consumers and foreach need those current values.
+                    return Ok(self
+                        .refs
+                        .get(id)
+                        .map(|v| self.reference_snapshot(v))
+                        .unwrap_or_default());
                 }
                 match a.get(&k) {
                     Some(v) => Ok(v.clone()),
