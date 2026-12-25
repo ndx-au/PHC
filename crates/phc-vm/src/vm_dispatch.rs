@@ -2370,6 +2370,18 @@ impl RequestIsolate {
                             .filter(|c| c.target.is_none())
                             .cloned()
                             .map(Invocation::closure),
+                        // Static callables need the same argument paths as a
+                        // direct method call, including references that escape.
+                        PhpValue::String(name)
+                            if dynamic && name.as_str().is_some_and(|s| s.contains("::")) =>
+                        {
+                            self.callback_target(&target)
+                        }
+                        PhpValue::Array(pair)
+                            if matches!(pair.get_int(0), Some(PhpValue::String(_))) =>
+                        {
+                            self.callback_target(&target)
+                        }
                         PhpValue::String(name) if dynamic => {
                             let raw = name.as_str().unwrap_or_default();
                             self.register_target(
