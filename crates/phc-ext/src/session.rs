@@ -725,7 +725,9 @@ fn open_session(iso: &mut RequestIsolate, requested: Option<String>) -> Result<b
         _ => PhpArray::new(),
     };
     iso.ext_state.get_mut::<SessionExt>().original = data;
-    iso.superglobals.insert("_SESSION".into(), arr_val(arr));
+    // PHP replaces the session array on start/reset. Old aliases stay detached.
+    iso.unset_var("_SESSION");
+    iso.set_var("_SESSION", arr_val(arr));
     iso.session.id = Some(id.clone());
     iso.session.status = SessionStatus::Active;
     let cookie_id = cookie_value(iso);
@@ -736,7 +738,7 @@ fn open_session(iso: &mut RequestIsolate, requested: Option<String>) -> Result<b
 }
 
 fn cookie_value(iso: &RequestIsolate) -> Option<String> {
-    match iso.superglobals.get("_COOKIE") {
+    match iso.read_var("_COOKIE") {
         Some(PhpValue::Array(c)) => c.get_str(&iso.session.name).map(PhpValue::to_php_string),
         _ => None,
     }
@@ -971,7 +973,9 @@ fn session_reset(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResu
         .clone()
         .unwrap_or_default();
     let arr = session_decode(iso, &original)?.unwrap_or_default();
-    iso.superglobals.insert("_SESSION".into(), arr_val(arr));
+    // PHP replaces the session array on start/reset. Old aliases stay detached.
+    iso.unset_var("_SESSION");
+    iso.set_var("_SESSION", arr_val(arr));
     Ok(PhpValue::Bool(true))
 }
 
@@ -979,8 +983,7 @@ fn session_unset(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResu
     if iso.session.status != SessionStatus::Active {
         return Ok(PhpValue::Bool(false));
     }
-    iso.superglobals
-        .insert("_SESSION".into(), PhpValue::empty_array());
+    iso.set_var("_SESSION", PhpValue::empty_array());
     Ok(PhpValue::Bool(true))
 }
 
@@ -1108,7 +1111,7 @@ fn session_decode_fn(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeR
             for (k, v) in a.iter() {
                 cur.insert(k.clone(), v.clone());
             }
-            iso.superglobals.insert("_SESSION".into(), arr_val(cur));
+            iso.set_var("_SESSION", arr_val(cur));
             Ok(PhpValue::Bool(true))
         }
         None => Ok(PhpValue::Bool(false)),
@@ -1220,6 +1223,34 @@ mod tests {
             "no staging leak"
         );
     }
+    #[test]
+    fn session_start_and_reset_replace_aliases_but_unset_clears_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut iso = RequestIsolate::new(
+            std::sync::Arc::new(crate::default_registry()),
+            phc_vm::ScriptCache::new(),
+        );
+        iso.session.save_path = dir.path().into();
+        let outcome = iso.execute_source(
+            r#"<?php
+            $_SESSION = ['old'];
+            $old =& $_SESSION;
+            session_start();
+            $current =& $_SESSION;
+            $current['key'] = 1;
+            session_unset();
+            $cleared = $current;
+            $current['key'] = 2;
+            session_reset();
+            echo json_encode([$old, $cleared, $current, $_SESSION]);
+            session_destroy();
+            "#,
+            None,
+        );
+        assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+        assert_eq!(iso.take_output(), br#"[["old"],[],{"key":2},[]]"#);
+    }
+
     #[test]
     fn shutdown_storage_failure_is_an_execution_failure_without_session_id_log() {
         let dir = tempfile::tempdir().unwrap();

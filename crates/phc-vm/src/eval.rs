@@ -477,7 +477,13 @@ impl RequestIsolate {
             text.adopt(&self.quota);
         }
         if is_superglobal_name(name) {
-            if name != "GLOBALS" {
+            if let Some(cell) = self
+                .global_refs
+                .get(name)
+                .and_then(|id| self.refs.get_mut(*id))
+            {
+                *cell = value;
+            } else if name != "GLOBALS" {
                 self.superglobals.insert(name.to_string(), value);
             }
             return;
@@ -509,6 +515,15 @@ impl RequestIsolate {
 
     /// Converts a variable in frame `frame_idx` into a shared reference cell and returns it.
     pub fn make_var_ref_in(&mut self, frame_idx: usize, name: &str) -> RefId {
+        if is_superglobal_name(name) && name != "GLOBALS" {
+            if let Some(id) = self.global_refs.get(name) {
+                return *id;
+            }
+            let value = self.superglobals.entry(name.to_string()).or_default();
+            let id = self.refs.insert(value.clone());
+            self.global_refs.insert(name.to_string(), id);
+            return id;
+        }
         let existing = self.frames[frame_idx].vars.get(name).cloned();
         match existing {
             Some(VarSlot::Ref(id)) if self.refs.contains_key(id) => id,
@@ -535,6 +550,11 @@ impl RequestIsolate {
     }
 
     pub fn bind_ref(&mut self, name: &str, id: RefId) {
+        if is_superglobal_name(name) && name != "GLOBALS" {
+            self.superglobals.entry(name.to_string()).or_default();
+            self.global_refs.insert(name.to_string(), id);
+            return;
+        }
         self.frame_mut()
             .vars
             .insert(name.to_string(), VarSlot::Ref(id));
@@ -562,7 +582,12 @@ impl RequestIsolate {
             arr.insert(k.as_str(), v);
         }
         for (k, v) in &self.superglobals {
-            arr.insert(k.as_str(), v.clone());
+            let value = self
+                .global_refs
+                .get(k)
+                .and_then(|id| self.refs.get(*id))
+                .unwrap_or(v);
+            arr.insert(k.as_str(), self.reference_snapshot(value));
         }
         PhpValue::from_array(arr)
     }

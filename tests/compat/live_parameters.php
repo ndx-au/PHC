@@ -45,3 +45,19 @@ class Settings {
 }
 Settings::save();
 echo $db['key']['driver'], "\n";
+
+class Bag {
+    private $data;
+    function initialize(&$data) { $this->data =& $data; }
+    function add() { $this->data['batches'] = [1]; }
+}
+function loadBag($bag) {
+    $session =& $_SESSION;
+    $session['attributes'] = [];
+    $bag->initialize($session['attributes']);
+}
+$_SESSION = [];
+$bag = new Bag;
+loadBag($bag);
+$bag->add();
+echo $_SESSION['attributes']['batches'][0], "\n";
