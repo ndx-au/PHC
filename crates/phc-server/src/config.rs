@@ -379,9 +379,9 @@ impl AppConfig {
 
     /// Config for serving `root` directly (`phc serve <dir>` without a file).
     pub fn for_document_root(root: &Path) -> Result<Self, ConfigError> {
+        let cwd = std::env::current_dir().map_err(|e| ConfigError::Read(PathBuf::from("."), e))?;
         let mut cfg = AppConfig {
-            base_dir: std::env::current_dir()
-                .map_err(|e| ConfigError::Read(PathBuf::from("."), e))?,
+            base_dir: cwd.canonicalize().unwrap_or(cwd),
             http: HttpSection {
                 document_root: root.to_path_buf(),
                 ..Default::default()

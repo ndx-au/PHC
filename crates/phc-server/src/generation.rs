@@ -3,7 +3,7 @@ use crate::config::{AppConfig, Validation};
 use phc_vm::{FixedCode, sapi::SandboxPolicy};
 use std::{
     collections::{BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -14,6 +14,24 @@ pub(crate) struct ApplicationGeneration {
     // Only supervised parents retain source for replacement children.
     pub sources: Vec<(PathBuf, String)>,
     routes: HashMap<PathBuf, bool>,
+}
+
+fn resolve_under_allowed_roots(path: &Path, roots: &[PathBuf]) -> PathBuf {
+    let path = phc_vm::sapi::normalize_lexically(path);
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return path;
+    }
+
+    // Stop at the first root so generation_source sees every interior alias.
+    let ancestors: Vec<_> = path.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        if let Ok(root) = ancestor.canonicalize()
+            && roots.contains(&root)
+        {
+            return root.join(path.strip_prefix(ancestor).expect("ancestor is a prefix"));
+        }
+    }
+    path
 }
 
 impl ApplicationGeneration {
@@ -62,6 +80,12 @@ impl ApplicationGeneration {
                 return Err(format!("application root changed: {}", root.display()));
             }
         }
+        let preload: Vec<_> = cfg
+            .code
+            .preload
+            .iter()
+            .map(|path| resolve_under_allowed_roots(path, &filesystem.allowed_roots))
+            .collect();
         let mut code = FixedCode::new(closed);
         let mut routes = HashMap::new();
         let mut sources = Vec::new();
@@ -103,7 +127,7 @@ impl ApplicationGeneration {
                     }
                 }
             }
-            members.extend(cfg.code.preload.iter().cloned());
+            members.extend(preload.iter().cloned());
             for path in members {
                 let source = filesystem
                     .generation_source(&path)
@@ -125,9 +149,9 @@ impl ApplicationGeneration {
                 }
             }
         }
-        for path in &cfg.code.preload {
-            let unit = code.units.get(path).ok_or("missing preloaded unit")?;
-            code.preload.push((path.clone(), unit.clone()));
+        for path in preload {
+            let unit = code.units.get(&path).ok_or("missing preloaded unit")?;
+            code.preload.push((path, unit.clone()));
         }
         Ok(Self {
             generation_id,
@@ -136,5 +160,56 @@ impl ApplicationGeneration {
             routes,
             sources,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    fn fixture() -> (tempfile::TempDir, AppConfig) {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("real/app");
+        fs::create_dir_all(app.join("public")).unwrap();
+        fs::create_dir(app.join("src")).unwrap();
+        fs::write(app.join("src/Greeter.php"), "<?php class Greeter {}").unwrap();
+        symlink(temp.path().join("real"), temp.path().join("alias")).unwrap();
+        let cfg = AppConfig::for_document_root(&temp.path().join("alias/app/public")).unwrap();
+        (temp, cfg)
+    }
+
+    #[test]
+    fn preload_through_ancestor_alias_binds_one_canonical_unit() {
+        let (temp, mut cfg) = fixture();
+        let script = cfg.sandbox.allowed_roots[0].join("src/Greeter.php");
+        cfg.code.preload = vec![temp.path().join("alias/app/src/Greeter.php")];
+        for mode in [Validation::Checked, Validation::Immutable] {
+            cfg.code.validation = mode;
+            let code = ApplicationGeneration::build(&cfg, 1, None).unwrap().code;
+            assert_eq!(code.units.len(), 1);
+            assert_eq!(code.preload.len(), 1);
+            assert_eq!(code.preload[0].0, script);
+            assert!(Arc::ptr_eq(&code.preload[0].1, &code.units[&script]));
+        }
+    }
+
+    #[test]
+    fn preload_rejects_interior_symlinks_even_through_ancestor_alias() {
+        let (temp, mut cfg) = fixture();
+        let src = cfg.sandbox.allowed_roots[0].join("src");
+        let secret = temp.path().join("outside_secret.php");
+        fs::write(&secret, "<?php return 42;").unwrap();
+        symlink(secret, src.join("evil.php")).unwrap();
+        symlink("Greeter.php", src.join("alias.php")).unwrap();
+        for dir in [src, temp.path().join("alias/app/src")] {
+            for name in ["evil.php", "alias.php"] {
+                cfg.code.preload = vec![dir.join(name)];
+                assert!(
+                    ApplicationGeneration::build(&cfg, 1, None).is_err(),
+                    "{name}"
+                );
+            }
+        }
     }
 }
