@@ -504,7 +504,9 @@ impl RequestIsolate {
             } else {
                 match injected.take() {
                     Some(e) => Err(e),
-                    None => self.run_registers(code, locals, active, pc, &mut state),
+                    None => {
+                        self.run_registers(code, locals, active, pc, &mut state, fiber.is_some())
+                    }
                 }
             };
             while let Ok(Step::Native(mut ctx, result, resume, dst)) = step {
@@ -1064,6 +1066,7 @@ impl RequestIsolate {
         bindings: &mut [Binding],
         mut pc: usize,
         state: &mut Control,
+        fiber_dispatch: bool,
     ) -> Result<Step, VmSignal> {
         let chunk = verified.chunk();
         locals.resize(verified.frame_slots, PhpValue::Null);
@@ -1575,8 +1578,12 @@ impl RequestIsolate {
                         return Ok(Step::Native(ctx, result, pc, dst));
                     }
                     let mut args = args;
-                    if let Some(command) =
-                        crate::fiber::nested_action(self, &target, &name, &mut args)?
+                    // Re-entrant PHP (e.g. __get) has its own dispatch loop.
+                    // Only the fiber owner can yield to the iterative scheduler.
+                    // Other loops run the child via the rooted native method.
+                    if fiber_dispatch
+                        && let Some(command) =
+                            crate::fiber::nested_action(self, &target, &name, &mut args)?
                     {
                         return Ok(Step::Switch(command, pc, dst));
                     }
@@ -2610,7 +2617,8 @@ impl RequestIsolate {
                         ));
                     }
                     let mut call_args = call_args;
-                    if let Some(target) = &receiver
+                    if fiber_dispatch
+                        && let Some(target) = &receiver
                         && let Some(command) =
                             crate::fiber::nested_action(self, target, &fn_name, &mut call_args)?
                     {
