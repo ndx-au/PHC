@@ -782,8 +782,7 @@ impl RequestIsolate {
                     }
                 }
                 Ok(Step::Yield(key, value, from, resume, dst)) => {
-                    if stack.last().is_some_and(|frame| frame.iteration.is_some()) {
-                        let frame = stack.pop().expect("generator frame");
+                    if let Some(frame) = stack.pop_if(|frame| frame.iteration.is_some()) {
                         let (mut iteration, mut saved) = *frame.iteration.expect("generator frame");
                         saved.pc = resume;
                         saved.dst = dst;
