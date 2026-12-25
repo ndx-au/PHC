@@ -85,6 +85,7 @@ pub enum Op {
     PropertyArgument(u32),
     LocalArgument(u16),
     DimArgument(u16),
+    ExtendDimArgument,
     ReturnedArgument,
     BindArgument {
         callee: u32,
@@ -544,6 +545,7 @@ fn verify_body(
                 (1, 1, true, None)
             }
             Op::ReturnedArgument => (1, 1, true, None),
+            Op::ExtendDimArgument => (2, 1, true, None),
             Op::LocalArgument(slot) | Op::DimArgument(slot) => {
                 if slot as usize >= local_count {
                     return Err(VerifyError::LocalOutOfBounds {
@@ -1870,6 +1872,20 @@ impl Compiler {
                 self.compile_expr(target)?;
                 self.compile_expr(index)?;
                 self.emit(Op::DimArgument(slot))?;
+            }
+            Expr::ArrayDimFetch {
+                target,
+                index: Some(index),
+            } if matches!(
+                target.as_ref(),
+                Expr::PropertyFetch { .. } | Expr::ArrayDimFetch { .. }
+            ) =>
+            {
+                // Preserve the receiver and each evaluated key for a possible
+                // by-reference parameter, even when dispatch is dynamic.
+                self.argument(target)?;
+                self.compile_expr(index)?;
+                self.emit(Op::ExtendDimArgument)?;
             }
             Expr::Variable(var) => {
                 self.compile_expr(value)?;

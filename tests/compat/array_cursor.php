@@ -23,3 +23,20 @@ $empty = [];
 var_dump(reset($empty), next($empty), end($empty), key($empty));
 $values = [false, null, 0];
 var_dump(current($values), key($values), next($values), key($values));
+
+// A native cursor update must write back through a property dimension.
+class Priorities {
+    private array $iterations = [];
+
+    public function run() {
+        $level = 0;
+        $this->iterations[$level] = [0, 1, 10];
+        // Bound the loop so a lost cursor update fails instead of hanging.
+        for ($i = 0; $i < 4; ++$i) {
+            var_dump(current($this->iterations[$level]));
+            if (next($this->iterations[$level]) === false) break;
+        }
+        var_dump(key($this->iterations[$level]));
+    }
+}
+(new Priorities)->run();

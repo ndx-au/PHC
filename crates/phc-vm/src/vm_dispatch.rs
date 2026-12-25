@@ -1282,6 +1282,21 @@ impl RequestIsolate {
                     }
                     locals[dst] = self.read_dim(&target, &key)?;
                 }
+                Op::ExtendDimArgument => {
+                    let key = std::mem::take(&mut locals[b]);
+                    let target = std::mem::take(&mut locals[a]);
+                    if let Some((_, path)) =
+                        state.arguments.last_mut().filter(|(slot, _)| *slot == a)
+                    {
+                        if matches!(target, PhpValue::Array(_) | PhpValue::Null) {
+                            path.dims.push(Some(self.array_key(&key)?));
+                        } else {
+                            // String offsets and overloaded reads are not array cells.
+                            state.arguments.pop();
+                        }
+                    }
+                    locals[dst] = self.read_dim(&target, &key)?;
+                }
                 Op::BindArgument { callee, position } => {
                     if let Some((_, path)) =
                         state.arguments.last_mut().filter(|(slot, _)| *slot == dst)
@@ -2698,6 +2713,31 @@ mod tests {
         );
         assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
         assert_eq!(iso.take_output(), b"45");
+    }
+
+    #[test]
+    fn property_dimensions_keep_argument_identity_and_evaluate_keys_once() {
+        let (output, outcome) = run_source_for_test(
+            r#"<?php
+            class Bag {
+                function init(&$slot) { $slot[] = 42; }
+            }
+            class Store {
+                private array $data = [];
+                function load($bag) {
+                    $i = 0;
+                    $this->data[$i] ??= [];
+                    $copy = $this->data;
+                    $bag->init($this->data[$i++]);
+                    $bag->init(slot: $this->data[0]);
+                    echo $i, ':', $this->data[0][0], ',', $this->data[0][1], ':', (int)empty($copy[0]);
+                }
+            }
+            (new Store)->load(new Bag);
+        "#,
+        );
+        assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+        assert_eq!(output, "1:42,42:1");
     }
 
     #[test]
