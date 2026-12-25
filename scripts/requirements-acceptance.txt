@@ -1,2 +1,2 @@
 # Browser tooling is separate from the production runtime.
-playwright==1.65.2
+playwright==1.66.1
