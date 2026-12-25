@@ -64,11 +64,42 @@ fn unsupported_operations_do_not_report_success() {
     $ch=curl_init();
     echo json_encode([function_exists('srand'),function_exists('header_register_callback'),
         function_exists('mysqli_stmt_bind_result'),function_exists('xml_set_notation_decl_handler'),
-        function_exists('flush'),curl_setopt($ch,999999,1),curl_setopt_array($ch,[999999=>1]),
+        curl_setopt($ch,999999,1),curl_setopt_array($ch,[999999=>1]),
         mb_internal_encoding('unknown'),iconv('unknown','UTF-8','abc'),
         bin2hex(iconv('ISO-8859-1','UTF-8',"\xe9")),pclose(popen('exit 7','r'))]);
     "#),
-        r#"[false,false,false,false,false,false,false,false,false,"c3a9",7]"#
+        r#"[false,false,false,false,false,false,false,false,"c3a9",7]"#
+    );
+}
+
+#[test]
+fn flush_commits_web_headers_and_preserves_user_buffers() {
+    let mut iso = RequestIsolate::new(Arc::new(phc_ext::default_registry()), ScriptCache::new());
+    iso.is_cli = false;
+    let outcome = iso.execute_source(
+        r#"<?php
+        header('X-Test: before');
+        http_response_code(201);
+        ob_start();
+        echo 'kept';
+        flush();
+        $sent = headers_sent($file, $line);
+        @header_remove();
+        @header('X-Test: after');
+        $changed = @http_response_code(202);
+        $body = ob_get_clean();
+        echo json_encode([$sent, $file, $line, $changed, http_response_code(), $body]);
+        "#,
+        None,
+    );
+    assert!(outcome.fatal.is_none() && outcome.uncaught.is_none());
+    assert_eq!(iso.take_output(), br#"[true,"",0,false,201,"kept"]"#);
+    assert_eq!(iso.response.headers, [("X-Test".into(), "before".into())]);
+    assert_eq!(
+        run(
+            "ob_start(); echo 'abc'; flush(); $s=headers_sent(); echo (int)$s; echo ob_get_clean();"
+        ),
+        "abc0"
     );
 }
 
