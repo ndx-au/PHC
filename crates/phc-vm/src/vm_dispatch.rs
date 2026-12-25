@@ -1508,9 +1508,10 @@ impl RequestIsolate {
                     let (args, named, paths) =
                         self.register_args(chunk, locals, b + 1, labels, argc, state)?;
                     let site = Site::new(unit_id, verified, ins_pc);
-                    if matches!(kind, InvokeKind::Static(_))
-                        && name.eq_ignore_ascii_case("suspend")
-                        && target.to_php_string().eq_ignore_ascii_case("fiber")
+                    if name.eq_ignore_ascii_case("suspend")
+                        && (matches!(kind, InvokeKind::Static(_))
+                            && target.to_php_string().eq_ignore_ascii_case("fiber")
+                            || matches!(target, PhpValue::Object(id) if self.object_class_lower(id) == "fiber"))
                     {
                         return Ok(Step::Suspend(
                             args.into_iter()
@@ -2587,6 +2588,17 @@ impl RequestIsolate {
                             iso.invoke_bound_closure(&mut ctx, *id, call_args, IndexMap::new())
                         });
                         return Ok(Step::Native(ctx, result, pc, dst));
+                    }
+                    // PHP also permits static Fiber::suspend through an instance.
+                    // Suspend the current continuation, regardless of the receiver.
+                    if fn_name.eq_ignore_ascii_case("suspend")
+                        && matches!(receiver, Some(PhpValue::Object(id)) if self.object_class_lower(id) == "fiber")
+                    {
+                        return Ok(Step::Suspend(
+                            call_args.into_iter().next().unwrap_or_default(),
+                            pc,
+                            dst,
+                        ));
                     }
                     let mut call_args = call_args;
                     if let Some(target) = &receiver
