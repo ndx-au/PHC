@@ -10,7 +10,7 @@ use crate::eval::{
 use crate::registry::{CallContext, ClassDef, ExtensionRegistry};
 use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue};
 use slotmap::Key;
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 type R = Result<PhpValue, VmSignal>;
 
@@ -294,28 +294,28 @@ pub fn register(reg: &mut ExtensionRegistry) {
     f("assert", php_assert);
     f("var_dump", |iso, ctx| {
         for v in ctx.args.clone() {
-            let mut out = String::new();
+            let mut out = Vec::new();
             let mut dump = DumpCtx::new(iso);
             var_dump_with(iso, &mut dump, &v, 0, &mut out);
             dump.into_result(iso, "var_dump")?;
-            iso.echo(&out);
+            iso.output.write_bytes(&out);
         }
         Ok(PhpValue::Null)
     });
     f("print_r", |iso, ctx| {
         let v = ctx.arg_or_null(0);
-        let mut out = String::new();
+        let mut out = Vec::new();
         print_r_into(iso, &v, 0, &mut out)?;
         if ctx.arg(1).is_some_and(PhpValue::is_truthy) {
-            Ok(PhpValue::from_string(out))
+            Ok(PhpValue::String(phc_value::PhpString::from_vec(out)))
         } else {
-            iso.echo(&out);
+            iso.output.write_bytes(&out);
             Ok(PhpValue::Bool(true))
         }
     });
     f("var_export", |iso, ctx| {
         let v = ctx.arg_or_null(0);
-        let mut out = String::new();
+        let mut out = Vec::new();
         let mut dump = DumpCtx::new(iso);
         var_export_with(iso, &mut dump, &v, 0, &mut out);
         for _ in 0..dump.circular {
@@ -323,13 +323,19 @@ pub fn register(reg: &mut ExtensionRegistry) {
         }
         dump.into_result(iso, "var_export")?;
         if ctx.arg(1).is_some_and(PhpValue::is_truthy) {
-            Ok(PhpValue::from_string(out))
+            Ok(PhpValue::String(phc_value::PhpString::from_vec(out)))
         } else {
-            iso.echo(&out);
+            iso.output.write_bytes(&out);
             Ok(PhpValue::Null)
         }
     });
-    f("ob_start", |iso, _| {
+    f("ob_start", |iso, ctx| {
+        if ctx.arg(0).is_some_and(|v| !v.is_null())
+            || ctx.arg(1).is_some_and(|v| v.to_int() != 0)
+            || ctx.arg(2).is_some_and(|v| v.to_int() != 112)
+        {
+            return Ok(PhpValue::Bool(false));
+        }
         iso.output.ob_start();
         Ok(PhpValue::Bool(true))
     });
@@ -337,14 +343,14 @@ pub fn register(reg: &mut ExtensionRegistry) {
         Ok(iso
             .output
             .ob_get_clean()
-            .map(PhpValue::from_string)
+            .map(PhpValue::String)
             .unwrap_or(PhpValue::Bool(false)))
     });
     f("ob_get_contents", |iso, _| {
         Ok(iso
             .output
             .ob_get_contents()
-            .map(PhpValue::from_string)
+            .map(PhpValue::String)
             .unwrap_or(PhpValue::Bool(false)))
     });
     f("ob_end_clean", |iso, _| {
@@ -357,7 +363,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
         let contents = iso.output.ob_get_contents();
         iso.output.ob_end_flush();
         Ok(contents
-            .map(PhpValue::from_string)
+            .map(PhpValue::String)
             .unwrap_or(PhpValue::Bool(false)))
     });
     f("ob_clean", |iso, _| {
@@ -406,8 +412,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
                 .collect(),
         )))
     });
-    f("ob_implicit_flush", |_, _| Ok(PhpValue::Null));
-    f("flush", |_, _| Ok(PhpValue::Null));
 }
 
 fn current_call_args(iso: &mut RequestIsolate, name: &str) -> Result<Vec<PhpValue>, VmSignal> {
@@ -443,7 +447,8 @@ fn declared_types(iso: &RequestIsolate, kind: u8) -> PhpValue {
     let mut names: Vec<PhpValue> = iso
         .extensions
         .classes
-        .values()
+        .keys()
+        .filter_map(|k| iso.class_def(k))
         .chain(iso.classes.values())
         .filter(|c| matches(c))
         .map(|c| PhpValue::from_string(&c.name))
@@ -623,7 +628,9 @@ fn register_classes(reg: &mut ExtensionRegistry) {
         };
         let scope = match ctx.arg(2) {
             Some(PhpValue::Object(id)) => iso.arena.get(*id).map(|o| o.class_name.clone()),
-            Some(PhpValue::String(s)) => Some(s.trim_start_matches('\\').to_string()),
+            Some(PhpValue::String(s)) => {
+                Some(s.to_utf8_lossy().trim_start_matches('\\').to_string())
+            }
             _ => None,
         };
         Ok(iso
@@ -727,7 +734,7 @@ fn class_of_arg(iso: &mut RequestIsolate, v: &PhpValue) -> Result<Option<String>
     Ok(match v {
         PhpValue::Object(id) => Some(iso.object_class_lower(*id)),
         PhpValue::Closure(_) => Some("closure".into()),
-        PhpValue::String(s) => iso.ensure_class(s)?,
+        PhpValue::String(s) => iso.ensure_class(&s.to_utf8_lossy())?,
         _ => None,
     })
 }
@@ -745,10 +752,7 @@ fn property_exists(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let target = ctx.arg_or_null(0);
     let prop = ctx.arg_or_null(1).to_php_string();
     if let PhpValue::Object(id) = target
-        && iso
-            .arena
-            .get(id)
-            .is_some_and(|o| o.properties.contains_key(&prop))
+        && iso.arena.get(id).is_some_and(|o| o.has_property(&prop))
     {
         return Ok(PhpValue::Bool(true));
     }
@@ -772,11 +776,13 @@ fn is_callable(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     Ok(PhpValue::Bool(iso.prepare_callable(&v)?))
 }
 
-fn call_user_func(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
+fn call_user_func(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let callable = ctx.arg_or_null(0);
     let args: Vec<PhpValue> = ctx.args.iter().skip(1).cloned().collect();
     let named = std::mem::take(&mut ctx.named_args);
-    iso.call_value(&callable, args, named).map(|(v, _)| v)
+    let result = ctx.invoke(callable, args, |_, _, answer| answer.map(|(v, _)| v));
+    ctx.pending.as_mut().unwrap().named = named;
+    result
 }
 
 fn call_user_func_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
@@ -790,10 +796,12 @@ fn call_user_func_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
             if has_refs {
                 // Keep ordinary arguments in their positions for variadic by-ref
                 // callbacks, without making them aliases of the caller's array.
-                let id = a.reference(k).unwrap_or_else(|| iso.refs.insert(v.clone()));
+                let id = a
+                    .reference(&k)
+                    .unwrap_or_else(|| iso.refs.insert(v.clone()));
                 paths.push(crate::references::ArgumentPath {
                     position: matches!(k, ArrayKey::Int(_)).then_some(positional.len()),
-                    name: match k {
+                    name: match &k {
                         ArrayKey::Str(name) => Some(name.to_string()),
                         _ => None,
                     },
@@ -811,20 +819,22 @@ fn call_user_func_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
             }
         }
     }
-    if paths.is_empty() {
-        return iso.call_value(&callable, positional, named).map(|(v, _)| v);
-    }
-    let (value, writeback) = iso.with_argument_paths(paths.clone(), |iso| {
-        iso.call_value(&callable, positional, named)
-    })?;
-    for provided in paths {
-        if let Some(updated) = provided.position.and_then(|i| writeback.get(&i))
-            && let Some(path) = provided.path
-        {
-            iso.write_path(&path, updated.clone())?;
+    let provided_paths = paths.clone();
+    let result = ctx.invoke(callable, positional, move |iso, _, answer| {
+        let (value, writeback) = answer?;
+        for provided in provided_paths {
+            if let Some(updated) = provided.position.and_then(|i| writeback.get(&i))
+                && let Some(path) = provided.path
+            {
+                iso.write_path(&path, updated.clone())?;
+            }
         }
-    }
-    Ok(value)
+        Ok(value)
+    });
+    let request = ctx.pending.as_mut().unwrap();
+    request.paths = paths;
+    request.named = named;
+    result
 }
 
 fn spl_autoload_register(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
@@ -890,12 +900,13 @@ fn constant(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
         return iso.class_constant(&lower, cname);
     }
     let name = name.trim_start_matches('\\');
-    if let Some(v) = iso
-        .constants
-        .get(name)
-        .or_else(|| iso.extensions.constants.get(name))
-    {
-        return Ok(v.clone());
+    if let Some(v) = iso.constants.get(name).cloned().or_else(|| {
+        iso.extensions
+            .constants
+            .get(name)
+            .map(phc_value::FrozenValue::to_php_value)
+    }) {
+        return Ok(v);
     }
     Err(iso.throw_error("Error", &format!("Undefined constant \"{name}\"")))
 }
@@ -998,10 +1009,7 @@ fn get_object_vars(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let PhpValue::Object(id) = ctx.arg_or_null(0) else {
         return Ok(PhpValue::Null);
     };
-    let mut arr = PhpArray::new();
-    for (key, value) in iso.object_properties(id, false) {
-        arr.insert(key, value);
-    }
+    let arr = iso.property_array(id, false);
     Ok(PhpValue::from_array(arr))
 }
 
@@ -1088,11 +1096,11 @@ fn trigger_error(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
             "trigger_error(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED",
         ));
     }
-    iso.raise(level, &msg)?;
-    if level == E_USER_ERROR {
+    let value = iso.raise_native(level, &msg, ctx, PhpValue::Bool(true))?;
+    if level == E_USER_ERROR && ctx.pending.is_none() {
         return Err(VmSignal::Exit(255));
     }
-    Ok(PhpValue::Bool(true))
+    Ok(value)
 }
 
 fn compact(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
@@ -1134,8 +1142,9 @@ fn extract(iso: &mut RequestIsolate, ctx: &mut CallContext) -> R {
     let mut count = 0;
     for (k, v) in arr.iter() {
         let ArrayKey::Str(name) = k else { continue };
+        let Some(name) = name.as_str() else { continue };
         if name.is_empty()
-            || name.as_ref() == "this"
+            || name == "this"
             || !name
                 .chars()
                 .next()
@@ -1250,7 +1259,7 @@ impl DumpCtx {
         }
     }
 
-    fn stop(&mut self, iso: &RequestIsolate, out: &str) -> bool {
+    fn stop(&mut self, iso: &RequestIsolate, out: &[u8]) -> bool {
         if !self.overflow && (out.len() > self.budget || iso.limits.stack_exhausted()) {
             self.overflow = true;
         }
@@ -1268,7 +1277,7 @@ impl DumpCtx {
     }
 }
 
-pub fn var_dump_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut String) {
+pub fn var_dump_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut Vec<u8>) {
     let mut ctx = DumpCtx::new(iso);
     var_dump_with(iso, &mut ctx, v, indent, out);
 }
@@ -1278,7 +1287,7 @@ pub fn var_dump_with(
     ctx: &mut DumpCtx,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) {
     if ctx.stop(iso, out) {
         return;
@@ -1298,7 +1307,9 @@ pub fn var_dump_with(
             let _ = writeln!(out, "{pad}float({})", format_float_repr(*f));
         }
         PhpValue::String(s) => {
-            let _ = writeln!(out, "{pad}string({}) \"{s}\"", phc_value::php_strlen(s));
+            let _ = write!(out, "{pad}string({}) \"", s.len());
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\"\n");
         }
         PhpValue::Array(a) => {
             let _ = writeln!(out, "{pad}array({}) {{", a.len());
@@ -1311,7 +1322,9 @@ pub fn var_dump_with(
                         let _ = writeln!(out, "{pad}  [{i}]=>");
                     }
                     ArrayKey::Str(s) => {
-                        let _ = writeln!(out, "{pad}  [\"{s}\"]=>");
+                        let _ = write!(out, "{pad}  [\"");
+                        out.extend_from_slice(s.as_bytes());
+                        out.extend_from_slice(b"\"]=>\n");
                     }
                 }
                 var_dump_with(iso, ctx, item, indent + 2, out);
@@ -1327,25 +1340,35 @@ pub fn var_dump_with(
                 let _ = writeln!(out, "{pad}*RECURSION*");
                 return;
             }
-            let visible: Vec<_> = o
-                .properties
-                .iter()
-                .filter(|(k, _)| !k.starts_with('\0'))
-                .collect();
             let _ = writeln!(
                 out,
                 "{pad}object({})#{} ({}) {{",
                 o.class_name,
                 object_handle(*id),
-                visible.len()
+                o.debug_keys().filter(|(_, ty)| ty.is_none()).count()
             );
             ctx.seen.push(*id);
-            for (k, item) in visible {
+            for (key, uninit) in o.debug_keys() {
                 if ctx.overflow {
                     break;
                 }
-                let _ = writeln!(out, "{pad}  [\"{k}\"]=>");
-                var_dump_with(iso, ctx, item, indent + 2, out);
+                let k = iso.debug_property_name(*id, key, true);
+                let _ = writeln!(out, "{pad}  [{k}]=>");
+                if let Some(ty) = uninit {
+                    let _ = writeln!(out, "{pad}  uninitialized({ty})");
+                } else {
+                    let start = out.len();
+                    var_dump_with(
+                        iso,
+                        ctx,
+                        &iso.stored_property_value(*id, key),
+                        indent + 2,
+                        out,
+                    );
+                    if o.reference(key).is_some() && out.len() > start + indent + 2 {
+                        out.insert(start + indent + 2, b'&');
+                    }
+                }
             }
             ctx.seen.pop();
             let _ = writeln!(out, "{pad}}}");
@@ -1363,7 +1386,7 @@ pub fn print_r_into(
     iso: &mut RequestIsolate,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> Result<(), VmSignal> {
     let mut ctx = DumpCtx::new(iso);
     print_r_with(iso, &mut ctx, v, indent, out)?;
@@ -1375,7 +1398,7 @@ pub fn print_r_with(
     ctx: &mut DumpCtx,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> Result<(), VmSignal> {
     if ctx.stop(iso, out) {
         return Ok(());
@@ -1383,15 +1406,22 @@ pub fn print_r_with(
     let pad = " ".repeat(indent);
     match v {
         PhpValue::Array(a) => {
-            out.push_str("Array\n");
+            out.extend_from_slice(b"Array\n");
             let _ = writeln!(out, "{pad}(");
             for (k, item) in a.iter() {
                 if ctx.overflow {
                     return Ok(());
                 }
-                let _ = write!(out, "{pad}    [{k}] => ");
+                let _ = write!(out, "{pad}    [");
+                match k {
+                    ArrayKey::Str(s) => out.extend_from_slice(s.as_bytes()),
+                    ArrayKey::Int(i) => {
+                        let _ = write!(out, "{i}");
+                    }
+                }
+                out.extend_from_slice(b"] => ");
                 print_r_with(iso, ctx, item, indent + 8, out)?;
-                out.push('\n');
+                out.push(b'\n');
             }
             let _ = writeln!(out, "{pad})");
         }
@@ -1399,10 +1429,14 @@ pub fn print_r_with(
             let (name, props) = match iso.arena.get(*id) {
                 Some(o) => (
                     o.class_name.clone(),
-                    o.properties
-                        .iter()
-                        .filter(|(k, _)| !k.starts_with('\0'))
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                    o.debug_keys()
+                        .filter(|(_, ty)| ty.is_none())
+                        .map(|(k, _)| {
+                            (
+                                iso.debug_property_name(*id, k, false),
+                                iso.stored_property_value(*id, k),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 ),
                 None => (String::from("stdClass"), Vec::new()),
@@ -1420,24 +1454,35 @@ pub fn print_r_with(
                 }
                 let _ = write!(out, "{pad}    [{k}] => ");
                 print_r_with(iso, ctx, &item, indent + 8, out)?;
-                out.push('\n');
+                out.push(b'\n');
             }
             ctx.seen.pop();
             let _ = writeln!(out, "{pad})");
         }
-        PhpValue::Closure(_) => out.push_str("Closure Object\n(\n)\n"),
-        other => out.push_str(&iso.to_str(other)?),
+        PhpValue::Closure(_) => out.extend_from_slice(b"Closure Object\n(\n)\n"),
+        other => out.extend_from_slice(iso.to_bytes_string(other)?.as_bytes()),
     }
     Ok(())
 }
 
-pub fn var_export_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut String) {
+pub fn var_export_into(iso: &RequestIsolate, v: &PhpValue, indent: usize, out: &mut Vec<u8>) {
     let mut ctx = DumpCtx::new(iso);
     var_export_with(iso, &mut ctx, v, indent, out);
 }
 
-fn export_str(s: &str) -> String {
-    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+fn export_str(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'\'');
+    for &b in s {
+        match b {
+            b'\'' | b'\\' => {
+                out.push(b'\\');
+                out.push(b);
+            }
+            0 => out.extend_from_slice(b"' . \"\\0\" . '"),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'\'');
 }
 
 pub fn var_export_with(
@@ -1445,27 +1490,27 @@ pub fn var_export_with(
     ctx: &mut DumpCtx,
     v: &PhpValue,
     indent: usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) {
     if ctx.stop(iso, out) {
         return;
     }
     let pad = " ".repeat(indent);
     match v {
-        PhpValue::Null => out.push_str("NULL"),
-        PhpValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        PhpValue::Int(i) => out.push_str(&i.to_string()),
+        PhpValue::Null => out.extend_from_slice(b"NULL"),
+        PhpValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        PhpValue::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
         PhpValue::Float(f) => {
             let s = phc_value::php_float_repr(*f);
             if f.is_finite() && !s.contains(['.', 'E']) {
                 let _ = write!(out, "{s}.0");
             } else {
-                out.push_str(&s);
+                out.extend_from_slice(s.as_bytes());
             }
         }
-        PhpValue::String(s) => out.push_str(&export_str(s)),
+        PhpValue::String(s) => export_str(out, s.as_bytes()),
         PhpValue::Array(a) => {
-            out.push_str("array (\n");
+            out.extend_from_slice(b"array (\n");
             for (k, item) in a.iter() {
                 if ctx.overflow {
                     return;
@@ -1475,7 +1520,9 @@ pub fn var_export_with(
                         let _ = write!(out, "{pad}  {i} => ");
                     }
                     ArrayKey::Str(s) => {
-                        let _ = write!(out, "{pad}  {} => ", export_str(s));
+                        let _ = write!(out, "{pad}  ");
+                        export_str(out, s.as_bytes());
+                        out.extend_from_slice(b" => ");
                     }
                 }
                 if matches!(item, PhpValue::Array(_))
@@ -1484,38 +1531,40 @@ pub fn var_export_with(
                     let _ = write!(out, "\n{pad}  ");
                 }
                 var_export_with(iso, ctx, item, indent + 2, out);
-                out.push_str(",\n");
+                out.extend_from_slice(b",\n");
             }
             let _ = write!(out, "{pad})");
         }
         PhpValue::Object(id) => {
             if ctx.seen.contains(id) {
                 ctx.circular += 1;
-                out.push_str("NULL");
+                out.extend_from_slice(b"NULL");
                 return;
             }
             let Some(o) = iso.arena.get(*id) else {
-                out.push_str("NULL");
+                out.extend_from_slice(b"NULL");
                 return;
             };
             if o.class_name.eq_ignore_ascii_case("stdClass") {
-                out.push_str("(object) array(\n");
+                out.extend_from_slice(b"(object) array(\n");
             } else {
                 let _ = writeln!(out, "\\{}::__set_state(array(", o.class_name);
             }
             ctx.seen.push(*id);
-            for (k, item) in &o.properties {
+            for (k, ref item) in iso.iter_properties(*id) {
                 if ctx.overflow {
                     break;
                 }
-                let _ = write!(out, "{pad}   {} => ", export_str(k));
+                let _ = write!(out, "{pad}   ");
+                export_str(out, k.as_bytes());
+                out.extend_from_slice(b" => ");
                 if matches!(item, PhpValue::Array(_))
                     || matches!(item, PhpValue::Object(i) if !ctx.seen.contains(i))
                 {
                     let _ = write!(out, "\n{pad}  ");
                 }
                 var_export_with(iso, ctx, item, indent + 2, out);
-                out.push_str(",\n");
+                out.extend_from_slice(b",\n");
             }
             ctx.seen.pop();
             if o.class_name.eq_ignore_ascii_case("stdClass") {
@@ -1524,8 +1573,8 @@ pub fn var_export_with(
                 let _ = write!(out, "{pad}))");
             }
         }
-        PhpValue::Closure(_) => out.push_str("\\Closure::__set_state(array(\n))"),
-        PhpValue::Resource(_) => out.push_str("NULL"),
+        PhpValue::Closure(_) => out.extend_from_slice(b"\\Closure::__set_state(array(\n))"),
+        PhpValue::Resource(_) => out.extend_from_slice(b"NULL"),
     }
 }
 

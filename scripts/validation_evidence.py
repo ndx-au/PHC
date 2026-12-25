@@ -42,7 +42,9 @@ def openbsd_fds(pid):
 class Supervision:
     def __init__(self):
         self.cgroup = None if PROCESS_GROUPS else delegate_memory()
-        self.config = 'supervised = true' if PROCESS_GROUPS else f'supervised_cgroup = "{self.cgroup}"'
+        self.config = 'backend = "supervised"\n[supervision]'
+        if not PROCESS_GROUPS:
+            self.config += f'\ncgroup = "{self.cgroup}"'
 
     def pids(self, parent):
         if PROCESS_GROUPS:

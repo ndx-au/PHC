@@ -164,16 +164,19 @@ def run_http_cases(binary, evidence, rounds):
         (public / 'worker.php').write_text('<?php echo getmypid();')
         config = root / 'phc.toml'
         config.write_text(f"""
-[server]
+[http]
 listen = "127.0.0.1:0"
 document_root = "public"
+[runtime]
 workers = 1
-supervised_cgroup = {json.dumps(str(group))}
-supervised_memory_mb = 96
-request_timeout_secs = 10
+backend = "supervised"
+[supervision]
+cgroup = {json.dumps(str(group))}
+memory_mb = 96
 [limits]
-memory_mb = 32
-[session]
+request_timeout_secs = 10
+request_memory_mb = 32
+[php.session]
 save_path = "sessions"
 """)
         log_path = root / 'server.log'

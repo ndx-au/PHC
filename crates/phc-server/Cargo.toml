@@ -17,6 +17,8 @@ xsl3 = ["phc-ext/xsl3"]
 markdown-xml = ["phc-ext/markdown-xml"]
 
 [dependencies]
+arc-swap = "1.9"
+crossbeam-queue = "0.3"
 phc-value.workspace = true
 phc-syntax.workspace = true
 phc-vm.workspace = true

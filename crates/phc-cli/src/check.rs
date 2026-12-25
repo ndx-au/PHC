@@ -491,7 +491,7 @@ pub fn run(dir: &Path, json: bool, exclude: &[String]) -> ExitCode {
             .display()
             .to_string();
         let src = match std::fs::read(&path) {
-            Ok(b) => phc_value::string_from_bytes(&b),
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => {
                 report.parse_errors.push((path.clone(), e.to_string()));
                 continue;

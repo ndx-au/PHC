@@ -1,4 +1,23 @@
-# Reproducible local baseline
+# Performance qualification
+
+## M15 Linux evaluation
+
+[The P34 decision](decisions/p34-ndx-transport-and-1-0-gate.md) reports
+FastCGI medians against PHP-FPM 8.4, output checks, worker scaling, native
+CPU throughput, a one-minute soak and transport stage measurements.
+Use the [architecture history](../ROADMAP.md) to interpret older results.
+The unified three-address register VM runs with a 4 MiB PHP stack by default.
+On Linux x86_64, values, keys, slots and strings measure 16 B each. Array and
+object headers measure 48 B and 56 B, excluding their backing allocations.
+
+Keep validation modes separate. In the [1.0 configuration](operations.md),
+`[code]` defaults to `validation = "checked"` and `revalidate_ms = 0`.
+A positive interval permits stale code until the next check.
+With `validation = "immutable"`, include dynamically loaded units in
+`preload` and reload the generation to publish changes. Verify the required
+APIs in the [extension matrix](compatibility/extension-matrix.md).
+
+## Historical local baseline
 
 Build the release binary, then run the loopback-only disposable integration lane:
 
@@ -36,11 +55,7 @@ no ingress rejections occurred in this small workload.
 
 This is a smoke baseline, not a production capacity result, PHP-FPM comparison,
 sustained soak, memory ceiling or representative CPU profile. It does not establish
-a hard shutdown bound for noncooperative native work. Keep the bounded AST cache and
-interpreter for now. Before considering bytecode, profile a representative app and
-measure parse/cache time, interpreter CPU, native/database latency and allocation
-behavior separately. Tracing GC, a different queue and a distributed session backend
-need their own measured requirements and consistency contracts.
+a hard shutdown bound for noncooperative native work.
 
 ## P04 supervised qualification
 

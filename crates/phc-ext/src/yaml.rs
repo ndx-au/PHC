@@ -128,15 +128,9 @@ impl<'a> BoundedYaml<'a> {
                     .as_ref()
                     .is_some_and(|t| t.is_yaml_core_schema() && t.suffix == "binary")
                 {
-                    let encoded: Vec<u8> =
-                        raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-                    let decoded = base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map_err(|_| {
-                            iso.throw_error(PARSE_EXC, "Invalid base64 YAML binary scalar")
-                        })?;
-                    self.charge(iso, decoded.len())?;
-                    Scalar::String(phc_value::string_from_bytes(&decoded).into())
+                    // Keep the tag through alias expansion and budget decoded storage.
+                    self.charge(iso, raw.len().div_ceil(4).saturating_mul(3))?;
+                    Scalar::String(raw)
                 } else if tag.is_none() && style == saphyr_parser::ScalarStyle::Plain && {
                     let digits = raw.trim_start_matches(['+', '-']);
                     digits.len() > 1
@@ -192,7 +186,7 @@ impl<'a> BoundedYaml<'a> {
             }
             _ => return Err(iso.throw_error(PARSE_EXC, "Expected a YAML value")),
         };
-        if let Some(tag) = tag.filter(|t| !t.is_yaml_core_schema()) {
+        if let Some(tag) = tag.filter(|t| !t.is_yaml_core_schema() || t.suffix == "binary") {
             self.charge(iso, tag.handle.len().saturating_add(tag.suffix.len()))?;
             value = Yaml::Tagged(tag, Box::new(value));
         }
@@ -259,7 +253,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
     parser.is_final = true;
     parser.add_constant("DEFAULT_MAX_NESTING_LEVEL", PhpValue::Int(128));
     parser.add_constant("DEFAULT_MAX_ALIASES_FOR_COLLECTIONS", PhpValue::Int(128));
-    parser.add_native_method("__construct", |_, _, _| Ok(PhpValue::Null));
     parser.add_native_method("parse", parser_parse);
     parser.add_native_method("parseFile", parser_parse_file);
     reg.register_class(parser);
@@ -464,6 +457,16 @@ fn value_to_php(iso: &mut RequestIsolate, v: &Yaml<'_>, flags: i64) -> NativeRes
             }
             arr_val(arr)
         }
+        Yaml::Tagged(tag, value) if tag.is_yaml_core_schema() && tag.suffix == "binary" => {
+            let Yaml::Value(Scalar::String(raw)) = value.as_ref() else {
+                return Err(iso.throw_error(PARSE_EXC, "Invalid binary scalar"));
+            };
+            let encoded: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| iso.throw_error(PARSE_EXC, "Invalid base64 YAML binary scalar"))?;
+            PhpValue::String(phc_value::PhpString::from_vec(decoded))
+        }
         Yaml::Tagged(tag, value) => {
             let inner = value_to_php(iso, value, flags)?;
             return materialize_tag(iso, &tag.to_string(), inner, flags);
@@ -503,12 +506,12 @@ fn resolve_php_const(iso: &mut RequestIsolate, name: &str) -> NativeResult {
         iso.class_constant(&lower, cname)
     } else {
         let name = name.trim_start_matches('\\');
-        if let Some(v) = iso
-            .constants
-            .get(name)
-            .cloned()
-            .or_else(|| iso.extensions.constants.get(name).cloned())
-        {
+        if let Some(v) = iso.constants.get(name).cloned().or_else(|| {
+            iso.extensions
+                .constants
+                .get(name)
+                .map(phc_value::FrozenValue::to_php_value)
+        }) {
             Ok(v)
         } else {
             Err(iso.throw_error(
@@ -599,13 +602,13 @@ fn php_to_yaml(
             } else {
                 let mut map = Mapping::new();
                 for (k, item) in a.iter() {
-                    if let ArrayKey::Str(s) = k {
+                    if let ArrayKey::Str(s) = &k {
                         budget
                             .charge(s.len())
                             .map_err(|e| iso.throw_error("Error", e))?;
                     }
                     let key = match k {
-                        ArrayKey::Int(i) => Yaml::Value(Scalar::Integer(*i)),
+                        ArrayKey::Int(i) => Yaml::Value(Scalar::Integer(i)),
                         ArrayKey::Str(s) => Yaml::Value(Scalar::String(s.to_string().into())),
                     };
                     map.insert(key, php_to_yaml(iso, item, budget, depth + 1)?);

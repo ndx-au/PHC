@@ -54,6 +54,13 @@ fn limit() -> Failure {
     Failure::new("response_limit")
 }
 
+struct StageTimer<'a>(&'a mut Option<std::time::Duration>, Instant);
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        *self.0 = Some(self.1.elapsed());
+    }
+}
+
 impl BrokerClient {
     pub fn call(
         &self,
@@ -61,6 +68,17 @@ impl BrokerClient {
         max: usize,
         deadline: Instant,
         cancel: &Notify,
+    ) -> Result<Reply, Failure> {
+        self.call_timed(call, max, deadline, cancel, &mut [None; 4])
+    }
+
+    pub(super) fn call_timed(
+        &self,
+        call: &Call,
+        max: usize,
+        deadline: Instant,
+        cancel: &Notify,
+        stages: &mut super::metrics::Stages,
     ) -> Result<Reply, Failure> {
         let run = async {
             // Keep this state outside exchange so a timeout or cancellation cannot
@@ -70,7 +88,7 @@ impl BrokerClient {
                 biased;
                 _=cancel.notified()=>Err(Failure::new("cancelled")),
                 _=tokio::time::sleep_until(deadline.into())=>Err(Failure::new("timeout")),
-                r=self.exchange(call,max,deadline,&mut delivery)=>r,
+                r=self.exchange(call,max,deadline,&mut delivery,stages)=>r,
             };
             if Instant::now() >= deadline {
                 Err(Failure::new("timeout"))
@@ -133,15 +151,19 @@ impl BrokerClient {
         max: usize,
         deadline: Instant,
         delivery: &mut DeliveryState,
+        stages: &mut super::metrics::Stages,
     ) -> Result<Reply, Failure> {
         let payload = serde_json::to_vec(call).map_err(|_| protocol())?;
+        let connect = StageTimer(&mut stages[0], Instant::now());
         let socket = self.connect().await?;
         let (mut sender, driver) = http1::Builder::new()
             .max_buf_size(16384)
             .handshake(TokioIo::new(socket))
             .await
             .map_err(transport)?;
+        drop(connect);
         let operation = async {
+            let identity = StageTimer(&mut stages[1], Instant::now());
             let get = Request::get(IDENTITY)
                 .header("host", "broker")
                 .body(Full::new(Bytes::new()))
@@ -156,6 +178,8 @@ impl BrokerClient {
             {
                 return Err(protocol());
             }
+            drop(identity);
+            let request = StageTimer(&mut stages[2], Instant::now());
             let post = Request::post(CALL)
                 .header("host", "broker")
                 .header("content-type", "application/json")
@@ -171,6 +195,8 @@ impl BrokerClient {
                 max.div_ceil(3) * 4 + 65536,
             )
             .await?;
+            drop(request);
+            let _decode = StageTimer(&mut stages[3], Instant::now());
             let reply = decode(&data, max)?;
             *delivery = DeliveryState::ResponseReceived;
             Ok(reply)

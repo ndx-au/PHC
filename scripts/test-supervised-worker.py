@@ -76,11 +76,21 @@ def absent(pid):
     return False
 
 
-def exercise(root, binary, group, evidence, workers):
+def exercise(root, binary, group, evidence, workers, immutable):
     public = root / "public"
     public.mkdir()
     (root / "uploads").mkdir()
-    (public / "id.php").write_text("<?php echo getmypid();")
+    (public / "drain.php").write_text("""<?php
+file_put_contents(__DIR__ . '/draining', getmypid());
+usleep(400000); echo 'drained';
+""")
+    code = ""
+    if immutable:
+        code = '[code]\nvalidation="immutable"\npreload=["pre.php"]'
+        (root / "pre.php").write_text("<?php function worker_id(){return getmypid();}")
+        (public / "id.php").write_text("<?php echo worker_id();")
+    else:
+        (public / "id.php").write_text("<?php echo getmypid();")
     (public / "forms.php").write_text("""<?php
 echo $_POST['v'][0], ':', $_FILES['f']['name'], ':';
 echo file_get_contents($_FILES['f']['tmp_name']);
@@ -105,6 +115,8 @@ for ($i = 0; $i < 20; $i++) { $chunks[] = str_repeat('x', 8 * 1024 * 1024); }
 %s
 echo 'unexpected';
 """ % hold)
+    (public / "encoded.php").write_text(
+        "<?php echo $_POST['v'][0], ':', file_get_contents('php://input');")
     (public / "raw.php").write_text("<?php echo file_get_contents('php://input');")
 
     if PROCESS_GROUPS:
@@ -124,22 +136,23 @@ while (true) { usleep(10000); }
     base = f"http://127.0.0.1:{port}"
     config = root / "phc.toml"
     config.write_text(f"""
-[server]
+[http]
 listen = "127.0.0.1:{port}"
 fastcgi_listen = "127.0.0.1:{fastcgi_port}"
 document_root = "public"
-workers = {workers}
-request_timeout_secs = 3
-{group.config}
-{"php_stack_mb = 8" if PROCESS_GROUPS else ""}
-supervised_memory_mb = 64
 upload_tmp_dir = "uploads"
-[session]
+[runtime]
+workers = {workers}
+{group.config}
+memory_mb = 64
+[php.session]
 save_path = "sessions"
 [limits]
-memory_mb = 256
+request_timeout_secs = 3
+request_memory_mb = 256
 [sandbox]
 allow_proc_open = {str(PROCESS_GROUPS).lower()}
+{code}
 """)
 
     installed_binary = root / "phc-installed"
@@ -160,6 +173,12 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
 
             evidence.mark("http_startup")
             eventually(worker_pid)
+            if immutable:
+                # Even after a child is killed, only the original sources may run.
+                (public / "id.php").write_text("<?php echo 'changed';")
+                (root / "pre.php").unlink()
+                (public / "new.php").write_text("<?php echo 'unverified';")
+                assert request(base + "/new.php")[0] == 404
             leaves = [] if PROCESS_GROUPS else sorted(group.cgroup.glob("phc-worker-*"))
             if PROCESS_GROUPS:
                 for name in ("memory_bytes", "memory_peak_bytes", "oom_kills_total", "populated"):
@@ -169,6 +188,12 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
             assert all(int((leaf / "memory.max").read_text()) == 64 * 1024 * 1024 for leaf in leaves)
             assert metrics("memory_limit_bytes") == [64 * 1024 * 1024] * workers
             assert metrics("replacements_total") == [0] * workers
+            for name in ("executions", "compiles", "ipc_bytes", "ipc_transfer_nanoseconds",
+                         "ipc_roundtrip_nanoseconds"):
+                values = metrics(name + "_total")
+                assert len(values) == workers and sum(values) > 0, (name, values)
+            if not immutable:
+                assert sum(metrics("source_stats_total")) > 0
 
             def live_pids():
                 return group.pids(server.pid)
@@ -205,6 +230,16 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
             assert request(base + "/raw.php", b"\x00\xff", {"Content-Type": "application/octet-stream"}) == (
                 200, b"\x00\xff")
 
+            encoded = b"v%5B%5D=one+two&v[]=three"
+            assert request(base + "/encoded.php", encoded) == (200, b"one two:" + encoded)
+            status, samples = request(base + "/_phc/metrics")
+            assert status == 200
+            for stage in ("body_read", "queue", "materialize", "execution"):
+                key = f'phc_stage_seconds_count{{stage="{stage}"}} '.encode()
+                assert any(line.startswith(key) and int(line[len(key):]) > 0
+                           for line in samples.splitlines())
+            evidence.mark("form_transport_and_stages")
+
             evidence.mark("deadline_start", worker_pids=sorted(starting_pids))
             start = time.monotonic()
             with ThreadPoolExecutor() as executor:
@@ -230,6 +265,7 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
             replacement = replace(starting_pids)
             assert absent(worker), "deadline worker still present"
             assert sum(metrics("replacements_total")) == 1
+            assert sum(metrics("reaps_total")) == 1
             assert not list((root / "uploads").glob("*/*"))
             assert request(base + "/session.php", headers=session_headers) == (200, b"stored")
             print("Timeout returned 504, worker reaped, upload cleaned, and session recovered.")
@@ -276,10 +312,6 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
                 assert sum(metrics("replacements_total")) == 3
                 print("Verified", "RSS watchdog" if DARWIN else "64 MiB soft/hard RLIMIT_DATA", "and crash group teardown and recovery.")
             final_pids = live_pids()
-            (public / "drain.php").write_text("""<?php
-file_put_contents(__DIR__ . '/draining', getmypid());
-usleep(400000); echo 'drained';
-""")
             with ThreadPoolExecutor(1) as executor:
                 pending = executor.submit(request, base + "/drain.php")
                 eventually((public / "draining").exists)
@@ -309,6 +341,7 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--evidence", type=Path, help="Append and sync validation events to a new JSONL file")
     parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--immutable", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with Evidence(args.evidence, "supervised-http") as evidence:
@@ -321,7 +354,7 @@ def main():
         group = Supervision()
         evidence.group = group.cgroup
         with tempfile.TemporaryDirectory(prefix="phc-supervised-") as temp:
-            exercise(Path(temp), binary, group, evidence, args.workers)
+            exercise(Path(temp), binary, group, evidence, args.workers, args.immutable)
         evidence.mark("pass")
 
 

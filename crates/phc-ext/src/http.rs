@@ -1,7 +1,7 @@
 //! SAPI-facing functions: headers, cookies, URL handling, filters and runtime information.
 
 use crate::{NativeResult, arg_array, arg_bool, arg_int, arg_str, arr_val, bytes_val, str_val};
-use phc_value::{ArrayKey, PhpArray, PhpValue, php_bytes};
+use phc_value::{ArrayKey, PhpArray, PhpValue};
 use phc_vm::sapi::CookieSpec;
 use phc_vm::{CallContext, ExtensionRegistry, RequestIsolate, VmSignal};
 
@@ -11,7 +11,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("header_remove", header_remove),
         ("headers_list", headers_list),
         ("headers_sent", headers_sent),
-        ("header_register_callback", always_true),
         ("http_response_code", http_response_code),
         ("setcookie", setcookie),
         ("setrawcookie", setrawcookie),
@@ -43,30 +42,23 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("extension_loaded", extension_loaded),
         ("get_loaded_extensions", get_loaded_extensions),
         ("setlocale", setlocale),
-        ("ignore_user_abort", always_zero),
-        ("connection_aborted", always_zero),
-        ("connection_status", always_zero),
+        ("connection_aborted", connection_state),
+        ("connection_status", connection_state),
         ("gc_collect_cycles", gc_collect_cycles),
         ("gc_enable", gc_enable),
         ("gc_disable", gc_disable),
         ("gc_enabled", gc_enabled),
         ("gc_status", gc_status),
-        ("ob_implicit_flush", always_null),
         ("php_ini_loaded_file", always_false),
         ("set_include_path", set_include_path),
         ("get_include_path", get_include_path),
         ("debug_backtrace", debug_backtrace),
-        ("debug_print_backtrace", always_null),
-        ("debug_zval_refcount", always_zero),
         ("escapeshellarg", escapeshellarg),
         ("mail", mail),
-        ("getmyuid", getmypid),
         ("get_current_user", get_current_user),
         ("sys_getloadavg", sys_getloadavg),
-        ("getrusage", getrusage),
         ("headers_sent_info", headers_sent),
         ("gethostbyname", gethostbyname),
-        ("checkdnsrr", always_false),
         ("ip2long", ip2long),
         ("long2ip", long2ip),
     ];
@@ -75,17 +67,16 @@ pub fn register(reg: &mut ExtensionRegistry) {
     }
 }
 
-fn always_true(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
+fn connection_state(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
+    Ok(PhpValue::Int(i64::from(
+        iso.limits
+            .cancelled
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )))
 }
+
 fn always_false(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
     Ok(PhpValue::Bool(false))
-}
-fn always_null(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Null)
-}
-fn always_zero(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Int(0))
 }
 
 fn memory_get_peak_usage(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
@@ -99,9 +90,8 @@ fn memory_reset_peak_usage(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> 
     Ok(PhpValue::Null)
 }
 
-fn gc_collect_cycles(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    let reclaimed = iso.collect_cycles()?;
-    Ok(PhpValue::Int(reclaimed as i64))
+fn gc_collect_cycles(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    iso.collect_cycles_native(ctx)
 }
 
 fn gc_enable(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
@@ -225,7 +215,7 @@ fn cookie_impl(iso: &mut RequestIsolate, ctx: &CallContext, raw: bool) -> Native
         value: if raw {
             value
         } else {
-            raw_url_encode(&php_bytes(&value))
+            raw_url_encode(value.as_bytes())
         },
         expires: None,
         path: String::new(),
@@ -416,7 +406,7 @@ fn build_query(
         return Err(iso.fatal("http_build_query(): nesting level too deep"));
     }
     let entries: Vec<(ArrayKey, PhpValue)> = match data {
-        PhpValue::Array(a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        PhpValue::Array(a) => a.iter().map(|(k, v)| (k, v.clone())).collect(),
         PhpValue::Object(id) => iso
             .object_properties(*id, true)
             .into_iter()
@@ -424,11 +414,11 @@ fn build_query(
             .collect(),
         _ => return Ok(()),
     };
-    let enc = |s: &str| {
+    let enc = |s: &[u8]| {
         if raw {
-            raw_url_encode(&php_bytes(s))
+            raw_url_encode(s)
         } else {
-            url_encode(&php_bytes(s))
+            url_encode(s)
         }
     };
     for (k, v) in entries {
@@ -442,10 +432,14 @@ fn build_query(
             PhpValue::Array(_) | PhpValue::Object(_) => {
                 build_query(iso, out, Some(&key), &v, num_prefix, raw)?
             }
-            PhpValue::Bool(b) => out.push(format!("{}={}", enc(&key), if *b { 1 } else { 0 })),
+            PhpValue::Bool(b) => out.push(format!(
+                "{}={}",
+                enc(key.as_bytes()),
+                if *b { 1 } else { 0 }
+            )),
             other => {
-                let s = iso.to_str(other)?;
-                out.push(format!("{}={}", enc(&key), enc(&s)));
+                let s = iso.to_bytes_string(other)?;
+                out.push(format!("{}={}", enc(key.as_bytes()), enc(s.as_bytes())));
             }
         }
     }
@@ -477,7 +471,7 @@ pub fn parse_query_into(out: &mut PhpArray, query: &[u8]) {
         };
         let key = url_decode_bytes(k, true);
         let val = bytes_val(&url_decode_bytes(v, true));
-        insert_bracketed(out, &phc_value::string_from_bytes(&key), val);
+        insert_bracketed(out, &String::from_utf8_lossy(&key), val);
     }
 }
 
@@ -1096,7 +1090,7 @@ fn filter_array_data(
         PhpValue::Array(defs) => {
             for (k, def) in defs.iter() {
                 let (filter, flags, opts, default, callback) = parse_filter_spec(def);
-                match data.get(k) {
+                match data.get(&k) {
                     Some(v) => {
                         let r = apply_filter_value(
                             iso,
@@ -1336,6 +1330,7 @@ const EXTENSIONS: &[&str] = &[
     "Core",
     "standard",
     "date",
+    "calendar",
     "pcre",
     "json",
     "hash",
@@ -1351,6 +1346,7 @@ const EXTENSIONS: &[&str] = &[
     "SPL",
     "Reflection",
     "curl",
+    "libxml",
     "dom",
     "xml",
     "SimpleXML",
@@ -1388,7 +1384,10 @@ fn extension_loaded(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRe
     ))
 }
 
-fn get_loaded_extensions(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
+fn get_loaded_extensions(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    if arg_bool(ctx, 0, false) {
+        return Ok(PhpValue::empty_array());
+    }
     Ok(arr_val(PhpArray::from_vec(
         EXTENSIONS.iter().map(str_val).collect(),
     )))
@@ -1404,11 +1403,16 @@ fn host_name() -> String {
 fn php_uname(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let mode = arg_str(iso, ctx, 0)?;
     Ok(str_val(match mode.as_str() {
-        "s" => "Linux".to_string(),
+        "s" => crate::constants::os_name().to_string(),
         "n" => host_name(),
         "m" => std::env::consts::ARCH.to_string(),
         "r" | "v" => String::new(),
-        _ => format!("Linux {} {}", host_name(), std::env::consts::ARCH),
+        _ => format!(
+            "{} {} {}",
+            crate::constants::os_name(),
+            host_name(),
+            std::env::consts::ARCH
+        ),
     }))
 }
 
@@ -1427,17 +1431,18 @@ fn get_current_user(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeR
 }
 
 fn sys_getloadavg(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    let s = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let Ok(s) = std::fs::read_to_string("/proc/loadavg") else {
+        return Ok(PhpValue::Bool(false));
+    };
     let v: Vec<PhpValue> = s
         .split_whitespace()
         .take(3)
-        .map(|x| PhpValue::Float(x.parse().unwrap_or(0.0)))
+        .filter_map(|x| x.parse().ok().map(PhpValue::Float))
         .collect();
+    if v.len() != 3 {
+        return Ok(PhpValue::Bool(false));
+    }
     Ok(arr_val(PhpArray::from_vec(v)))
-}
-
-fn getrusage(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::empty_array())
 }
 
 fn memory_get_usage(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -1475,21 +1480,27 @@ fn usleep(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     Ok(PhpValue::Null)
 }
 
-fn setlocale(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(str_val("C"))
+fn setlocale(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    // PHC has a fixed C locale.
+    for index in 1..ctx.args.len() {
+        if matches!(arg_str(iso, ctx, index)?.as_str(), "C" | "POSIX" | "0") {
+            return Ok(str_val("C"));
+        }
+    }
+    Ok(PhpValue::Bool(false))
 }
 
 fn set_include_path(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let p = arg_str(iso, ctx, 0)?;
-    let old = iso
-        .ini
-        .insert("include_path".into(), p)
-        .unwrap_or_else(|| ".".into());
-    Ok(str_val(old))
+    // The resolver searches the working directory and the current script directory.
+    Ok(if arg_str(iso, ctx, 0)? == "." {
+        str_val(".")
+    } else {
+        PhpValue::Bool(false)
+    })
 }
 
-fn get_include_path(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(str_val(iso.ini_get("include_path").unwrap_or(".")))
+fn get_include_path(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
+    Ok(str_val("."))
 }
 
 const DEBUG_BACKTRACE_PROVIDE_OBJECT: i64 = 1;

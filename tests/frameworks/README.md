@@ -11,7 +11,7 @@ python3 scripts/qualify-symfony.py --phc target/debug/phc --controls
 
 Composer installs the [locked profile](symfony-profile/composer.lock) with plugins and scripts disabled. Packages come from the Composer cache or the network. For offline repetition, warm the cache once and set `COMPOSER_DISABLE_NETWORK=1`. The report includes the lock digest, package revisions, PHC digest and runtime versions.
 
-The harness uses separate temporary copies for PHP and PHC, binds to loopback and permits file databases only in the disposable PHC configuration. Two POST requests exercise Symfony Routing and HttpFoundation, write through PDO and read back the values. The harness requires matching HTTP 201 responses, decoded JSON and independent SQLite reads after each operation. The controls must detect altered stored expectations and a missing installed checkout on each runtime. Missing prerequisites fail the command.
+The profile uses `Response::send(false)` on both runtimes to compare buffered output. Streaming and explicit SAPI flushing are outside this profile. The harness uses separate temporary copies for PHP and PHC, binds to loopback and permits file databases only in the disposable PHC configuration. Two POST requests exercise Symfony Routing and HttpFoundation, write through PDO and read back the values. The harness requires matching HTTP 201 responses, decoded JSON and independent SQLite reads after each operation. The controls must detect altered stored expectations and a missing installed checkout on each runtime. Missing prerequisites fail the command.
 
 This profile covers those components and routes only. A Symfony full-stack kernel, other frameworks and production capacity require separate evidence.
 

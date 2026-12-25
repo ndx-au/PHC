@@ -39,6 +39,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
     reg.register_function("preg_match_all", preg_match_all);
     reg.register_function("preg_replace", preg_replace);
     reg.register_function("preg_replace_callback", preg_replace_callback);
+    reg.register_function("preg_replace_callback_array", preg_replace_callback_array);
     reg.register_function("preg_split", preg_split);
     reg.register_function("preg_quote", preg_quote);
     reg.register_function("preg_grep", preg_grep);
@@ -311,8 +312,8 @@ fn set_error(iso: &mut RequestIsolate, code: i64) {
     iso.ext_state.get_mut::<PregState>().last_error = code;
 }
 
-fn byte_offset_to_php(subject: &str, byte_off: usize) -> i64 {
-    phc_value::php_strlen(&subject[..byte_off]) as i64
+fn byte_offset_to_php(_subject: &str, byte_off: usize) -> i64 {
+    byte_off as i64
 }
 
 fn php_offset_to_byte(subject: &str, php_off: i64) -> usize {
@@ -324,7 +325,7 @@ fn php_offset_to_byte(subject: &str, php_off: i64) -> usize {
         if count >= php_off {
             return i;
         }
-        count += phc_value::php_strlen(c.encode_utf8(&mut [0u8; 4])) as i64;
+        count += c.len_utf8() as i64;
     }
     subject.len()
 }
@@ -372,18 +373,79 @@ fn captures_to_array(
 
 fn preg_match(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let pattern = arg_str(iso, ctx, 0)?;
-    let subject = arg_str(iso, ctx, 1)?;
+    let bytes = crate::arg_bytes(iso, ctx, 1)?;
+    // PCRE without /u matches individual bytes. Use the byte engine for
+    // non-ASCII subjects when it supports the pattern.
+    if !bytes.is_ascii()
+        && !pattern
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_alphabetic)
+            .any(|c| c == 'u')
+        && let Ok(source) = translate(&pattern)
+        && let Ok(re) = regex::bytes::RegexBuilder::new(&source)
+            .unicode(false)
+            .build()
+    {
+        let flags = arg_int(ctx, 3, 0);
+        let offset = arg_int(ctx, 4, 0);
+        let pos = if offset < 0 {
+            bytes.len().saturating_sub(offset.unsigned_abs() as usize)
+        } else {
+            offset as usize
+        };
+        let caps = (pos <= bytes.len())
+            .then(|| re.captures_at(&bytes, pos))
+            .flatten();
+        let found = caps.is_some();
+        if ctx.len() > 2 {
+            let mut out = PhpArray::new();
+            if let Some(caps) = caps {
+                let mut last = caps.len();
+                if flags & UNMATCHED_AS_NULL == 0 {
+                    while last > 0 && caps.get(last - 1).is_none() {
+                        last -= 1;
+                    }
+                }
+                for (i, name) in re.capture_names().take(last).enumerate() {
+                    let m = caps.get(i);
+                    let mut v = match m {
+                        Some(m) => crate::bytes_val(m.as_bytes()),
+                        None if flags & UNMATCHED_AS_NULL != 0 => PhpValue::Null,
+                        None => str_val(""),
+                    };
+                    if flags & OFFSET_CAPTURE != 0 {
+                        v = arr_val(PhpArray::from_vec(vec![
+                            v,
+                            PhpValue::Int(m.map_or(-1, |m| m.start() as i64)),
+                        ]));
+                    }
+                    if let Some(key) = name {
+                        out.insert(key, v.clone());
+                    }
+                    out.insert(i as i64, v);
+                }
+            }
+            ctx.set_out_arg(2, arr_val(out));
+        }
+        set_error(iso, 0);
+        return Ok(PhpValue::Int(i64::from(found)));
+    }
+    let Ok(subject) = std::str::from_utf8(&bytes) else {
+        set_error(iso, 4);
+        return Ok(PhpValue::Bool(false));
+    };
     let flags = arg_int(ctx, 3, 0);
-    let offset = php_offset_to_byte(&subject, arg_int(ctx, 4, 0));
+    let offset = php_offset_to_byte(subject, arg_int(ctx, 4, 0));
     let Some(c) = compile_or_warn(iso, "preg_match", &pattern)? else {
         return Ok(PhpValue::Bool(false));
     };
-    match c.regex.captures_from_pos(subject.as_str(), offset) {
+    match c.regex.captures_from_pos(subject, offset) {
         Ok(Some(caps)) => {
             if ctx.len() > 2 {
                 ctx.set_out_arg(
                     2,
-                    arr_val(captures_to_array(&c, &subject, &caps, flags, true)),
+                    arr_val(captures_to_array(&c, subject, &caps, flags, true)),
                 );
             }
             set_error(iso, 0);
@@ -439,21 +501,25 @@ fn for_each_match(
 
 fn preg_match_all(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let pattern = arg_str(iso, ctx, 0)?;
-    let subject = arg_str(iso, ctx, 1)?;
+    let bytes = crate::arg_bytes(iso, ctx, 1)?;
+    let Ok(subject) = std::str::from_utf8(&bytes) else {
+        set_error(iso, 4);
+        return Ok(PhpValue::Bool(false));
+    };
     let flags = arg_int(ctx, 3, 0);
-    let offset = php_offset_to_byte(&subject, arg_int(ctx, 4, 0));
+    let offset = php_offset_to_byte(subject, arg_int(ctx, 4, 0));
     let Some(c) = compile_or_warn(iso, "preg_match_all", &pattern)? else {
         return Ok(PhpValue::Bool(false));
     };
     let ngroups = c.regex.captures_len();
     let mut sets: Vec<PhpArray> = Vec::new();
     let mut columns: Vec<PhpArray> = vec![PhpArray::new(); ngroups];
-    let res = for_each_match(&c, &subject, offset, None, |caps| {
+    let res = for_each_match(&c, subject, offset, None, |caps| {
         if flags & SET_ORDER != 0 {
-            sets.push(captures_to_array(&c, &subject, caps, flags, true));
+            sets.push(captures_to_array(&c, subject, caps, flags, true));
         } else {
             for (g, col) in columns.iter_mut().enumerate() {
-                col.push(group_value(&subject, caps, g, flags));
+                col.push(group_value(subject, caps, g, flags));
             }
         }
         Ok(())
@@ -523,15 +589,10 @@ fn expand_replacement(rep: &str, caps: &Captures<'_, str>) -> String {
     out
 }
 
-enum Replacer<'a> {
-    Text(Vec<String>),
-    Callback(&'a PhpValue, i64),
-}
-
 fn replace_in(
     iso: &mut RequestIsolate,
     patterns: &[String],
-    replacer: &Replacer<'_>,
+    reps: &[String],
     subject: &str,
     limit: Option<usize>,
     count: &mut i64,
@@ -548,17 +609,8 @@ fn replace_in(
         let res = for_each_match(&c, &src, 0, limit, |caps| {
             let Some(m) = caps.get(0) else { return Ok(()) };
             out.push_str(&src[last..m.start()]);
-            match replacer {
-                Replacer::Text(reps) => {
-                    let rep = reps.get(pi).map(String::as_str).unwrap_or("");
-                    out.push_str(&expand_replacement(rep, caps));
-                }
-                Replacer::Callback(cb, flags) => {
-                    let groups = captures_to_array(&c, &src, caps, *flags, true);
-                    let r = iso.call_callable(cb, vec![arr_val(groups)])?;
-                    out.push_str(&iso.to_str(&r)?);
-                }
-            }
+            let rep = reps.get(pi).map(String::as_str).unwrap_or("");
+            out.push_str(&expand_replacement(rep, caps));
             last = m.end();
             *count += 1;
             Ok(())
@@ -573,29 +625,17 @@ fn replace_in(
     Ok(Some(cur))
 }
 
-fn preg_replace_impl(
-    iso: &mut RequestIsolate,
-    ctx: &mut CallContext,
-    callback: bool,
-) -> NativeResult {
-    let fname = if callback {
-        "preg_replace_callback"
-    } else {
-        "preg_replace"
-    };
+fn preg_replace(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    let fname = "preg_replace";
     let pat_arg = ctx.arg_or_null(0);
     let patterns: Vec<String> = match &pat_arg {
         PhpValue::Array(a) => a.values().map(PhpValue::to_php_string).collect(),
         v => vec![iso.to_str(v)?],
     };
     let rep_arg = ctx.arg_or_null(1);
-    let replacer = if callback {
-        Replacer::Callback(&rep_arg, arg_int(ctx, 5, 0))
-    } else {
-        Replacer::Text(match &rep_arg {
-            PhpValue::Array(a) => a.values().map(PhpValue::to_php_string).collect(),
-            v => vec![iso.to_str(v)?; patterns.len()],
-        })
+    let replacer = match &rep_arg {
+        PhpValue::Array(a) => a.values().map(PhpValue::to_php_string).collect::<Vec<_>>(),
+        v => vec![iso.to_str(v)?; patterns.len()],
     };
     let limit = match arg_int(ctx, 3, -1) {
         n if n < 0 => None,
@@ -630,17 +670,158 @@ fn preg_replace_impl(
     Ok(result)
 }
 
-fn preg_replace(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    preg_replace_impl(iso, ctx, false)
+fn preg_replace_callback(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    let cb = ctx.arg_or_null(1);
+    let patterns = match ctx.arg_or_null(0) {
+        PhpValue::Array(a) => a
+            .values()
+            .map(|v| (v.to_php_string(), cb.clone()))
+            .collect(),
+        v => vec![(iso.to_str(&v)?, cb)],
+    };
+    Replacement::start(iso, ctx, patterns, 2)
+}
+fn preg_replace_callback_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    let a = crate::arg_array(iso, ctx, 0, "preg_replace_callback_array")?;
+    let patterns = a
+        .iter()
+        .map(|(k, v)| (k.to_php_value().to_php_string(), v.clone()))
+        .collect();
+    Replacement::start(iso, ctx, patterns, 1)
 }
 
-fn preg_replace_callback(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    preg_replace_impl(iso, ctx, true)
+struct Replacement {
+    patterns: Vec<(Arc<Compiled>, PhpValue)>,
+    subject_arg: usize,
+    subject: usize,
+    pattern: usize,
+    src: String,
+    out: String,
+    last: usize,
+    pos: usize,
+    matches: usize,
+    count: i64,
+}
+impl Replacement {
+    fn start(
+        iso: &mut RequestIsolate,
+        ctx: &mut CallContext,
+        raw: Vec<(String, PhpValue)>,
+        subject_arg: usize,
+    ) -> NativeResult {
+        let mut patterns = vec![];
+        let name = if subject_arg == 1 {
+            "preg_replace_callback_array"
+        } else {
+            "preg_replace_callback"
+        };
+        for (pattern, cb) in raw {
+            let Some(compiled) = compile_or_warn(iso, name, &pattern)? else {
+                return Ok(PhpValue::Null);
+            };
+            patterns.push((compiled, cb));
+        }
+        ctx.scratch.push(PhpValue::empty_array());
+        Self {
+            patterns,
+            subject_arg,
+            subject: 0,
+            pattern: 0,
+            src: String::new(),
+            out: String::new(),
+            last: 0,
+            pos: 0,
+            matches: 0,
+            count: 0,
+        }
+        .advance(iso, ctx)
+    }
+    fn advance(mut self, iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+        let arg = self.subject_arg;
+        let limit = usize::try_from(arg_int(ctx, arg + 1, -1)).unwrap_or(usize::MAX);
+        let flags = arg_int(ctx, arg + 3, 0);
+        let subject = ctx.arg_or_null(arg);
+        loop {
+            let key = match &subject {
+                PhpValue::Array(a) => {
+                    let Some((key, v)) = a.get_index(self.subject) else {
+                        break;
+                    };
+                    if self.pattern == 0 && self.matches == 0 {
+                        self.src = iso.to_str(v)?;
+                    }
+                    Some(key)
+                }
+                v => {
+                    if self.pattern == 0 && self.matches == 0 {
+                        self.src = iso.to_str(v)?;
+                    }
+                    None
+                }
+            };
+            while let Some((c, cb)) = self.patterns.get(self.pattern) {
+                if self.pos <= self.src.len() && self.matches < limit {
+                    let caps = match c.regex.captures_from_pos(self.src.as_str(), self.pos) {
+                        Ok(caps) => caps,
+                        Err(_) => {
+                            set_error(iso, 2);
+                            return Ok(PhpValue::Null);
+                        }
+                    };
+                    if let Some(caps) = caps
+                        && let Some(m) = caps.get(0)
+                    {
+                        self.out.push_str(&self.src[self.last..m.start()]);
+                        self.last = m.end();
+                        self.pos = m.end()
+                            + if m.start() == m.end() {
+                                self.src[m.end()..].chars().next().map_or(1, char::len_utf8)
+                            } else {
+                                0
+                            };
+                        self.matches += 1;
+                        self.count += 1;
+                        let groups = arr_val(captures_to_array(c, &self.src, &caps, flags, true));
+                        return ctx.invoke(cb.clone(), vec![groups], move |iso, ctx, answer| {
+                            self.out.push_str(&iso.to_str(&answer?.0)?);
+                            self.advance(iso, ctx)
+                        });
+                    }
+                }
+                self.out.push_str(&self.src[self.last..]);
+                self.src = std::mem::take(&mut self.out);
+                self.pattern += 1;
+                self.matches = 0;
+                self.last = 0;
+                self.pos = 0;
+            }
+            let Some(key) = key else { break };
+            ctx.scratch[0]
+                .as_array_mut()
+                .unwrap()
+                .insert(key, str_val(std::mem::take(&mut self.src)));
+            self.subject += 1;
+            self.pattern = 0;
+        }
+        if ctx.len() > arg + 2 {
+            ctx.set_out_arg(arg + 2, PhpValue::Int(self.count));
+        }
+        set_error(iso, 0);
+        Ok(if matches!(subject, PhpValue::Array(_)) {
+            ctx.scratch.pop().unwrap()
+        } else {
+            str_val(self.src)
+        })
+    }
 }
 
 fn preg_split(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let pattern = arg_str(iso, ctx, 0)?;
-    let subject = arg_str(iso, ctx, 1)?;
+    let bytes = crate::arg_bytes(iso, ctx, 1)?;
+    let Ok(subject) = std::str::from_utf8(&bytes) else {
+        set_error(iso, 4);
+        return Ok(PhpValue::Bool(false));
+    };
     let limit = match arg_int(ctx, 2, -1) {
         n if n <= 0 => None,
         n => Some(n as usize),
@@ -662,7 +843,7 @@ fn preg_split(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         if limit.is_some_and(|l| pieces.len() + 1 >= l) {
             break;
         }
-        let caps = match c.regex.captures_from_pos(subject.as_str(), pos) {
+        let caps = match c.regex.captures_from_pos(subject, pos) {
             Ok(Some(caps)) => caps,
             Ok(None) => break,
             Err(_) => {
@@ -712,7 +893,7 @@ fn preg_split(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
             if flags & SPLIT_OFFSET_CAPTURE != 0 {
                 arr_val(PhpArray::from_vec(vec![
                     str_val(s),
-                    PhpValue::Int(byte_offset_to_php(&subject, off)),
+                    PhpValue::Int(byte_offset_to_php(subject, off)),
                 ]))
             } else {
                 str_val(s)

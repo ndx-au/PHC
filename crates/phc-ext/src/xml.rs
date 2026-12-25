@@ -55,9 +55,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("libxml_clear_errors", libxml_clear_errors),
         ("libxml_get_errors", libxml_get_errors),
         ("libxml_get_last_error", libxml_get_last_error),
-        ("libxml_disable_entity_loader", |_, _| {
-            Ok(PhpValue::Bool(true))
-        }),
     ];
     for (n, f) in fns {
         reg.register_function(n, *f);
@@ -120,7 +117,23 @@ pub fn register(reg: &mut ExtensionRegistry) {
     doc.add_native_method("importNode", import_node);
     doc.add_native_method("getElementsByTagName", get_elements);
     doc.add_native_method("getElementsByTagNameNS", get_elements_ns);
-    doc.add_native_method("getElementById", |_, _, _| Ok(PhpValue::Null));
+    doc.add_native_method("getElementById", |iso, this, ctx| {
+        let target = arg_str(iso, ctx, 0)?;
+        let mut nodes = PhpArray::new();
+        collect_php_tag(iso, this, "*", &mut nodes, true)?;
+        for value in nodes.values() {
+            if let PhpValue::Object(id) = value
+                && let Some(resource) = resource_mut(iso, *id)
+                && resource
+                    .id_attributes
+                    .iter()
+                    .any(|key| resource.node.attributes.get(key) == Some(&target))
+            {
+                return Ok(value.clone());
+            }
+        }
+        Ok(PhpValue::Null)
+    });
     reg.register_class(doc);
 
     let mut node = ClassDef::new("DOMNode");
@@ -207,7 +220,22 @@ pub fn register(reg: &mut ExtensionRegistry) {
             node_of(iso, this).is_some_and(|n| n.attributes.contains_key(&name)),
         ))
     });
-    el.add_native_method("setIdAttribute", |_, _, _| Ok(PhpValue::Null));
+    el.add_native_method("setIdAttribute", |iso, this, ctx| {
+        let name = arg_str(iso, ctx, 0)?;
+        let enable = crate::arg_bool(ctx, 1, false);
+        let Some(resource) = this.and_then(|id| resource_mut(iso, id)) else {
+            return Err(iso.throw_error("Error", "Invalid DOM element"));
+        };
+        if !resource.node.attributes.contains_key(&name) {
+            return Err(iso.throw_error("Error", "Attribute does not exist"));
+        }
+        if enable {
+            resource.id_attributes.insert(name);
+        } else {
+            resource.id_attributes.remove(&name);
+        }
+        Ok(PhpValue::Null)
+    });
     el.add_native_method("getElementsByTagName", get_descendant_elements);
     el.add_native_method("getElementsByTagNameNS", get_descendant_elements_ns);
     el.add_native_method("textContent", |iso, this, _| {
@@ -564,6 +592,7 @@ struct XPathTree {
 
 struct XmlResource {
     node: XmlNode,
+    id_attributes: std::collections::HashSet<String>,
     size: std::cell::OnceCell<usize>,
     xpath: Option<XPathTree>,
     // Weak handles for XPath hits before a full child list is requested.
@@ -573,6 +602,11 @@ struct XmlResource {
 impl PhpResource for XmlResource {
     fn estimated_bytes(&self) -> usize {
         *self.size.get_or_init(|| self.node.estimated_bytes())
+            + self
+                .id_attributes
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
             + self.xpath.as_ref().map_or(0, |tree| tree.bytes)
     }
     fn resource_type(&self) -> &'static str {
@@ -589,24 +623,25 @@ impl PhpResource for XmlResource {
 fn attach_node(iso: &mut RequestIsolate, id: ObjectId, node: XmlNode) {
     let rid = iso.resources.insert(XmlResource {
         node,
+        id_attributes: Default::default(),
         size: Default::default(),
         xpath: None,
         hits: IndexMap::new(),
     });
     if let Some(o) = iso.arena.get_mut(id)
-        && let Some(old) = o.native_resource.replace(rid)
+        && let Some(old) = o.set_native_resource(Some(rid))
     {
         iso.resources.remove(old);
     }
 }
 
 fn node_of(iso: &RequestIsolate, this: Option<ObjectId>) -> Option<&XmlNode> {
-    let rid = iso.arena.get(this?)?.native_resource?;
+    let rid = iso.arena.get(this?)?.native_resource()?;
     Some(&iso.resources.get_downcast::<XmlResource>(rid)?.node)
 }
 
 fn resource_mut(iso: &mut RequestIsolate, id: ObjectId) -> Option<&mut XmlResource> {
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast_mut::<XmlResource>(rid)
 }
 
@@ -698,7 +733,7 @@ fn apply_dom_view(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal
             "attributes",
             "textContent",
         ] {
-            obj.properties.shift_remove(key);
+            obj.remove_property(key);
         }
     }
     iso.set_prop(id, "nodeName", PhpValue::from_string(&name));
@@ -1324,12 +1359,16 @@ fn load_xml(
     this: Option<ObjectId>,
     ctx: &mut CallContext,
 ) -> NativeResult {
-    let xml = arg_str(iso, ctx, 0)?;
+    let bytes = crate::arg_bytes(iso, ctx, 0)?;
+    let Ok(xml) = std::str::from_utf8(&bytes) else {
+        push_libxml_error(iso, "Invalid XML encoding");
+        return Ok(PhpValue::Bool(false));
+    };
     if xml.len() > 16 * 1024 * 1024 {
         return Ok(PhpValue::Bool(false));
     }
     iso.reserve_native(xml.len().saturating_mul(4).max(256))?;
-    match parse_xml(&xml) {
+    match parse_xml(xml) {
         Some(node) => {
             if let Some(id) = this {
                 attach_node(
@@ -1690,6 +1729,39 @@ enum XPathEvalOutcome {
     Error(String),
 }
 
+// Bound recursive query parsing before entering Xee. Delimiters in literals
+// and nested XPath comments do not close an enclosing predicate or call.
+fn xpath_nesting_ok(expr: &str) -> bool {
+    let mut depth = 0usize;
+    let mut comments = 0usize;
+    let mut quote = None;
+    let mut bytes = expr.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if let Some(q) = quote {
+            if b == q && bytes.next_if_eq(&q).is_none() {
+                quote = None;
+            }
+        } else if b == b'(' && bytes.next_if_eq(&b':').is_some() {
+            comments += 1;
+        } else if comments > 0 {
+            if b == b':' && bytes.next_if_eq(&b')').is_some() {
+                comments -= 1;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if depth + comments > 32 {
+            return false;
+        }
+    }
+    true
+}
+
 fn eval_xpath_with_xee(
     iso: &mut RequestIsolate,
     target: Option<ObjectId>,
@@ -1699,7 +1771,7 @@ fn eval_xpath_with_xee(
     context_is_root_element: bool,
     allow_scalar: bool,
 ) -> Result<XPathEvalOutcome, VmSignal> {
-    if expr.trim().is_empty() {
+    if expr.trim().is_empty() || !xpath_nesting_ok(expr) {
         return Ok(XPathEvalOutcome::Error("Invalid XPath expression".into()));
     }
     let upper = xml.to_ascii_uppercase();
@@ -1936,7 +2008,7 @@ fn xpath_exec(
     if iso
         .arena
         .get(target_id)
-        .and_then(|o| o.native_resource)
+        .and_then(|o| o.native_resource())
         .and_then(|rid| iso.resources.get_downcast::<XmlResource>(rid))
         .is_none_or(|r| r.xpath.is_none())
     {
@@ -2589,7 +2661,10 @@ fn node_c14n(
     this: Option<ObjectId>,
     ctx: &mut CallContext,
 ) -> NativeResult {
-    let _exclusive = ctx.arg(0).is_some_and(|v| v.is_truthy());
+    if ctx.arg(0).is_some_and(PhpValue::is_truthy) || ctx.args.iter().skip(2).any(|v| !v.is_null())
+    {
+        return Ok(PhpValue::Bool(false));
+    }
     let with_comments = ctx.arg(1).is_some_and(|v| v.is_truthy());
     let Some(node) = this.and_then(|id| materialize_live_xml_node(iso, id, 0)) else {
         return Ok(PhpValue::Bool(false));
@@ -2916,8 +2991,12 @@ fn simplexml_import_dom(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nati
 }
 
 fn simplexml_load_string(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let xml = arg_str(iso, ctx, 0)?;
-    match parse_xml(&xml) {
+    let bytes = crate::arg_bytes(iso, ctx, 0)?;
+    let Ok(xml) = std::str::from_utf8(&bytes) else {
+        push_libxml_error(iso, "Invalid XML encoding");
+        return Ok(PhpValue::Bool(false));
+    };
+    match parse_xml(xml) {
         Some(node) => wrap_sxe(iso, node),
         None => {
             push_libxml_error(iso, "Failed to parse XML string");

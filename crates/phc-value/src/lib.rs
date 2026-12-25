@@ -1,6 +1,18 @@
 #![forbid(unsafe_code)]
 
-use indexmap::IndexMap;
+pub mod quota;
+mod string;
+pub use string::PhpString;
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<PhpString>() == 16);
+    assert!(std::mem::size_of::<PhpValue>() == 16);
+    assert!(std::mem::size_of::<ArrayKey>() == 16);
+};
+mod array;
+mod frozen;
+pub use array::{ArrayStorage, PhpArray};
+pub use frozen::{FreezeError, FrozenArray, FrozenString, FrozenValue};
 use serde::{Deserialize, Serialize};
 use slotmap::new_key_type;
 use std::cmp::Ordering;
@@ -48,90 +60,6 @@ where
     go(items, &mut cmp)
 }
 
-// ----- binary-safe strings -----
-//
-// PHP strings are byte strings, PHC strings are UTF-8. Bytes that are not part of valid UTF-8
-// are carried as code points U+10FF00 + byte (inside Supplementary Private Use Area-B), which
-// round-trips losslessly through `php_bytes` / `string_from_bytes`.
-
-const BYTE_ESCAPE_BASE: u32 = 0x10_FF00;
-
-fn escaped_byte(c: char) -> Option<u8> {
-    let cp = c as u32;
-    if (BYTE_ESCAPE_BASE + 0x80..=BYTE_ESCAPE_BASE + 0xFF).contains(&cp) {
-        Some((cp - BYTE_ESCAPE_BASE) as u8)
-    } else {
-        None
-    }
-}
-
-/// The PHP byte sequence a PHC string represents.
-pub fn php_bytes(s: &str) -> std::borrow::Cow<'_, [u8]> {
-    // Escaped bytes encode as F4 8F BE/BF xx in UTF-8; F4 never appears otherwise in practice.
-    if !s.as_bytes().contains(&0xF4) {
-        return std::borrow::Cow::Borrowed(s.as_bytes());
-    }
-    let mut out = Vec::with_capacity(s.len());
-    let mut buf = [0u8; 4];
-    for c in s.chars() {
-        match escaped_byte(c) {
-            Some(b) => out.push(b),
-            None => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
-        }
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-/// Builds a PHC string from arbitrary PHP bytes (lossless; see `php_bytes`).
-pub fn string_from_bytes(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) if !s.as_bytes().contains(&0xF4) => s.to_string(),
-        _ => {
-            let mut out = String::with_capacity(bytes.len());
-            let mut rest = bytes;
-            while !rest.is_empty() {
-                match std::str::from_utf8(rest) {
-                    Ok(valid) => {
-                        push_unescaped(&mut out, valid);
-                        break;
-                    }
-                    Err(e) => {
-                        let (valid, after) = rest.split_at(e.valid_up_to());
-                        push_unescaped(&mut out, std::str::from_utf8(valid).unwrap_or_default());
-                        let bad = e.error_len().unwrap_or(after.len()).max(1);
-                        for &b in &after[..bad] {
-                            out.push(
-                                char::from_u32(BYTE_ESCAPE_BASE + b as u32).unwrap_or('\u{FFFD}'),
-                            );
-                        }
-                        rest = &after[bad..];
-                    }
-                }
-            }
-            out
-        }
-    }
-}
-
-fn push_unescaped(out: &mut String, valid: &str) {
-    // A literal escape-range code point in input bytes must itself be escaped byte-by-byte.
-    for c in valid.chars() {
-        if escaped_byte(c).is_some() {
-            let mut buf = [0u8; 4];
-            for &b in c.encode_utf8(&mut buf).as_bytes() {
-                out.push(char::from_u32(BYTE_ESCAPE_BASE + b as u32).unwrap_or('\u{FFFD}'));
-            }
-        } else {
-            out.push(c);
-        }
-    }
-}
-
-/// PHP `strlen`: byte length.
-pub fn php_strlen(s: &str) -> usize {
-    php_bytes(s).len()
-}
-
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TypeError {
     #[error("TypeError: Cannot convert value of type {from} to {to}")]
@@ -152,7 +80,7 @@ pub enum TypeError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArrayKey {
     Int(i64),
-    Str(Arc<str>),
+    Str(PhpString),
 }
 
 impl ArrayKey {
@@ -160,28 +88,32 @@ impl ArrayKey {
         if let Some(int_key) = parse_canonical_php_int_key(s) {
             ArrayKey::Int(int_key)
         } else {
-            ArrayKey::Str(Arc::from(s))
+            ArrayKey::Str(PhpString::from(s))
         }
     }
 
     pub fn from_value(val: &PhpValue) -> Self {
         match val {
-            PhpValue::Null => ArrayKey::Str(Arc::from("")),
+            PhpValue::Null => ArrayKey::Str(PhpString::from("")),
             PhpValue::Bool(b) => ArrayKey::Int(if *b { 1 } else { 0 }),
             PhpValue::Int(i) => ArrayKey::Int(*i),
             PhpValue::Float(f) => ArrayKey::Int(*f as i64),
-            PhpValue::String(s) => Self::from_str_canonical(s),
+            PhpValue::String(s) => s
+                .as_str()
+                .and_then(parse_canonical_php_int_key)
+                .map(Self::Int)
+                .unwrap_or_else(|| Self::Str(s.clone())),
             PhpValue::Array(_)
             | PhpValue::Object(_)
             | PhpValue::Closure(_)
-            | PhpValue::Resource(_) => ArrayKey::Str(Arc::from(val.to_php_string())),
+            | PhpValue::Resource(_) => ArrayKey::Str(PhpString::from(val.to_php_string())),
         }
     }
 
     pub fn to_php_value(&self) -> PhpValue {
         match self {
             ArrayKey::Int(i) => PhpValue::Int(*i),
-            ArrayKey::Str(s) => PhpValue::from_string(s),
+            ArrayKey::Str(s) => PhpValue::String(s.clone()),
         }
     }
 }
@@ -238,285 +170,6 @@ fn parse_canonical_php_int_key(s: &str) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
-/// Ordered hash map representing a PHP array with Copy-on-Write semantics when wrapped in `Arc<PhpArray>`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PhpArray {
-    entries: IndexMap<ArrayKey, PhpValue>,
-    next_int_key: i64,
-    #[serde(skip)]
-    cursor: usize,
-    #[serde(skip)]
-    references: IndexMap<ArrayKey, RefId>,
-}
-
-impl PartialEq for PhpArray {
-    fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries
-            && self.next_int_key == other.next_int_key
-            && self.references == other.references
-    }
-}
-
-/// Deeply nested arrays are released iteratively so dropping one cannot overflow the stack.
-impl Drop for PhpArray {
-    fn drop(&mut self) {
-        fn uniquely_owned(v: &PhpValue) -> bool {
-            matches!(v, PhpValue::Array(a) if Arc::strong_count(a) == 1)
-        }
-        if !self.entries.values().any(uniquely_owned) {
-            return;
-        }
-        let mut pending: Vec<PhpArray> = Vec::new();
-        let take = |entries: &mut IndexMap<ArrayKey, PhpValue>, pending: &mut Vec<PhpArray>| {
-            for (_, v) in entries.drain(..) {
-                if let PhpValue::Array(a) = v
-                    && let Ok(inner) = Arc::try_unwrap(a)
-                {
-                    pending.push(inner);
-                }
-            }
-        };
-        take(&mut self.entries, &mut pending);
-        while let Some(mut arr) = pending.pop() {
-            take(&mut arr.entries, &mut pending);
-        }
-    }
-}
-
-impl PhpArray {
-    pub fn new() -> Self {
-        Self {
-            entries: IndexMap::new(),
-            next_int_key: 0,
-            cursor: 0,
-            references: IndexMap::new(),
-        }
-    }
-
-    pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            entries: IndexMap::with_capacity(cap),
-            next_int_key: 0,
-            cursor: 0,
-            references: IndexMap::new(),
-        }
-    }
-
-    pub fn from_vec(values: Vec<PhpValue>) -> Self {
-        let mut arr = Self::with_capacity(values.len());
-        for v in values {
-            arr.push(v);
-        }
-        arr
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn push(&mut self, value: PhpValue) {
-        let key = ArrayKey::Int(self.next_int_key);
-        self.next_int_key = self.next_int_key.saturating_add(1);
-        self.entries.insert(key, value);
-    }
-
-    pub fn insert(&mut self, key: impl Into<ArrayKey>, value: PhpValue) {
-        let key = key.into();
-        if let ArrayKey::Int(k) = key
-            && k >= self.next_int_key
-        {
-            self.next_int_key = k.saturating_add(1);
-        }
-        self.entries.insert(key, value);
-    }
-
-    pub fn reference(&self, key: &ArrayKey) -> Option<RefId> {
-        self.references.get(key).copied()
-    }
-    pub fn unbind_reference(&mut self, key: &ArrayKey) {
-        self.references.shift_remove(key);
-    }
-    pub fn bind_reference(&mut self, key: ArrayKey, id: RefId) {
-        self.references.insert(key, id);
-    }
-    pub fn reference_slots(&self) -> impl Iterator<Item = (&ArrayKey, &RefId)> {
-        self.references.iter()
-    }
-    pub fn next_integer_key(&self) -> i64 {
-        self.next_int_key
-    }
-
-    pub fn get(&self, key: &ArrayKey) -> Option<&PhpValue> {
-        self.entries.get(key)
-    }
-
-    pub fn get_str(&self, key: &str) -> Option<&PhpValue> {
-        self.entries.get(&ArrayKey::from_str_canonical(key))
-    }
-
-    pub fn get_int(&self, key: i64) -> Option<&PhpValue> {
-        self.entries.get(&ArrayKey::Int(key))
-    }
-
-    pub fn get_mut(&mut self, key: &ArrayKey) -> Option<&mut PhpValue> {
-        self.entries.get_mut(key)
-    }
-
-    /// Returns a mutable slot for `key`, inserting `null` when absent (PHP auto-vivification).
-    pub fn get_or_insert_null(&mut self, key: ArrayKey) -> &mut PhpValue {
-        if let ArrayKey::Int(k) = key
-            && k >= self.next_int_key
-        {
-            self.next_int_key = k.saturating_add(1);
-        }
-        self.entries.entry(key).or_insert(PhpValue::Null)
-    }
-
-    /// Appends `null` with the next integer key and returns a mutable slot for it (`$a[] = ...`).
-    pub fn push_get_mut(&mut self) -> &mut PhpValue {
-        let key = ArrayKey::Int(self.next_int_key);
-        self.next_int_key = self.next_int_key.saturating_add(1);
-        self.entries.entry(key).or_insert(PhpValue::Null)
-    }
-
-    pub fn cursor_entry(&self) -> Option<(&ArrayKey, &PhpValue)> {
-        self.entries.get_index(self.cursor)
-    }
-
-    pub fn reset_cursor(&mut self) {
-        self.cursor = 0;
-    }
-    pub fn end_cursor(&mut self) {
-        self.cursor = self.len().checked_sub(1).unwrap_or(usize::MAX);
-    }
-    pub fn advance_cursor(&mut self, forward: bool) {
-        if self.cursor_entry().is_some() {
-            self.cursor = if forward {
-                self.cursor
-                    .checked_add(1)
-                    .filter(|i| *i < self.len())
-                    .unwrap_or(usize::MAX)
-            } else {
-                self.cursor.checked_sub(1).unwrap_or(usize::MAX)
-            };
-        }
-    }
-
-    pub fn first(&self) -> Option<(&ArrayKey, &PhpValue)> {
-        self.entries.first()
-    }
-
-    pub fn last(&self) -> Option<(&ArrayKey, &PhpValue)> {
-        self.entries.last()
-    }
-
-    pub fn pop(&mut self) -> Option<PhpValue> {
-        let v = self.entries.pop().map(|(k, v)| {
-            self.references.shift_remove(&k);
-            v
-        });
-        self.recompute_next_key();
-        self.reset_cursor();
-        v
-    }
-
-    pub fn shift(&mut self) -> Option<PhpValue> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let v = self.entries.shift_remove_index(0).map(|(_, v)| v);
-        let mut rebuilt = PhpArray::with_capacity(self.entries.len());
-        for (k, val) in std::mem::take(&mut self.entries) {
-            match k {
-                ArrayKey::Int(_) => rebuilt.push(val),
-                ArrayKey::Str(_) => rebuilt.insert(k, val),
-            }
-        }
-        *self = rebuilt;
-        v
-    }
-
-    pub fn get_index(&self, idx: usize) -> Option<(&ArrayKey, &PhpValue)> {
-        self.entries.get_index(idx)
-    }
-
-    pub fn sort_by<F>(&mut self, mut cmp: F)
-    where
-        F: FnMut(&(ArrayKey, PhpValue), &(ArrayKey, PhpValue)) -> Ordering,
-    {
-        let items: Vec<(ArrayKey, PhpValue)> =
-            std::mem::take(&mut self.entries).into_iter().collect();
-        let sorted: Result<_, std::convert::Infallible> =
-            merge_sort_by(items, |a, b| Ok(cmp(a, b)));
-        let Ok(sorted) = sorted;
-        self.entries = sorted.into_iter().collect();
-    }
-
-    fn recompute_next_key(&mut self) {
-        self.next_int_key = self
-            .entries
-            .keys()
-            .filter_map(|k| match k {
-                ArrayKey::Int(i) => Some(i.saturating_add(1)),
-                ArrayKey::Str(_) => None,
-            })
-            .max()
-            .unwrap_or(0)
-            .max(0);
-    }
-
-    pub fn contains_key(&self, key: &ArrayKey) -> bool {
-        self.entries.contains_key(key)
-    }
-
-    pub fn remove(&mut self, key: &ArrayKey) -> Option<PhpValue> {
-        self.references.shift_remove(key);
-        if let Some(index) = self.entries.get_index_of(key) {
-            if index < self.cursor && self.cursor != usize::MAX {
-                self.cursor -= 1;
-            } else if index == self.cursor && index + 1 == self.len() {
-                self.cursor = usize::MAX;
-            }
-        }
-        self.entries.shift_remove(key)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&ArrayKey, &PhpValue)> {
-        self.entries.iter()
-    }
-
-    pub fn keys(&self) -> impl Iterator<Item = &ArrayKey> {
-        self.entries.keys()
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &PhpValue> {
-        self.entries.values()
-    }
-
-    pub fn is_list(&self) -> bool {
-        for (idx, key) in self.entries.keys().enumerate() {
-            match key {
-                ArrayKey::Int(i) if *i == idx as i64 => {}
-                _ => return false,
-            }
-        }
-        true
-    }
-
-    pub fn reindex(&mut self) {
-        let values: Vec<PhpValue> = self.entries.values().cloned().collect();
-        self.entries.clear();
-        self.next_int_key = 0;
-        for v in values {
-            self.push(v);
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum PhpValue {
     #[default]
@@ -524,7 +177,7 @@ pub enum PhpValue {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(Arc<String>),
+    String(PhpString),
     Array(Arc<PhpArray>),
     #[serde(skip)]
     Object(ObjectId),
@@ -541,8 +194,8 @@ impl PartialEq for PhpValue {
 }
 
 impl PhpValue {
-    pub fn from_string(s: impl AsRef<str>) -> Self {
-        PhpValue::String(Arc::new(s.as_ref().to_owned()))
+    pub fn from_string(s: impl AsRef<[u8]>) -> Self {
+        PhpValue::String(PhpString::from_bytes(s.as_ref()))
     }
 
     pub fn from_array(arr: PhpArray) -> Self {
@@ -590,7 +243,7 @@ impl PhpValue {
             PhpValue::Bool(b) => *b,
             PhpValue::Int(i) => *i != 0,
             PhpValue::Float(f) => *f != 0.0 && !f.is_nan(),
-            PhpValue::String(s) => !s.is_empty() && s.as_ref() != "0",
+            PhpValue::String(s) => !s.is_empty() && s.as_bytes() != b"0",
             PhpValue::Array(arr) => !arr.is_empty(),
             PhpValue::Object(_) | PhpValue::Closure(_) | PhpValue::Resource(_) => true,
         }
@@ -610,7 +263,7 @@ impl PhpValue {
             PhpValue::Bool(b) => i64::from(*b),
             PhpValue::Int(i) => *i,
             PhpValue::Float(f) => *f as i64,
-            PhpValue::String(s) => parse_leading_int(s),
+            PhpValue::String(s) => parse_leading_int(&s.to_utf8_lossy()),
             PhpValue::Array(a) => i64::from(!a.is_empty()),
             PhpValue::Object(_) | PhpValue::Closure(_) | PhpValue::Resource(_) => 1,
         }
@@ -628,7 +281,7 @@ impl PhpValue {
             }
             PhpValue::Int(i) => *i as f64,
             PhpValue::Float(f) => *f,
-            PhpValue::String(s) => parse_leading_float(s),
+            PhpValue::String(s) => parse_leading_float(&s.to_utf8_lossy()),
             PhpValue::Array(a) => {
                 if a.is_empty() {
                     0.0
@@ -707,7 +360,11 @@ impl PhpValue {
             (PhpValue::Int(a), PhpValue::Float(b)) => (*a as f64) == *b,
             (PhpValue::Float(a), PhpValue::Int(b)) => *a == (*b as f64),
             (PhpValue::String(a), PhpValue::String(b)) => {
-                if let Some(order) = numeric_string_compare(a, b) {
+                if let Some(order) = a
+                    .as_str()
+                    .zip(b.as_str())
+                    .and_then(|(a, b)| numeric_string_compare(a, b))
+                {
                     order == Ordering::Equal
                 } else {
                     a == b
@@ -715,9 +372,9 @@ impl PhpValue {
             }
             (PhpValue::Int(a), PhpValue::String(s)) | (PhpValue::String(s), PhpValue::Int(a)) => {
                 // PHP 8.0+: 0 == "foo" is FALSE; numeric string compared numerically
-                if let Ok(integer) = s.trim().parse::<i64>() {
+                if let Ok(integer) = s.as_str().unwrap_or_default().trim().parse::<i64>() {
                     *a == integer
-                } else if let Some(ns) = parse_strict_numeric(s) {
+                } else if let Some(ns) = s.as_str().and_then(parse_strict_numeric) {
                     (*a as f64) == ns
                 } else {
                     false
@@ -725,7 +382,7 @@ impl PhpValue {
             }
             (PhpValue::Float(a), PhpValue::String(s))
             | (PhpValue::String(s), PhpValue::Float(a)) => {
-                if let Some(ns) = parse_strict_numeric(s) {
+                if let Some(ns) = s.as_str().and_then(parse_strict_numeric) {
                     *a == ns
                 } else {
                     false
@@ -736,7 +393,7 @@ impl PhpValue {
                     return false;
                 }
                 for (k, v) in a.iter() {
-                    match b.get(k) {
+                    match b.get(&k) {
                         Some(bv) if v.loose_eq(bv) => {}
                         _ => return false,
                     }
@@ -758,7 +415,11 @@ impl PhpValue {
             (PhpValue::Int(a), PhpValue::Float(b)) => (*a as f64).partial_cmp(b),
             (PhpValue::Float(a), PhpValue::Int(b)) => a.partial_cmp(&(*b as f64)),
             (PhpValue::String(a), PhpValue::String(b)) => {
-                if let Some(order) = numeric_string_compare(a, b) {
+                if let Some(order) = a
+                    .as_str()
+                    .zip(b.as_str())
+                    .and_then(|(a, b)| numeric_string_compare(a, b))
+                {
                     Some(order)
                 } else {
                     Some(a.cmp(b))
@@ -852,9 +513,9 @@ impl PhpValue {
                 PhpValue::Float(f) if !strict => Ok(PhpValue::Int(*f as i64)),
                 PhpValue::Bool(b) if !strict => Ok(PhpValue::Int(i64::from(*b))),
                 PhpValue::String(s) if !strict => {
-                    if let Ok(i) = s.trim().parse::<i64>() {
+                    if let Ok(i) = s.as_str().unwrap_or_default().trim().parse::<i64>() {
                         Ok(PhpValue::Int(i))
-                    } else if let Ok(f) = s.trim().parse::<f64>() {
+                    } else if let Ok(f) = s.as_str().unwrap_or_default().trim().parse::<f64>() {
                         Ok(PhpValue::Int(f as i64))
                     } else {
                         Err(TypeError::InvalidCoercion {
@@ -873,7 +534,7 @@ impl PhpValue {
                 PhpValue::Int(i) => Ok(PhpValue::Float(*i as f64)), // Int -> Float allowed even in strict_types=1!
                 PhpValue::Bool(b) if !strict => Ok(PhpValue::Float(if *b { 1.0 } else { 0.0 })),
                 PhpValue::String(s) if !strict => {
-                    if let Ok(f) = s.trim().parse::<f64>() {
+                    if let Ok(f) = s.as_str().unwrap_or_default().trim().parse::<f64>() {
                         Ok(PhpValue::Float(f))
                     } else {
                         Err(TypeError::InvalidCoercion {

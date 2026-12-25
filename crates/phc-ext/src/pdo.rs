@@ -1,7 +1,6 @@
 //! `PDO`, `PDOStatement`, `PDOException` over the drivers in [`crate::pdo_driver`].
 //!
-//! Prepares are always native (server-side for PostgreSQL); `ATTR_EMULATE_PREPARES` is
-//! accepted and ignored. Result sets are buffered and bounded by the isolate memory limit.
+//! Prepares are native. Result sets are buffered and bounded by the isolate memory limit.
 //! Connections are pooled per host and returned with `ROLLBACK` (and `DISCARD ALL` when the
 //! script changed session state) when the request ends.
 
@@ -11,7 +10,7 @@ use crate::pdo_driver::{
 };
 use crate::{NativeResult, arg_int, arg_str, arr_val, bytes_val, str_val};
 use indexmap::IndexMap;
-use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, ResourceId, php_bytes};
+use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, ResourceId};
 use phc_vm::{CallContext, ClassDef, ExtensionRegistry, PhpResource, RequestIsolate, VmSignal};
 use std::any::Any;
 
@@ -577,13 +576,13 @@ fn pdo_construct(
     if let Some(o) = &options {
         for (k, v) in o.iter() {
             if let ArrayKey::Int(k) = k {
-                apply_attr(&mut handle, *k, v);
+                apply_attr(&mut handle, k, v);
             }
         }
     }
     let rid = iso.resources.insert(handle);
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Null)
 }
@@ -594,11 +593,8 @@ fn apply_attr(handle: &mut PdoHandle, k: i64, v: &PhpValue) -> bool {
         ATTR_DEFAULT_FETCH_MODE => handle.default_fetch = v.to_int(),
         ATTR_STRINGIFY_FETCHES => handle.stringify = v.to_bool(),
         ATTR_CASE => handle.case = v.to_int(),
-        ATTR_EMULATE_PREPARES
-        | ATTR_PERSISTENT
-        | ATTR_TIMEOUT
-        | ATTR_ORACLE_NULLS
-        | ATTR_AUTOCOMMIT => {}
+        ATTR_EMULATE_PREPARES | ATTR_PERSISTENT => return !v.to_bool(),
+        ATTR_AUTOCOMMIT => return v.to_bool() && !handle.in_tx,
         _ => return false,
     }
     true
@@ -626,7 +622,7 @@ fn new_statement(
     let id = iso.create_object("pdostatement")?;
     iso.set_prop(id, "queryString", str_val(sql));
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(Ok((id, rid)))
 }
@@ -850,8 +846,8 @@ fn to_param(iso: &mut RequestIsolate, v: &PhpValue, ty: i64) -> Result<ParamVal,
         PhpValue::Bool(b) => ParamVal::Bool(*b),
         PhpValue::Int(i) => ParamVal::Int(*i),
         PhpValue::Float(f) => ParamVal::Float(*f),
-        PhpValue::String(s) => ParamVal::Bytes(php_bytes(s).into_owned()),
-        other => ParamVal::Bytes(php_bytes(&iso.to_str(other)?).into_owned()),
+        PhpValue::String(s) => ParamVal::Bytes(s.as_bytes().to_vec()),
+        other => ParamVal::Bytes(iso.to_bytes_string(other)?.into_bytes()),
     })
 }
 
@@ -944,8 +940,10 @@ fn stmt_execute(
         Some(PhpValue::Array(a)) => {
             for (k, v) in a.iter() {
                 let key = match k {
-                    ArrayKey::Int(i) => BindKey::Pos((*i).max(0) as usize),
-                    ArrayKey::Str(s) => BindKey::Name(s.trim_start_matches(':').to_string()),
+                    ArrayKey::Int(i) => BindKey::Pos(i.max(0) as usize),
+                    ArrayKey::Str(s) => {
+                        BindKey::Name(s.to_utf8_lossy().trim_start_matches(':').to_string())
+                    }
                 };
                 input.insert(key, (v.clone(), PARAM_STR));
             }

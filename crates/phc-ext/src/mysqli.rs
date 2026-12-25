@@ -214,10 +214,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
     let mut stmt = ClassDef::new("mysqli_stmt");
     stmt.add_native_method("bind_param", method_stmt_bind_param);
     stmt.add_native_method("execute", method_stmt_execute);
-    stmt.add_native_method("bind_result", method_stmt_bind_result);
-    stmt.add_native_method("fetch", method_stmt_fetch);
     stmt.add_native_method("get_result", method_stmt_get_result);
-    stmt.add_native_method("store_result", |_, _, _| Ok(PhpValue::Bool(true)));
     stmt.add_native_method("free_result", method_stmt_close);
     stmt.add_native_method("close", method_stmt_close);
     stmt.add_native_method("num_rows", method_stmt_num_rows);
@@ -227,8 +224,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
     reg.register_function("mysqli_prepare", fn_mysqli_prepare);
     reg.register_function("mysqli_stmt_bind_param", fn_mysqli_stmt_bind_param);
     reg.register_function("mysqli_stmt_execute", fn_mysqli_stmt_execute);
-    reg.register_function("mysqli_stmt_bind_result", fn_mysqli_stmt_bind_result);
-    reg.register_function("mysqli_stmt_fetch", fn_mysqli_stmt_fetch);
     reg.register_function("mysqli_stmt_get_result", fn_mysqli_stmt_get_result);
     reg.register_function("mysqli_stmt_close", fn_mysqli_stmt_close);
     reg.register_function("mysqli_stmt_num_rows", fn_mysqli_stmt_num_rows);
@@ -253,9 +248,9 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("mysqli_affected_rows", fn_affected),
         ("mysqli_get_server_info", fn_server_info),
         ("mysqli_get_client_info", |_, _| {
-            Ok(str_val("mysqlnd 8.4.0-phc"))
+            Ok(str_val("PHC Rust MySQL"))
         }),
-        ("mysqli_get_client_version", |_, _| Ok(PhpValue::Int(80400))),
+        ("mysqli_get_client_version", |_, _| Ok(PhpValue::Int(0))),
         ("mysqli_close", fn_close),
         ("mysqli_ping", fn_ping),
         ("mysqli_more_results", |_, _| Ok(PhpValue::Bool(false))),
@@ -286,7 +281,7 @@ fn new_link(iso: &mut RequestIsolate) -> Result<ObjectId, VmSignal> {
     let id = iso.create_object("mysqli")?;
     let rid = iso.resources.insert(ConnHandle::default());
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     sync_props(iso, id);
     Ok(id)
@@ -381,8 +376,8 @@ fn sync_props(iso: &mut RequestIsolate, id: ObjectId) {
     );
     iso.set_prop(id, "affected_rows", PhpValue::Int(aff));
     iso.set_prop(id, "server_info", str_val(info));
-    iso.set_prop(id, "client_info", str_val("mysqlnd 8.4.0-phc"));
-    iso.set_prop(id, "client_version", PhpValue::Int(80400));
+    iso.set_prop(id, "client_info", str_val("PHC Rust MySQL"));
+    iso.set_prop(id, "client_version", PhpValue::Int(0));
     iso.set_prop(id, "host_info", str_val("via TCP/IP"));
     iso.set_prop(id, "protocol_version", PhpValue::Int(10));
     iso.set_prop(id, "character_set_name", str_val(cs));
@@ -705,7 +700,7 @@ fn query_inner(iso: &mut RequestIsolate, id: ObjectId, sql: &str) -> Result<PhpV
                 tables,
             });
             if let Some(o) = iso.arena.get_mut(res_id) {
-                o.native_resource = Some(rrid);
+                o.set_native_resource(Some(rrid));
             }
             iso.set_prop(res_id, "num_rows", PhpValue::Int(nrows));
             iso.set_prop(res_id, "field_count", PhpValue::Int(nfields));
@@ -888,7 +883,7 @@ fn mysqli_construct(
     };
     let rid = iso.resources.insert(ConnHandle::default());
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     sync_props(iso, id);
     if ctx.arg(0).is_none() {
@@ -1385,7 +1380,6 @@ struct MysqliStmtState {
     bound_params: Vec<Value>,
     result_rows: Vec<Vec<PhpValue>>,
     result_cols: Vec<String>,
-    cursor: usize,
     affected_rows: i64,
     errno: i64,
     error: String,
@@ -1419,14 +1413,13 @@ fn create_stmt(iso: &mut RequestIsolate, conn_rid: ResourceId, query: String) ->
         bound_params: Vec::new(),
         result_rows: Vec::new(),
         result_cols: Vec::new(),
-        cursor: 0,
         affected_rows: 0,
         errno: 0,
         error: String::new(),
     });
     let oid = iso.create_object("mysqli_stmt")?;
     if let Some(o) = iso.arena.get_mut(oid) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     iso.set_prop(oid, "param_count", PhpValue::Int(param_count as i64));
     iso.set_prop(oid, "num_rows", PhpValue::Int(0));
@@ -1595,7 +1588,6 @@ fn stmt_execute_impl(
             if let Some(st) = iso.resources.get_downcast_mut::<MysqliStmtState>(stmt_rid) {
                 st.result_cols = cols;
                 st.result_rows = rows;
-                st.cursor = 0;
                 st.affected_rows = affected;
                 st.errno = 0;
                 st.error.clear();
@@ -1656,45 +1648,6 @@ fn fn_mysqli_stmt_execute(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Na
         _ => None,
     };
     stmt_execute_impl(iso, oid, rid, override_params)
-}
-
-fn method_stmt_bind_result(
-    _iso: &mut RequestIsolate,
-    _this: Option<ObjectId>,
-    _ctx: &mut CallContext,
-) -> NativeResult {
-    Ok(PhpValue::Bool(true))
-}
-
-fn fn_mysqli_stmt_bind_result(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
-}
-
-fn method_stmt_fetch(
-    iso: &mut RequestIsolate,
-    this: Option<ObjectId>,
-    _ctx: &mut CallContext,
-) -> NativeResult {
-    let Some(oid) = this else {
-        return Ok(PhpValue::Null);
-    };
-    let Some(rid) = iso.object_resource(oid) else {
-        return Ok(PhpValue::Null);
-    };
-    if let Some(st) = iso.resources.get_downcast_mut::<MysqliStmtState>(rid)
-        && st.cursor < st.result_rows.len()
-    {
-        st.cursor += 1;
-        return Ok(PhpValue::Bool(true));
-    }
-    Ok(PhpValue::Null)
-}
-
-fn fn_mysqli_stmt_fetch(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let Some(PhpValue::Object(oid)) = ctx.arg(0).cloned() else {
-        return Ok(PhpValue::Null);
-    };
-    method_stmt_fetch(iso, Some(oid), ctx)
 }
 
 fn method_stmt_get_result(

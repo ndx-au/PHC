@@ -982,7 +982,10 @@ fn date_default_timezone_get(iso: &mut RequestIsolate, _ctx: &mut CallContext) -
 }
 
 fn cal_days_in_month(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let m = arg_int(ctx, 1, 1).clamp(1, 12) as u32;
+    if arg_int(ctx, 0, -1) != 0 || !(1..=12).contains(&arg_int(ctx, 1, 0)) {
+        return Ok(PhpValue::Bool(false));
+    }
+    let m = arg_int(ctx, 1, 1) as u32;
     let y = arg_int(ctx, 2, 1970) as i32;
     Ok(PhpValue::Int(days_in_month(y, m) as i64))
 }
@@ -1143,7 +1146,6 @@ fn register_classes(reg: &mut ExtensionRegistry) {
         c.add_static_native_method("createFromInterface", dt_create_from_interface);
         c.add_static_native_method("createFromMutable", dt_create_from_interface);
         c.add_static_native_method("createFromImmutable", dt_create_from_interface);
-        c.add_static_native_method("getLastErrors", dt_get_last_errors);
         reg.register_class(c);
     }
 
@@ -1221,7 +1223,7 @@ fn this(iso: &mut RequestIsolate, this: Option<ObjectId>) -> Result<ObjectId, Vm
 fn zone_from_arg(iso: &mut RequestIsolate, v: Option<&PhpValue>) -> Option<Zone> {
     match v {
         Some(PhpValue::Object(id)) => Zone::parse(&iso.get_prop(*id, P_TZ).to_php_string()),
-        Some(PhpValue::String(s)) => Zone::parse(s),
+        Some(PhpValue::String(s)) => Zone::parse(&s.to_utf8_lossy()),
         _ => None,
     }
 }
@@ -1861,14 +1863,6 @@ fn dt_create_from_interface(
         .unwrap_or_else(|| "DateTime".to_string());
     let st = read_dt(iso, src);
     Ok(PhpValue::Object(new_dt(iso, &class, &st)?))
-}
-
-fn dt_get_last_errors(
-    _iso: &mut RequestIsolate,
-    _this: Option<ObjectId>,
-    _ctx: &mut CallContext,
-) -> NativeResult {
-    Ok(PhpValue::Bool(false))
 }
 
 fn tz_construct(

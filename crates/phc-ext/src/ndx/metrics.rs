@@ -5,7 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt::Write, time::Duration};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-pub struct NdxMetrics(BTreeMap<String, [Totals; 2]>);
+pub struct NdxMetrics(BTreeMap<String, [Totals; 2]>, [Histogram; 4]);
+
+pub(super) type Stages = [Option<Duration>; 4];
+const LIMITS_US: [u64; 8] = [50, 100, 500, 1000, 5000, 10000, 25000, 100000];
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Histogram {
+    buckets: [u64; 9],
+    seconds: f64,
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Totals {
@@ -16,6 +24,16 @@ struct Totals {
 }
 
 impl NdxMetrics {
+    pub(super) fn observe_stages(&mut self, stages: Stages) {
+        for (h, sample) in self.1.iter_mut().zip(stages) {
+            if let Some(duration) = sample {
+                h.seconds += duration.as_secs_f64();
+                h.buckets[LIMITS_US.partition_point(|&us| duration > Duration::from_micros(us))] +=
+                    1;
+            }
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         operation: &str,
@@ -33,6 +51,12 @@ impl NdxMetrics {
     }
 
     pub fn merge(&mut self, worker: Self, policy: &NdxPolicy) {
+        for (a, b) in self.1.iter_mut().zip(worker.1) {
+            a.seconds += b.seconds;
+            for (total, n) in a.buckets.iter_mut().zip(b.buckets) {
+                *total += n;
+            }
+        }
         for (op, classes) in worker.0 {
             if op != "_unknown" && !policy.configured(&op) {
                 continue;
@@ -65,6 +89,32 @@ impl NdxMetrics {
     }
 
     pub fn render(&self, out: &mut String) {
+        let _ = writeln!(out, "# TYPE phc_ndx_stage_seconds histogram");
+        for (stage, h) in ["connect", "identity", "call", "decode"]
+            .iter()
+            .zip(&self.1)
+        {
+            let mut count = 0;
+            for (i, n) in h.buckets.iter().enumerate() {
+                count += n;
+                let le = LIMITS_US
+                    .get(i)
+                    .map_or_else(|| "+Inf".to_string(), |us| (*us as f64 / 1e6).to_string());
+                let _ = writeln!(
+                    out,
+                    r#"phc_ndx_stage_seconds_bucket{{stage="{stage}",le="{le}"}} {count}"#
+                );
+            }
+            let _ = writeln!(
+                out,
+                r#"phc_ndx_stage_seconds_count{{stage="{stage}"}} {count}"#
+            );
+            let _ = writeln!(
+                out,
+                r#"phc_ndx_stage_seconds_sum{{stage="{stage}"}} {}"#,
+                h.seconds
+            );
+        }
         for (name, kind) in [
             ("calls_total", "counter"),
             ("call_duration_seconds", "summary"),

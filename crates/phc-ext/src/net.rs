@@ -3,7 +3,7 @@
 
 use crate::fs::{Stream, StreamKind};
 use crate::{NativeResult, arg_int, arg_str, arr_val, bytes_val, str_val};
-use phc_value::{ObjectId, PhpArray, PhpValue, ResourceId, php_bytes};
+use phc_value::{ObjectId, PhpArray, PhpValue, ResourceId};
 use phc_vm::{CallContext, ClassDef, ExtensionRegistry, PhpResource, RequestIsolate, VmSignal};
 use std::any::Any;
 use std::io::{BufReader, Read};
@@ -51,12 +51,10 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("curl_multi_add_handle", curl_multi_add_handle),
         ("curl_multi_remove_handle", curl_multi_remove_handle),
         ("curl_multi_exec", curl_multi_exec),
-        ("curl_multi_select", curl_multi_select),
         ("curl_multi_getcontent", curl_multi_getcontent),
         ("curl_multi_info_read", curl_multi_info_read),
         ("curl_multi_errno", curl_multi_errno),
         ("curl_multi_strerror", curl_multi_strerror),
-        ("curl_multi_setopt", curl_multi_setopt),
         ("curl_multi_close", curl_multi_close),
         ("fsockopen", fsockopen),
         ("stream_socket_client", stream_socket_client),
@@ -84,10 +82,6 @@ pub struct CurlState {
     follow: bool,
     max_redirs: u32,
     user_agent: Option<String>,
-    ssl_verifypeer: bool,
-    ssl_verifyhost: i64,
-    http_version: i64,
-    proxy: Option<String>,
     write_function: Option<PhpValue>,
     header_function: Option<PhpValue>,
     last_content: Option<Vec<u8>>,
@@ -144,7 +138,7 @@ fn curl_init(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     });
     let id: ObjectId = iso.create_object("curlhandle")?;
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(id))
 }
@@ -159,9 +153,9 @@ fn set_opt(
         (10015, PhpValue::Array(_)) => {
             let (q, _) =
                 iso.call_function_named("http_build_query", vec![v.clone()], Default::default())?;
-            Some(php_bytes(&q.to_php_string()).into_owned())
+            Some(iso.to_bytes_string(&q)?.into_bytes())
         }
-        (10015, other) => Some(php_bytes(&iso.to_str(other)?).into_owned()),
+        (10015, other) => Some(iso.to_bytes_string(other)?.into_bytes()),
         _ => None,
     };
     let headers: Option<Vec<String>> = match (opt, v) {
@@ -202,13 +196,12 @@ fn set_opt(
         10018 => st.user_agent = Some(v.to_php_string()),
         155 => st.timeout_ms = Some(v.to_int().max(0) as u64),
         156 => st.connect_timeout_ms = Some(v.to_int().max(0) as u64),
-        64 => st.ssl_verifypeer = v.to_bool(),
-        81 => st.ssl_verifyhost = v.to_int(),
-        84 => st.http_version = v.to_int(),
-        10004 => st.proxy = Some(v.to_php_string()),
+        // The adapter always verifies the TLS peer and host.
+        64 => return Ok(v.to_bool()),
+        81 => return Ok(v.to_int() == 2),
         20011 => st.write_function = Some(v.clone()),
         20079 => st.header_function = Some(v.clone()),
-        _ => {}
+        _ => return Ok(false),
     }
     Ok(true)
 }
@@ -224,8 +217,11 @@ fn curl_setopt_array(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeR
     let rid = handle(iso, ctx, "curl_setopt_array")?;
     let opts = crate::arg_array(iso, ctx, 1, "curl_setopt_array")?;
     for (k, v) in opts.iter() {
-        if let phc_value::ArrayKey::Int(o) = k {
-            set_opt(iso, rid, *o, v)?;
+        let phc_value::ArrayKey::Int(o) = k else {
+            return Ok(PhpValue::Bool(false));
+        };
+        if !set_opt(iso, rid, o, v)? {
+            return Ok(PhpValue::Bool(false));
         }
     }
     Ok(PhpValue::Bool(true))
@@ -318,6 +314,13 @@ fn curl_exec(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         st.http_code = 0;
         return Ok(PhpValue::Bool(false));
     }
+    // Only multi execution drives callbacks. Reject before sending a request.
+    if st.write_function.is_some() || st.header_function.is_some() {
+        st.errno = 4;
+        st.error = "Callbacks require curl_multi_exec".into();
+        st.http_code = 0;
+        return Ok(PhpValue::Bool(false));
+    }
     let mut headers = st.headers.clone();
     if let Some(up) = &st.userpwd {
         use base64::Engine;
@@ -347,8 +350,10 @@ fn curl_exec(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         &st.url,
         &headers,
         st.body.as_deref(),
-        st.timeout,
-        st.connect_timeout,
+        st.timeout
+            .or_else(|| st.timeout_ms.map(|ms| ms.div_ceil(1000))),
+        st.connect_timeout
+            .or_else(|| st.connect_timeout_ms.map(|ms| ms.div_ceil(1000))),
         redirects,
         max,
         deadline,
@@ -440,7 +445,9 @@ fn curl_errno(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     ))
 }
 
-fn curl_close(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
+fn curl_close(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    // PHP 8 handles are objects. The last reference releases the handle.
+    handle(iso, ctx, "curl_close")?;
     Ok(PhpValue::Null)
 }
 
@@ -653,7 +660,7 @@ fn curl_multi_init(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeRe
     let rid = iso.resources.insert(CurlMultiState::default());
     let id: ObjectId = iso.create_object("curlmultihandle")?;
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(id))
 }
@@ -900,11 +907,6 @@ fn curl_multi_exec(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
     Ok(PhpValue::Int(0))
 }
 
-fn curl_multi_select(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let _ = multi_handle(iso, ctx, "curl_multi_select")?;
-    Ok(PhpValue::Int(0))
-}
-
 fn curl_multi_getcontent(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let rid = handle(iso, ctx, "curl_multi_getcontent")?;
     let content = iso
@@ -966,11 +968,6 @@ fn curl_multi_strerror(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nati
         _ => "Unknown error",
     };
     Ok(str_val(msg))
-}
-
-fn curl_multi_setopt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let _ = multi_handle(iso, ctx, "curl_multi_setopt")?;
-    Ok(PhpValue::Bool(true))
 }
 
 fn curl_multi_close(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {

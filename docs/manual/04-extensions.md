@@ -122,9 +122,8 @@ try {
 }
 ```
 
-Only HTTP and FastCGI requests receive authority. CLI and worker bootstrap
-calls throw `PhcNdxException` with category `policy`. Preload skips scripts with
-top-level side effects. The exception extends `RuntimeException` and provides
+Preloads run with the current request authority. CLI calls throw
+`PhcNdxException` with category `policy`. The exception extends `RuntimeException` and provides
 `getCategory()`, `getWireCode()`, `isRetryable()` and `isAmbiguous()`. VM memory
 and execution limits still terminate the request.
 

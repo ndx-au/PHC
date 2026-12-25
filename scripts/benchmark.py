@@ -228,18 +228,21 @@ def run_benchmark(args, evidence):
             config = root / 'phc.toml'
             supervised = ''
             if args.supervised_cgroup:
-                supervised = 'supervised_cgroup = ' + json.dumps(str(args.supervised_cgroup)) + '\n'
-            config.write_text(f'''[server]
+                supervised = 'backend = "supervised"\n[supervision]\ncgroup = ' + json.dumps(str(args.supervised_cgroup)) + '\n'
+            config.write_text(f'''[http]
 listen = "127.0.0.1:{port}"
 document_root = "app/public"
-workers = {args.workers}
-{supervised}max_in_flight = 8
+max_in_flight = "auto"
 max_body_mb = 1
 max_upload_mb = 1
 max_static_mb = 1
-max_buffered_body_mb = 8
+buffer_budget_mb = 8
+[limits]
 request_timeout_secs = 3
-[session]
+[runtime]
+workers = {args.workers}
+{supervised}
+[php.session]
 save_path = "state/sessions"
 [sandbox]
 allow_network = {str(args.postgres).lower()}

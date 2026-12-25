@@ -90,7 +90,7 @@ pub async fn serve(
         .timer(hyper_util::rt::TokioTimer::new());
     builder.http2().max_concurrent_streams(128);
     let mut tasks = tokio::task::JoinSet::new();
-    let lifetime = Duration::from_secs(app.cfg.server.request_timeout_secs + 30);
+    let lifetime = Duration::from_secs(app.cfg.limits.request_timeout_secs + 30);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let local = listener.local_addr()?;
     tokio::pin!(shutdown);
@@ -126,7 +126,7 @@ pub async fn serve(
     drop(listener);
     app.begin_drain();
     tokio::time::timeout(
-        Duration::from_secs(app.cfg.server.shutdown_grace_secs),
+        Duration::from_secs(app.cfg.http.shutdown_grace_secs),
         graceful.shutdown(),
     )
     .await

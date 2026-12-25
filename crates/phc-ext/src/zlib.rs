@@ -44,7 +44,7 @@ fn gzdecode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         .saturating_div(4)
         .min(32 * 1024 * 1024);
     let max = if max == 0 { budget } else { max.min(budget) };
-    match decode(GzDecoder::new(data.as_slice()), max) {
+    match decode(GzDecoder::new(data.as_ref()), max) {
         Some(b) => Ok(bytes_val(&b)),
         None => Ok(PhpValue::Bool(false)),
     }
@@ -71,7 +71,7 @@ fn gzinflate(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         .saturating_div(4)
         .min(32 * 1024 * 1024);
     let max = if max == 0 { budget } else { max.min(budget) };
-    match decode(DeflateDecoder::new(data.as_slice()), max) {
+    match decode(DeflateDecoder::new(data.as_ref()), max) {
         Some(b) => Ok(bytes_val(&b)),
         None => Ok(PhpValue::Bool(false)),
     }
@@ -97,7 +97,7 @@ fn gzuncompress(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
         .saturating_div(4)
         .min(32 * 1024 * 1024);
     let max = if max == 0 { budget } else { max.min(budget) };
-    match decode(ZlibDecoder::new(data.as_slice()), max) {
+    match decode(ZlibDecoder::new(data.as_ref()), max) {
         Some(b) => Ok(bytes_val(&b)),
         None => Ok(PhpValue::Bool(false)),
     }

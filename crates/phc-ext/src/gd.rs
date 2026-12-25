@@ -2,7 +2,7 @@
 //! resample, not merely `extension_loaded('gd')`.
 
 use crate::{NativeResult, arg_int, arg_str, arr_val};
-use image::{DynamicImage, ImageFormat, imageops::FilterType};
+use image::{DynamicImage, GenericImage, GenericImageView, ImageFormat, imageops::FilterType};
 use phc_value::{PhpArray, PhpValue};
 use phc_vm::{CallContext, ClassDef, ExtensionRegistry, PhpResource, RequestIsolate};
 use std::any::Any;
@@ -11,6 +11,8 @@ use std::path::Path;
 
 struct GdImage {
     image: DynamicImage,
+    blend: bool,
+    save_alpha: bool,
 }
 
 impl PhpResource for GdImage {
@@ -49,13 +51,16 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("getimagesizefromstring", getimagesize_from_string),
         ("image_type_to_mime_type", image_type_to_mime),
         ("image_type_to_extension", image_type_to_extension),
-        // Drupal GDToolkit::isAvailable() probes this; presence is enough.
-        ("imagegd2", imagegd2),
+        ("imagecolorallocate", |iso, ctx| allocate(iso, ctx, false)),
+        ("imagefilledrectangle", |iso, ctx| fill(iso, ctx, true)),
+        ("imagefill", |iso, ctx| fill(iso, ctx, false)),
         ("gd_info", gd_info),
         ("imagetypes", imagetypes),
         ("imagealphablending", image_alpha_blending),
         ("imagesavealpha", image_save_alpha),
-        ("imagecolorallocatealpha", image_color_allocate_alpha),
+        ("imagecolorallocatealpha", |iso, ctx| {
+            allocate(iso, ctx, true)
+        }),
         ("imagerotate", image_rotate),
     ];
     for (n, f) in fns {
@@ -104,7 +109,12 @@ pub fn register(reg: &mut ExtensionRegistry) {
         reg.register_constant(name, PhpValue::Int(value));
     }
     let mut gd = ClassDef::new("GdImage");
-    gd.add_native_method("__construct", |_, _, _| Ok(PhpValue::Null));
+    gd.add_native_method("__construct", |iso, _, _| {
+        Err(iso.throw_error(
+            "Error",
+            "Use an image creation function to create a GdImage",
+        ))
+    });
     reg.register_class(gd);
 }
 
@@ -115,28 +125,30 @@ fn imagetypes(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult
 
 fn wrap(iso: &mut RequestIsolate, image: DynamicImage) -> NativeResult {
     let id = iso.create_object("gdimage")?;
-    let rid = iso.resources.insert(GdImage { image });
+    let rid = iso.resources.insert(GdImage {
+        image,
+        blend: true,
+        save_alpha: false,
+    });
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Object(id))
 }
 
-fn img_mut<'a>(iso: &'a mut RequestIsolate, v: &PhpValue) -> Option<&'a mut DynamicImage> {
+fn state_mut<'a>(iso: &'a mut RequestIsolate, v: &PhpValue) -> Option<&'a mut GdImage> {
     let PhpValue::Object(id) = *v else {
         return None;
     };
-    let rid = iso.arena.get(id)?.native_resource?;
-    iso.resources
-        .get_downcast_mut::<GdImage>(rid)
-        .map(|g| &mut g.image)
+    let rid = iso.arena.get(id)?.native_resource()?;
+    iso.resources.get_downcast_mut::<GdImage>(rid)
 }
 
 fn img<'a>(iso: &'a RequestIsolate, v: &PhpValue) -> Option<&'a DynamicImage> {
     let PhpValue::Object(id) = *v else {
         return None;
     };
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast::<GdImage>(rid).map(|g| &g.image)
 }
 
@@ -314,7 +326,14 @@ fn create_truecolor(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRe
         return Ok(PhpValue::Bool(false));
     };
     iso.reserve_native(bytes)?;
-    wrap(iso, DynamicImage::new_rgba8(w, h))
+    wrap(
+        iso,
+        DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            w,
+            h,
+            image::Rgba([0, 0, 0, 255]),
+        )),
+    )
 }
 
 struct ImageOutput {
@@ -358,12 +377,16 @@ fn save_to(iso: &mut RequestIsolate, ctx: &mut CallContext, fmt: ImageFormat) ->
         return Ok(PhpValue::Bool(false));
     };
     iso.reserve_native(allocation)?;
-    let im = img(iso, &ctx.arg_or_null(0)).expect("image exists");
-    let Some(bytes) = encode(
-        im,
-        fmt,
-        MAX_IMAGE_INPUT.min(iso.remaining_memory().saturating_div(4)),
-    ) else {
+    let cap = MAX_IMAGE_INPUT.min(iso.remaining_memory().saturating_div(4));
+    let state = state_mut(iso, &ctx.arg_or_null(0)).expect("image exists");
+    let opaque;
+    let im = if !state.save_alpha && fmt == ImageFormat::Png {
+        opaque = DynamicImage::ImageRgb8(state.image.to_rgb8());
+        &opaque
+    } else {
+        &state.image
+    };
+    let Some(bytes) = encode(im, fmt, cap) else {
         return Ok(PhpValue::Bool(false));
     };
     match ctx.arg(1) {
@@ -402,11 +425,11 @@ fn dim(iso: &mut RequestIsolate, ctx: &mut CallContext, width: bool) -> NativeRe
 
 fn destroy(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     if let PhpValue::Object(id) = ctx.arg_or_null(0)
-        && let Some(rid) = iso.arena.get(id).and_then(|o| o.native_resource)
+        && let Some(rid) = iso.arena.get(id).and_then(|o| o.native_resource())
     {
         iso.resources.remove(rid);
         if let Some(o) = iso.arena.get_mut(id) {
-            o.native_resource = None;
+            o.set_native_resource(None);
         }
     }
     Ok(PhpValue::Bool(true))
@@ -457,10 +480,14 @@ fn copy_resampled(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResu
         )
     };
     let resized = cropped.resize_exact(dw, dh, FilterType::Triangle);
-    let Some(dst_im) = img_mut(iso, &dst) else {
+    let Some(dest) = state_mut(iso, &dst) else {
         return Ok(PhpValue::Bool(false));
     };
-    image::imageops::overlay(dst_im, &resized, dx as i64, dy as i64);
+    if dest.blend {
+        image::imageops::overlay(&mut dest.image, &resized, dx as i64, dy as i64);
+    } else {
+        image::imageops::replace(&mut dest.image, &resized, dx as i64, dy as i64);
+    }
     Ok(PhpValue::Bool(true))
 }
 
@@ -546,10 +573,6 @@ fn image_type_to_extension(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> 
     }))
 }
 
-fn imagegd2(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
-}
-
 fn gd_info(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
     let mut a = PhpArray::new();
     a.insert(
@@ -566,28 +589,157 @@ fn gd_info(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
 }
 
 fn image_alpha_blending(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let _enable = crate::arg_bool(ctx, 1, true);
-    Ok(PhpValue::Bool(
-        ctx.arg(0).and_then(|v| img(iso, v)).is_some(),
-    ))
+    let Some(state) = state_mut(iso, &ctx.arg_or_null(0)) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    state.blend = crate::arg_bool(ctx, 1, true);
+    Ok(PhpValue::Bool(true))
 }
 
 fn image_save_alpha(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let _enable = crate::arg_bool(ctx, 1, true);
-    Ok(PhpValue::Bool(
-        ctx.arg(0).and_then(|v| img(iso, v)).is_some(),
-    ))
+    let Some(state) = state_mut(iso, &ctx.arg_or_null(0)) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    state.save_alpha = crate::arg_bool(ctx, 1, true);
+    Ok(PhpValue::Bool(true))
 }
 
-fn image_color_allocate_alpha(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    if ctx.arg(0).and_then(|v| img(iso, v)).is_none() {
-        return Ok(PhpValue::Bool(false));
+fn allocate(iso: &mut RequestIsolate, ctx: &CallContext, alpha: bool) -> NativeResult {
+    let (name, count) = if alpha {
+        ("imagecolorallocatealpha", 5)
+    } else {
+        ("imagecolorallocate", 4)
+    };
+    if ctx.args.len() != count {
+        return Err(iso.throw_error(
+            "ArgumentCountError",
+            &format!(
+                "{name}() expects exactly {count} arguments, {} given",
+                ctx.args.len()
+            ),
+        ));
     }
-    let r = arg_int(ctx, 1, 0).clamp(0, 255);
-    let g = arg_int(ctx, 2, 0).clamp(0, 255);
-    let b = arg_int(ctx, 3, 0).clamp(0, 255);
-    let a = arg_int(ctx, 4, 0).clamp(0, 127);
-    Ok(PhpValue::Int((a << 24) | (r << 16) | (g << 8) | b))
+    if img(iso, &ctx.args[0]).is_none() {
+        return Err(iso.throw_error(
+            "TypeError",
+            &format!(
+                "{name}(): Argument #1 ($image) must be of type GdImage, {} given",
+                ctx.args[0].type_name()
+            ),
+        ));
+    }
+    let mut color = 0;
+    for (i, (channel, shift)) in [("red", 16), ("green", 8), ("blue", 0), ("alpha", 24)]
+        .into_iter()
+        .take(count - 1)
+        .enumerate()
+    {
+        let arg = &ctx.args[i + 1];
+        let max = if shift == 24 { 127 } else { 255 };
+        if !matches!(arg, PhpValue::Int(_))
+            && (ctx.strict_types
+                || match arg {
+                    PhpValue::Bool(_) | PhpValue::Float(_) | PhpValue::Null => false,
+                    PhpValue::String(s) => !s
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(f64::is_finite),
+                    _ => true,
+                })
+        {
+            return Err(iso.throw_error(
+                "TypeError",
+                &format!(
+                    "{name}(): Argument #{} (${channel}) must be of type int, {} given",
+                    i + 2,
+                    arg.type_name()
+                ),
+            ));
+        }
+        let v = arg.to_int();
+        if !(0..=max).contains(&v) {
+            return Err(iso.throw_error(
+                "ValueError",
+                &format!(
+                    "{name}(): Argument #{} (${channel}) must be between 0 and {max} (inclusive)",
+                    i + 2
+                ),
+            ));
+        }
+        color |= v << shift;
+    }
+    Ok(PhpValue::Int(color))
+}
+
+fn fill(iso: &mut RequestIsolate, ctx: &CallContext, rectangle: bool) -> NativeResult {
+    let handle = ctx.arg_or_null(0);
+    let Some((w, h)) = img(iso, &handle).map(GenericImageView::dimensions) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let (x, y) = (arg_int(ctx, 1, 0), arg_int(ctx, 2, 0));
+    let color = arg_int(ctx, if rectangle { 5 } else { 3 }, 0);
+    let mut pixel = image::Rgba([
+        (color >> 16) as u8,
+        (color >> 8) as u8,
+        color as u8,
+        255 - (((color >> 24) & 127) * 255 / 127) as u8,
+    ]);
+    if rectangle {
+        let (x2, y2) = (arg_int(ctx, 3, 0), arg_int(ctx, 4, 0));
+        let state = state_mut(iso, &handle).unwrap();
+        let image = &mut state.image;
+        for row in y.min(y2).max(0)..=y.max(y2).min(i64::from(h) - 1) {
+            for col in x.min(x2).max(0)..=x.max(x2).min(i64::from(w) - 1) {
+                if state.blend {
+                    use image::Pixel;
+                    let mut background = image.get_pixel(col as u32, row as u32);
+                    background.blend(&pixel);
+                    image.put_pixel(col as u32, row as u32, background);
+                } else {
+                    image.put_pixel(col as u32, row as u32, pixel);
+                }
+            }
+        }
+    } else if (0..i64::from(w)).contains(&x) && (0..i64::from(h)).contains(&y) {
+        let (x, y) = (x as u32, y as u32);
+        let old = img(iso, &handle).unwrap().get_pixel(x, y);
+        if state_mut(iso, &handle).unwrap().blend {
+            use image::Pixel;
+            let mut background = old;
+            background.blend(&pixel);
+            pixel = background;
+        }
+        if old != pixel {
+            // Mark on enqueue so at most one entry per pixel is needed.
+            let n = w as usize * h as usize;
+            iso.reserve_native(n * 4)?;
+            let mut stack = Vec::with_capacity(n);
+            let state = state_mut(iso, &handle).unwrap();
+            let image = &mut state.image;
+            image.put_pixel(x, y, pixel);
+            if image.get_pixel(x, y) == old {
+                return Ok(PhpValue::Bool(true));
+            }
+            stack.push(y * w + x);
+            while let Some(pos) = stack.pop() {
+                let (x, y) = (pos % w, pos / w);
+                for (a, b) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if a < w && b < h && image.get_pixel(a, b) == old {
+                        image.put_pixel(a, b, pixel);
+                        stack.push(b * w + a);
+                    }
+                }
+            }
+        }
+    }
+    Ok(PhpValue::Bool(true))
 }
 
 fn image_rotate(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -603,8 +755,10 @@ fn image_rotate(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
         DynamicImage::ImageRgba8(image::imageops::rotate180(&src.to_rgba8()))
     } else if (norm - 270.0).abs() < 1e-6 {
         DynamicImage::ImageRgba8(image::imageops::rotate90(&src.to_rgba8()))
-    } else {
+    } else if norm == 0.0 {
         src
+    } else {
+        return Ok(PhpValue::Bool(false));
     };
     wrap(iso, rotated)
 }

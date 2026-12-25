@@ -239,7 +239,7 @@ fn openssl_encrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
         "aes-128-ctr" => {
             let k = fit_bytes(&key_raw, 16);
             let iv = fit_bytes(&iv_raw, 16);
-            let mut buf = data;
+            let mut buf = data.into_owned();
             Aes128Ctr::new_from_slices(&k, &iv)
                 .unwrap()
                 .apply_keystream(&mut buf);
@@ -248,7 +248,7 @@ fn openssl_encrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
         "aes-192-ctr" => {
             let k = fit_bytes(&key_raw, 24);
             let iv = fit_bytes(&iv_raw, 16);
-            let mut buf = data;
+            let mut buf = data.into_owned();
             Aes192Ctr::new_from_slices(&k, &iv)
                 .unwrap()
                 .apply_keystream(&mut buf);
@@ -257,7 +257,7 @@ fn openssl_encrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
         "aes-256-ctr" => {
             let k = fit_bytes(&key_raw, 32);
             let iv = fit_bytes(&iv_raw, 16);
-            let mut buf = data;
+            let mut buf = data.into_owned();
             Aes256Ctr::new_from_slices(&k, &iv)
                 .unwrap()
                 .apply_keystream(&mut buf);
@@ -333,7 +333,7 @@ fn openssl_decrypt(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
     let raw_data = (options & OPENSSL_RAW_DATA) != 0;
 
     let ct = if raw_data {
-        data_in
+        data_in.into_owned()
     } else {
         match BASE64.decode(&data_in) {
             Ok(b) => b,
@@ -650,7 +650,7 @@ fn openssl_sign(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
             Some(StoredKey::EcP256Private { pkcs8_der, .. }) => Some(pkcs8_der.clone()),
             _ => None,
         },
-        Some(PhpValue::String(s)) => decode_pem(&s).map(|(_, d)| d),
+        Some(PhpValue::String(s)) => s.as_str().and_then(decode_pem).map(|(_, d)| d),
         _ => None,
     };
     let Some(pkcs8_der) = pkcs8_der else {
@@ -679,9 +679,10 @@ fn openssl_verify(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResu
             | Some(StoredKey::EcP256Public { pub_bytes }) => Some(pub_bytes.clone()),
             None => None,
         },
-        Some(PhpValue::String(s)) => {
-            decode_pem(&s).and_then(|(_, d)| extract_p256_pub_from_spki(&d))
-        }
+        Some(PhpValue::String(s)) => s
+            .as_str()
+            .and_then(decode_pem)
+            .and_then(|(_, d)| extract_p256_pub_from_spki(&d)),
         _ => None,
     };
     let Some(pub_bytes) = pub_bytes else {

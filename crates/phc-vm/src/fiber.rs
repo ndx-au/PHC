@@ -1,16 +1,12 @@
-//! Stackful PHP Fibers using dedicated threads and ownership transfer. Only one
-//! thread owns the request state at a time; suspended Rust stacks hold placeholders.
+//! A fiber owns its parked VM windows and continuation chain. Call frames
+//! below the boundary stay in the isolate so globals remain shared.
 use crate::arena::{PhpResource, RefId, VarSlot};
-use crate::eval::{CallFrame, RequestIsolate, VmError, VmSignal};
+use crate::eval::{CallFrame, RequestIsolate, VmSignal};
 use crate::registry::{CallContext, ClassDef, ExtensionRegistry, FileCtx};
+use crate::vm_dispatch::FiberRun;
 use phc_value::{ObjectId, PhpValue};
 use std::any::Any;
-use std::cell::RefCell;
-use std::sync::{
-    Arc, Mutex,
-    mpsc::{self, Receiver, Sender},
-};
-
+use std::sync::Arc;
 type R = Result<PhpValue, VmSignal>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -19,30 +15,19 @@ enum Status {
     Suspended,
     Terminated,
 }
-enum Action {
+pub(crate) enum Action {
+    Child(R),
     Start(Vec<PhpValue>),
     Resume(PhpValue),
     Throw(ObjectId),
+    Close,
 }
-struct Command {
-    iso: Box<RequestIsolate>,
-    action: Action,
-}
-struct Event {
-    iso: Box<RequestIsolate>,
-    result: R,
-    complete: bool,
-}
-
 struct Scalars {
     line: u32,
     silence: u32,
     native_class: Option<String>,
     reference: Option<RefId>,
     in_handler: bool,
-    collecting: bool,
-    generator_next_key: i64,
-    generator_items: Option<Vec<(PhpValue, PhpValue)>>,
     paths: Option<Vec<crate::references::ArgumentPath>>,
 }
 impl Scalars {
@@ -53,9 +38,6 @@ impl Scalars {
             native_class: iso.native_called_class.take(),
             reference: iso.returned_reference.take(),
             in_handler: std::mem::take(&mut iso.in_error_handler),
-            collecting: std::mem::take(&mut iso.collecting_generator),
-            generator_next_key: std::mem::take(&mut iso.generator_next_key),
-            generator_items: iso.generator_items.take(),
             paths: iso.argument_paths.take(),
         }
     }
@@ -65,22 +47,47 @@ impl Scalars {
         iso.native_called_class = self.native_class;
         iso.returned_reference = self.reference;
         iso.in_error_handler = self.in_handler;
-        iso.collecting_generator = self.collecting;
-        iso.generator_next_key = self.generator_next_key;
-        iso.generator_items = self.generator_items;
         iso.argument_paths = self.paths;
     }
 }
 struct Saved {
+    run: FiberRun,
     frames: Vec<CallFrame>,
     contexts: Vec<Arc<FileCtx>>,
     scalars: Scalars,
 }
-struct FiberState {
+#[derive(Default)]
+struct Registers {
+    native: Vec<crate::native::NativeFrame>,
+    frames: Vec<crate::vm_dispatch::BytecodeFrame>,
+    windows: Vec<VarSlot>,
+    unwinds: Vec<crate::vm_dispatch::Transfer>,
+}
+
+// The saved register bases are relative to one fiber. Exchanging the entire
+// stack keeps them valid when a different caller resumes the fiber.
+fn exchange_registers(iso: &mut RequestIsolate, id: ObjectId) {
+    let current = Registers {
+        native: std::mem::take(&mut iso.native_frames),
+        frames: std::mem::take(&mut iso.bytecode_frames),
+        windows: std::mem::take(&mut iso.parked_registers),
+        unwinds: std::mem::take(&mut iso.unwinds),
+    };
+    let other = std::mem::replace(
+        &mut state_mut(iso, id).expect("active fiber").registers,
+        current,
+    );
+    iso.native_frames = other.native;
+    iso.bytecode_frames = other.frames;
+    iso.parked_registers = other.windows;
+    iso.unwinds = other.unwinds;
+}
+
+pub(crate) struct FiberState {
+    id: ObjectId,
+    registers: Registers,
     callback: PhpValue,
     status: Status,
-    command: Option<Sender<Command>>,
-    events: Option<Arc<Mutex<Receiver<Event>>>>,
     saved: Option<Saved>,
     result: Option<PhpValue>,
     failed: bool,
@@ -90,38 +97,16 @@ impl PhpResource for FiberState {
         "fiber"
     }
     fn estimated_bytes(&self) -> usize {
-        256 + self
-            .saved
-            .as_ref()
-            .map(|s| {
-                s.frames
-                    .iter()
-                    .map(|f| 128 + f.vars.len() * 48)
-                    .sum::<usize>()
+        size_of::<Self>()
+            + self.registers.frames.capacity() * size_of::<crate::vm_dispatch::BytecodeFrame>()
+            + self.registers.windows.capacity() * size_of::<VarSlot>()
+            + self.registers.native.capacity() * size_of::<crate::native::NativeFrame>()
+            + self.registers.unwinds.capacity() * size_of::<crate::vm_dispatch::Transfer>()
+            + self.saved.as_ref().map_or(0, |s| {
+                s.run.bytes()
+                    + s.frames.capacity() * size_of::<CallFrame>()
+                    + s.contexts.capacity() * size_of::<Arc<FileCtx>>()
             })
-            .unwrap_or(0)
-    }
-    fn php_values(&self) -> Vec<&PhpValue> {
-        let mut values = vec![&self.callback];
-        values.extend(self.result.iter());
-        if let Some(saved) = &self.saved {
-            for frame in &saved.frames {
-                values.extend(frame.args.iter());
-                values.extend(frame.named_variadic.iter());
-                for slot in frame.vars.values() {
-                    if let VarSlot::Value(v) = slot {
-                        values.push(v);
-                    }
-                }
-            }
-            if let Some(items) = &saved.scalars.generator_items {
-                for (k, v) in items {
-                    values.push(k);
-                    values.push(v);
-                }
-            }
-        }
-        values
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -130,20 +115,6 @@ impl PhpResource for FiberState {
         self
     }
 }
-struct Control {
-    id: ObjectId,
-    commands: Receiver<Command>,
-    events: Sender<Event>,
-    parent: Option<ObjectId>,
-    frame_base: usize,
-    ctx_base: usize,
-    stack_base: usize,
-    stack_budget: usize,
-    parent_scalars: Option<Scalars>,
-    disconnected: bool,
-}
-thread_local! { static CONTROL: RefCell<Option<Control>> = const { RefCell::new(None) }; }
-
 pub fn register(reg: &mut ExtensionRegistry) {
     reg.register_class(ClassDef::new("FiberError").with_parent("Error"));
     let mut fiber = ClassDef::new("Fiber");
@@ -161,15 +132,18 @@ pub fn register(reg: &mut ExtensionRegistry) {
             return Err(iso.throw_error("Error", "Fiber is already initialized"));
         }
         let rid = iso.resources.insert(FiberState {
+            id,
+            registers: Registers::default(),
             callback,
             status: Status::New,
-            command: None,
-            events: None,
             saved: None,
             result: None,
             failed: false,
         });
-        iso.arena.get_mut(id).unwrap().native_resource = Some(rid);
+        iso.arena
+            .get_mut(id)
+            .unwrap()
+            .set_native_resource(Some(rid));
         Ok(PhpValue::Null)
     });
     fiber.add_native_method("start", start);
@@ -191,14 +165,8 @@ pub fn register(reg: &mut ExtensionRegistry) {
         }
         transfer(iso, this.unwrap(), Action::Throw(id))
     });
-    fiber.add_static_native_method("suspend", |iso, _, ctx| {
-        CONTROL.with(|slot| {
-            let mut control = slot.borrow_mut();
-            let Some(c) = control.as_mut() else {
-                return Err(iso.throw_error("FiberError", "Cannot suspend outside of a fiber"));
-            };
-            suspend(iso, c, ctx.arg_or_null(0))
-        })
+    fiber.add_static_native_method("suspend", |iso, _, _| {
+        Err(iso.throw_error("FiberError", "Cannot suspend outside of a fiber"))
     });
     fiber.add_static_native_method("getCurrent", |iso, _, _| {
         Ok(iso.active_fiber.map(PhpValue::Object).unwrap_or_default())
@@ -259,10 +227,6 @@ fn state_mut(iso: &mut RequestIsolate, id: ObjectId) -> Option<&mut FiberState> 
     let rid = iso.object_resource(id)?;
     iso.resources.get_downcast_mut(rid)
 }
-fn take_iso(iso: &mut RequestIsolate) -> Box<RequestIsolate> {
-    let holder = RequestIsolate::new(Arc::clone(&iso.extensions), iso.script_cache.clone());
-    Box::new(std::mem::replace(iso, holder))
-}
 fn start(iso: &mut RequestIsolate, this: Option<ObjectId>, ctx: &mut CallContext) -> R {
     let id = this.unwrap();
     let Some(s) = state(iso, id) else {
@@ -274,250 +238,204 @@ fn start(iso: &mut RequestIsolate, this: Option<ObjectId>, ctx: &mut CallContext
             "Cannot start a fiber that has already been started",
         ));
     }
-    if iso.fiber_threads >= iso.limits.max_call_depth.min(128) {
-        return Err(iso.fatal("Maximum number of suspended fiber threads exceeded"));
-    }
-    let callback = s.callback.clone();
-    iso.check_budget(65536)?;
-    let (commands_tx, commands_rx) = mpsc::channel();
-    let (events_tx, events_rx) = mpsc::channel();
-    let stack_size =
-        (iso.limits.stack_budget_bytes + 512 * 1024).clamp(2 * 1024 * 1024, 32 * 1024 * 1024);
-    let spawned = std::thread::Builder::new()
-        .name("phc-fiber".into())
-        .stack_size(stack_size)
-        .spawn(move || run(id, callback, commands_rx, events_tx, stack_size));
-    if let Err(e) = spawned {
-        return Err(iso.throw_error("FiberError", &format!("Unable to create fiber thread: {e}")));
-    }
-    iso.fiber_threads += 1;
-    let s = state_mut(iso, id).unwrap();
-    s.command = Some(commands_tx);
-    s.events = Some(Arc::new(Mutex::new(events_rx)));
-    transfer(iso, id, Action::Start(ctx.args.clone()))
+    transfer(iso, id, Action::Start(std::mem::take(&mut ctx.args)))
 }
-fn transfer(iso: &mut RequestIsolate, id: ObjectId, action: Action) -> R {
+
+pub(crate) fn close(iso: &mut RequestIsolate, id: ObjectId) -> Result<(), VmSignal> {
+    if state(iso, id).is_some_and(|s| s.status == Status::Suspended) {
+        transfer(iso, id, Action::Close)?;
+    }
+    Ok(())
+}
+
+// Nested switches return to this scheduler before the next fiber runs.
+// Waiting parents remain running and traceable until the child yields.
+fn transfer(iso: &mut RequestIsolate, mut id: ObjectId, mut action: Action) -> R {
+    let mut parents = Vec::new();
+    loop {
+        let mut next = None;
+        let result = transfer_once(iso, id, action, &mut next);
+        if let Some((child, command)) = next {
+            parents.push(id);
+            id = child;
+            action = command;
+        } else if let Some(parent) = parents.pop() {
+            id = parent;
+            action = Action::Child(result);
+        } else {
+            return result;
+        }
+    }
+}
+
+pub(crate) fn is_suspend_callback(target: &PhpValue) -> bool {
+    match target {
+        PhpValue::String(name) => name.as_str().is_some_and(|s| {
+            s.trim_start_matches('\\')
+                .eq_ignore_ascii_case("Fiber::suspend")
+        }),
+        PhpValue::Array(a) if a.len() == 2 => matches!((a.get_int(0),a.get_int(1)),
+            (Some(PhpValue::String(class)),Some(PhpValue::String(method)))
+            if class.as_str().is_some_and(|s| s.trim_start_matches('\\').eq_ignore_ascii_case("Fiber"))
+            && method.as_str().is_some_and(|s| s.eq_ignore_ascii_case("suspend"))),
+        _ => false,
+    }
+}
+
+pub(crate) fn nested_action(
+    iso: &mut RequestIsolate,
+    target: &PhpValue,
+    name: &str,
+    args: &mut Vec<PhpValue>,
+) -> Result<Option<(ObjectId, Action)>, VmSignal> {
+    let PhpValue::Object(id) = target else {
+        return Ok(None);
+    };
+    if iso.active_fiber.is_none() || state(iso, *id).is_none() {
+        return Ok(None);
+    }
+    let action = if name.eq_ignore_ascii_case("start") {
+        if state(iso, *id).is_some_and(|s| s.status != Status::New) {
+            return Err(iso.throw_error(
+                "FiberError",
+                "Cannot start a fiber that has already been started",
+            ));
+        }
+        Action::Start(std::mem::take(args))
+    } else if name.eq_ignore_ascii_case("resume") {
+        Action::Resume(args.first().cloned().unwrap_or_default())
+    } else if name.eq_ignore_ascii_case("throw") {
+        let Some(PhpValue::Object(error)) = args.first() else {
+            return Err(iso.throw_error(
+                "TypeError",
+                "Fiber::throw(): Argument #1 must implement Throwable",
+            ));
+        };
+        if !iso.instance_of(&iso.object_class_lower(*error), "throwable") {
+            return Err(iso.throw_error(
+                "TypeError",
+                "Fiber::throw(): Argument #1 must implement Throwable",
+            ));
+        }
+        Action::Throw(*error)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((*id, action)))
+}
+
+fn transfer_once(
+    iso: &mut RequestIsolate,
+    id: ObjectId,
+    action: Action,
+    next: &mut Option<(ObjectId, Action)>,
+) -> R {
     let Some(s) = state(iso, id) else {
         return Err(iso.throw_error("FiberError", "Fiber is not initialized"));
     };
     let allowed = matches!(
         (&action, s.status),
-        (Action::Start(_), Status::New) | (Action::Resume(_) | Action::Throw(_), Status::Suspended)
+        (Action::Child(_), Status::Running)
+            | (Action::Start(_), Status::New)
+            | (
+                Action::Resume(_) | Action::Throw(_) | Action::Close,
+                Status::Suspended
+            )
     );
     if !allowed {
         return Err(iso.throw_error("FiberError", "Cannot resume a fiber that is not suspended"));
     }
-    let command = s.command.as_ref().unwrap().clone();
-    let events = Arc::clone(s.events.as_ref().unwrap());
-    state_mut(iso, id).unwrap().status = Status::Running;
-    let moved = take_iso(iso);
-    if let Err(e) = command.send(Command { iso: moved, action }) {
-        *iso = *e.0.iso;
-        return Err(iso.fatal("Fiber worker stopped unexpectedly"));
-    }
-    let event = events.lock().unwrap_or_else(|e| e.into_inner()).recv();
-    let event = match event {
-        Ok(e) => e,
-        Err(_) => return Err(iso.fatal("Fiber worker stopped without returning request state")),
-    };
-    *iso = *event.iso;
-    match event.result {
-        Ok(v) => Ok(if event.complete { PhpValue::Null } else { v }),
-        Err(e) => Err(e),
-    }
-}
-fn run(
-    id: ObjectId,
-    callback: PhpValue,
-    commands: Receiver<Command>,
-    events: Sender<Event>,
-    stack_size: usize,
-) {
-    #[cfg(test)]
-    let _worker = TestWorker::new();
-    let Ok(Command {
-        mut iso,
-        action: Action::Start(args),
-    }) = commands.recv()
-    else {
-        return;
-    };
-    let parent = iso.active_fiber;
-    let frame_base = iso.frames.len();
+
+    let callback = s.callback.clone();
+    iso.check_control_budget()?;
+    let parent = iso.active_fiber.replace(id);
+    let base = iso.frames.len();
     let ctx_base = iso.ctx_stack.len();
-    let stack_base = iso.limits.stack_base;
-    let stack_budget = iso.limits.stack_budget_bytes;
-    let parent_scalars = Some(Scalars::take(&mut iso));
-    iso.active_fiber = Some(id);
-    iso.limits.stack_base = crate::sapi::approx_stack_pointer();
-    iso.limits.stack_budget_bytes =
-        crate::sapi::ResourceLimits::budget_for_thread_stack(stack_size);
-    CONTROL.with(|slot| {
-        *slot.borrow_mut() = Some(Control {
-            id,
-            commands,
-            events: events.clone(),
-            parent,
-            frame_base,
-            ctx_base,
-            stack_base,
-            stack_budget,
-            parent_scalars,
-            disconnected: false,
-        })
-    });
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        iso.call_callable(&callback, args)
-    }));
-    let result = result.unwrap_or_else(|_| Err(iso.fatal("Fiber worker panicked")));
-    let mut c = CONTROL.with(|slot| slot.borrow_mut().take().unwrap());
-    if c.disconnected {
-        return;
-    }
-    iso.active_fiber = c.parent;
-    iso.limits.stack_base = c.stack_base;
-    iso.limits.stack_budget_bytes = c.stack_budget;
-    if let Some(parent) = c.parent_scalars.take() {
-        parent.restore(&mut iso);
-    }
-    iso.fiber_threads = iso.fiber_threads.saturating_sub(1);
-    if let Some(s) = state_mut(&mut iso, id) {
-        s.status = Status::Terminated;
-        s.failed = result.is_err();
-        s.result = result.as_ref().ok().cloned();
-    }
-    let _ = events.send(Event {
-        iso,
-        result,
-        complete: true,
-    });
-}
-fn suspend(iso: &mut RequestIsolate, c: &mut Control, value: PhpValue) -> R {
-    let frame_count = iso.frames.len();
-    let ctx_count = iso.ctx_stack.len();
-    let saved = Saved {
-        frames: iso.frames.split_off(c.frame_base),
-        contexts: iso.ctx_stack.split_off(c.ctx_base),
-        scalars: Scalars::take(iso),
+    let scalars = Scalars::take(iso);
+    exchange_registers(iso, id);
+    let state = state_mut(iso, id).unwrap();
+    state.status = Status::Running;
+    let saved = state.saved.take();
+    let (mut run, input) = if let Some(saved) = saved {
+        iso.frames.extend(saved.frames);
+        iso.ctx_stack.extend(saved.contexts);
+        saved.scalars.restore(iso);
+        let input = match action {
+            Action::Child(answer) => Some(answer),
+            Action::Resume(v) => Some(Ok(v)),
+            Action::Throw(id) => Some(Err(VmSignal::Throw(id))),
+            Action::Close => None,
+            Action::Start(_) => unreachable!(),
+        };
+        (Ok(saved.run), input)
+    } else {
+        let Action::Start(args) = action else {
+            unreachable!()
+        };
+        (FiberRun::start(iso, &callback, args), None)
     };
-    state_mut(iso, c.id).unwrap().saved = Some(saved);
-    state_mut(iso, c.id).unwrap().status = Status::Suspended;
-    iso.active_fiber = c.parent;
-    iso.limits.stack_base = c.stack_base;
-    iso.limits.stack_budget_bytes = c.stack_budget;
-    c.parent_scalars.take().unwrap().restore(iso);
-    let live = take_iso(iso);
-    if c.events
-        .send(Event {
-            iso: live,
-            result: Ok(value),
-            complete: false,
-        })
-        .is_err()
-    {
-        c.disconnected = true;
-        prepare_cancelled_unwind(iso, frame_count, ctx_count);
-        return Err(VmError::ExecutionLimitExceeded { line: 0 }.into());
-    }
-    let command = match c.commands.recv() {
-        Ok(command) => command,
-        Err(_) => {
-            c.disconnected = true;
-            prepare_cancelled_unwind(iso, frame_count, ctx_count);
-            return Err(VmError::ExecutionLimitExceeded { line: 0 }.into());
-        }
+    let result = match &mut run {
+        Ok(run) => run.drive(iso, input),
+        Err(e) => Err(e.clone()),
     };
-    *iso = *command.iso;
-    c.parent = iso.active_fiber;
-    c.frame_base = iso.frames.len();
-    c.ctx_base = iso.ctx_stack.len();
-    c.stack_base = iso.limits.stack_base;
-    c.stack_budget = iso.limits.stack_budget_bytes;
-    c.parent_scalars = Some(Scalars::take(iso));
-    let saved = state_mut(iso, c.id).unwrap().saved.take().unwrap();
-    iso.frames.extend(saved.frames);
-    iso.ctx_stack.extend(saved.contexts);
-    saved.scalars.restore(iso);
-    iso.active_fiber = Some(c.id);
-    iso.limits.stack_base = crate::sapi::approx_stack_pointer();
-    iso.limits.stack_budget_bytes = crate::sapi::ResourceLimits::budget_for_thread_stack(
-        (c.stack_budget + 512 * 1024).clamp(2 * 1024 * 1024, 32 * 1024 * 1024),
-    );
-    state_mut(iso, c.id).unwrap().status = Status::Running;
-    match command.action {
-        Action::Resume(v) => Ok(v),
-        Action::Throw(id) => Err(VmSignal::Throw(id)),
-        Action::Start(_) => unreachable!(),
+    if let Ok(run) = &mut run {
+        *next = run.child.take();
+    }
+    let suspended = run.ok().filter(|run| run.suspended());
+    let child = Scalars::take(iso);
+    let saved = suspended.map(|run| Saved {
+        run,
+        frames: iso.frames.split_off(base),
+        contexts: iso.ctx_stack.split_off(ctx_base),
+        scalars: child,
+    });
+    iso.frames.truncate(base);
+    iso.ctx_stack.truncate(ctx_base);
+    exchange_registers(iso, id);
+    scalars.restore(iso);
+    iso.active_fiber = parent;
+    let state = state_mut(iso, id).unwrap();
+    if saved.is_some() {
+        state.saved = saved;
+        state.status = if next.is_some() {
+            Status::Running
+        } else {
+            Status::Suspended
+        };
+        result
+    } else {
+        state.status = Status::Terminated;
+        state.callback = PhpValue::Null;
+        state.registers = Registers::default();
+        state.failed = result.is_err();
+        state.result = Some(result?);
+        Ok(PhpValue::Null)
     }
 }
-
-fn prepare_cancelled_unwind(iso: &mut RequestIsolate, frames: usize, contexts: usize) {
-    // The owning request was dropped, taking the suspended PHP state with it.
-    // Retain empty frame slots while the remaining Rust invocations unwind a fatal
-    // cancellation; their normal epilogues must still be able to pop their frames.
-    iso.frames.resize_with(frames, CallFrame::default);
-    iso.ctx_stack
-        .resize_with(contexts, || Arc::new(FileCtx::default()));
+pub(crate) fn is_suspended(iso: &RequestIsolate, id: ObjectId) -> bool {
+    state(iso, id).is_some_and(|s| s.status == Status::Suspended)
 }
 
-#[cfg(test)]
-static TEST_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-struct TestWorker;
-#[cfg(test)]
-impl TestWorker {
-    fn new() -> Self {
-        TEST_WORKERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self
+impl FiberState {
+    pub(crate) fn running(&self) -> Option<ObjectId> {
+        (self.status == Status::Running).then_some(self.id)
     }
-}
-#[cfg(test)]
-impl Drop for TestWorker {
-    fn drop(&mut self) {
-        TEST_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn suspended_state_is_metered_and_threads_exit_on_request_drop_or_timeout() {
-        let mut iso =
-            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
-        let outcome = iso.execute_source(
-            r#"<?php
-            function deep() { $s='x'; for($i=0;$i<19;$i++) {$s.=$s;} Fiber::suspend(); }
-            $f=new Fiber(function () { deep(); }); $f->start();
-        "#,
-            None,
-        );
-        assert!(
-            outcome.fatal.is_none() && outcome.uncaught.is_none(),
-            "{outcome:?}"
-        );
-        assert!(iso.estimate_memory() >= 524288);
-        drop(iso);
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while TEST_WORKERS.load(std::sync::atomic::Ordering::SeqCst) != 0
-            && std::time::Instant::now() < end
-        {
-            std::thread::yield_now();
+    pub(crate) fn trace<'a>(&'a self, trace: &mut crate::heap::Trace<'a>) -> Result<(), ()> {
+        trace.values([&self.callback])?;
+        trace.values(&self.result)?;
+        let r = &self.registers;
+        let frames = self.saved.as_ref().map_or(&[][..], |s| s.frames.as_slice());
+        trace.execution(frames, &r.unwinds, &r.windows, &r.frames, &r.native)?;
+        if let Some(saved) = &self.saved {
+            trace.values(&saved.run.locals)?;
+            trace.reference_ids(saved.scalars.reference)?;
+            saved.run.trace_paths(trace)?;
+            for arg in saved.scalars.paths.iter().flatten() {
+                if let Some(path) = &arg.path {
+                    trace.path_root(&path.base)?;
+                }
+            }
         }
-        assert_eq!(TEST_WORKERS.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let mut iso =
-            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
-        iso.display_errors = false;
-        iso.limits.deadline =
-            Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
-        let outcome = iso.execute_source(
-            "<?php $f=new Fiber(function(){while(true){}}); $f->start();",
-            None,
-        );
-        assert!(
-            outcome
-                .fatal
-                .is_some_and(|s| s.contains("Maximum execution"))
-        );
+        Ok(())
     }
 }

@@ -115,15 +115,16 @@ def service(role, binary, root, cgroup):
     while http == port:
         http = free_port()
     if role == "phc":
-        supervision = f"supervised_cgroup = {json.dumps(str(cgroup))}" if cgroup else ""
-        (root / "phc.toml").write_text(f'''[server]
+        supervision = f"backend = 'supervised'\n[supervision]\ncgroup = {json.dumps(str(cgroup))}" if cgroup else ""
+        (root / "phc.toml").write_text(f'''[http]
 document_root="public"
 listen="127.0.0.1:{http}"
 fastcgi_listen="127.0.0.1:{port}"
 front_controller="index.php"
+[runtime]
 workers=1
 {supervision}
-[session]
+[php.session]
 save_path="sessions"
 [sandbox]
 allow_file_databases=true

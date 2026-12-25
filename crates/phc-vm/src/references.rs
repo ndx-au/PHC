@@ -80,7 +80,7 @@ impl RequestIsolate {
         }
         let needs_walk = array
             .iter()
-            .any(|(k, v)| array.reference(k).is_some() || matches!(v, PhpValue::Array(_)));
+            .any(|(k, v)| array.reference(&k).is_some() || matches!(v, PhpValue::Array(_)));
         if !needs_walk {
             return value.clone();
         }
@@ -107,7 +107,7 @@ impl RequestIsolate {
             let mut result = Arc::clone(array);
             let mut changed = false;
             for (key, v) in array.iter() {
-                let updated = if let Some(id) = array.reference(key) {
+                let updated = if let Some(id) = array.reference(&key) {
                     if !seen_refs.insert(id) {
                         continue;
                     }
@@ -126,13 +126,13 @@ impl RequestIsolate {
                 if let Some(updated) = updated {
                     let unchanged = match (v, &updated) {
                         (PhpValue::Array(a), PhpValue::Array(b)) => Arc::ptr_eq(a, b),
-                        (PhpValue::String(a), PhpValue::String(b)) => Arc::ptr_eq(a, b),
+                        (PhpValue::String(a), PhpValue::String(b)) => a == b,
                         (PhpValue::Int(a), PhpValue::Int(b)) => a == b,
                         (PhpValue::Null, PhpValue::Null) => true,
                         _ => false,
                     };
                     if !unchanged {
-                        Arc::make_mut(&mut result).insert(key.clone(), updated);
+                        Arc::make_mut(&mut result).insert(key, updated);
                         changed = true;
                     }
                 }
@@ -184,7 +184,7 @@ impl RequestIsolate {
                 }
             }
             LBase::StaticProp(owner, prop) => self.static_value(owner, prop)?.clone(),
-            LBase::Prop(id, prop) => self.arena.get(*id)?.properties.get(prop)?.clone(),
+            LBase::Prop(id, prop) => self.arena.get(*id)?.value(prop)?.clone(),
         };
         for dim in &path.dims {
             let key = dim.as_ref()?;
@@ -224,11 +224,11 @@ impl RequestIsolate {
                         _ => None,
                     })
             }
-            LBase::Prop(id, name) => self.property_refs.get(&(*id, name.clone())).copied(),
-            LBase::StaticProp(class, name) => self
-                .static_refs
-                .get(&(class.clone(), name.clone()))
-                .copied(),
+            LBase::Prop(id, name) => self.arena.get(*id)?.reference(name),
+            LBase::StaticProp(class, name) => match self.static_slot(class, name)? {
+                VarSlot::Ref(id) => Some(*id),
+                _ => None,
+            },
         }
     }
 
@@ -264,7 +264,7 @@ impl RequestIsolate {
                             _ => None,
                         })
                 }
-                LBase::Prop(id, name) => self.arena.get(*id).and_then(|o| o.properties.get(name)),
+                LBase::Prop(id, name) => self.arena.get(*id).and_then(|o| o.value(name)),
                 LBase::StaticProp(class, name) => self.static_value(class, name),
                 LBase::Reference(id) => self.refs.get(*id),
             }
@@ -399,12 +399,13 @@ impl RequestIsolate {
                     return Err(self.throw_error("Error", "Cannot rebind an internal reference"));
                 }
                 LBase::Prop(object, name) => {
-                    self.property_refs.insert((*object, name.clone()), id);
-                    self.mirror_property_reference(id);
+                    if let Some(o) = self.arena.get_mut(*object) {
+                        o.put_slot(name.clone(), VarSlot::Ref(id));
+                    }
                 }
                 LBase::StaticProp(class, name) => {
-                    self.static_refs.insert((class.clone(), name.clone()), id);
-                    self.mirror_property_reference(id);
+                    self.static_slots_mut(class)
+                        .insert(name.clone(), VarSlot::Ref(id));
                 }
             }
             return Ok(());
@@ -426,33 +427,16 @@ impl RequestIsolate {
             return Err(self.throw_error("Error", "Reference target must be an array slot"));
         };
         let array = Arc::make_mut(array);
-        let key = last
-            .clone()
-            .unwrap_or_else(|| ArrayKey::Int(array.next_integer_key()));
+        let key = match last {
+            Some(k) => k.clone(),
+            None => match array.append_key() {
+                Ok(k) => k,
+                Err(message) => return Err(self.throw_error("Error", message)),
+            },
+        };
         array.insert(key.clone(), snapshot);
         array.bind_reference(key, id);
         self.has_container_refs = true;
         Ok(())
-    }
-
-    pub(crate) fn mirror_property_reference(&mut self, id: RefId) {
-        let Some(value) = self.refs.get(id).cloned() else {
-            return;
-        };
-        for ((object, name), rid) in &self.property_refs {
-            if *rid == id
-                && let Some(o) = self.arena.get_mut(*object)
-            {
-                o.properties.insert(name.clone(), value.clone());
-            }
-        }
-        for ((class, name), rid) in &self.static_refs {
-            if *rid == id {
-                self.static_props
-                    .entry(class.clone())
-                    .or_default()
-                    .insert(name.clone(), value.clone());
-            }
-        }
     }
 }

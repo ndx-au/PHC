@@ -175,7 +175,7 @@ pub(super) fn create_function(
                 PhpValue::Int(i) => Value::Integer(i),
                 PhpValue::Bool(b) => Value::Integer(i64::from(b)),
                 PhpValue::Float(f) => Value::Real(f),
-                PhpValue::String(s) => match String::from_utf8(php_bytes(&s).into_owned()) {
+                PhpValue::String(s) => match String::from_utf8(s.into_bytes()) {
                     Ok(text) => Value::Text(text),
                     Err(e) => Value::Blob(e.into_bytes()),
                 },

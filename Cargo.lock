@@ -2727,7 +2727,6 @@ dependencies = [
  "tzdb_data",
  "ureq",
  "url",
- "urlencoding",
  "webpki-roots 0.26.11",
  "x509-parser",
  "xee-interpreter",
@@ -2742,7 +2741,9 @@ dependencies = [
 name = "phc-server"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "bytes",
+ "crossbeam-queue",
  "futures-util",
  "hex",
  "http-body-util",
@@ -2791,6 +2792,7 @@ dependencies = [
 name = "phc-vm"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "cap-std",
  "indexmap",
  "phc-syntax",

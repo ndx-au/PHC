@@ -220,7 +220,12 @@ pub fn register(reg: &mut ExtensionRegistry) {
         |iso, this, _| Ok(iso.get_prop(this.unwrap(), "line")),
     );
     fo.add_native_method("next", fileobj_fgets);
-    fo.add_native_method("flock", |_, _, _| Ok(PhpValue::Bool(true)));
+    fo.add_native_method("flock", |iso, this, ctx| {
+        let (ok, blocked) =
+            crate::fs::lock_stream(iso, fileobj_handle(iso, this), ctx.arg_or_null(0).to_int());
+        ctx.set_out_arg(1, PhpValue::Int(i64::from(blocked)));
+        Ok(PhpValue::Bool(ok))
+    });
     reg.register_class(fo);
 
     let mut fs = ClassDef::new("FilesystemIterator")
@@ -1406,14 +1411,14 @@ fn dir_construct(
     entries.sort();
     let rid = iso.resources.insert(DirWalk { entries, pos: 0 });
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     dir_sync_current(iso, id);
     Ok(PhpValue::Null)
 }
 
 fn walk_mut(iso: &mut RequestIsolate, id: ObjectId) -> Option<&mut DirWalk> {
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast_mut::<DirWalk>(rid)
 }
 
@@ -1543,7 +1548,7 @@ impl PhpResource for FlatWalk {
     }
 }
 fn flat_mut(iso: &mut RequestIsolate, id: ObjectId) -> Option<&mut FlatWalk> {
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast_mut::<FlatWalk>(rid)
 }
 fn rii_construct(
@@ -1577,7 +1582,10 @@ fn rii_construct(
         stack: Vec::new(),
         ready: false,
     });
-    iso.arena.get_mut(id).unwrap().native_resource = Some(rid);
+    iso.arena
+        .get_mut(id)
+        .unwrap()
+        .set_native_resource(Some(rid));
     rii_rewind(iso, this, ctx)
 }
 // Keep the actual iterator chain alive and positioned. Eager flattening loses
@@ -1739,11 +1747,9 @@ fn array_iterator_storage(iso: &RequestIsolate, id: ObjectId) -> PhpValue {
     let value = iso.get_prop(id, "storage");
     if let PhpValue::Object(object) = value {
         let mut array = PhpArray::new();
-        if let Some(object) = iso.arena.get(object) {
-            for (key, value) in &object.properties {
-                if !key.starts_with('\0') {
-                    array.insert(key.as_str(), value.clone());
-                }
+        for (key, value) in iso.iter_properties(object) {
+            if !key.starts_with('\0') {
+                array.insert(key.as_str(), value);
             }
         }
         PhpValue::from_array(array)
@@ -1892,7 +1898,7 @@ fn spl_object_attach(
         _ => PhpArray::new(),
     };
     let key = if let Some(index) = spl_index(&PhpValue::from_array(arr.clone()), &obj) {
-        arr.keys().nth(index).cloned().expect("stored index")
+        arr.keys().nth(index).expect("stored index")
     } else {
         let key = ArrayKey::Int(arr.next_integer_key());
         arr.push(obj);
@@ -1922,7 +1928,7 @@ fn spl_object_detach(
         _ => return Ok(PhpValue::Null),
     };
     if let Some(i) = spl_index(&PhpValue::from_array(arr.clone()), &obj) {
-        let keys: Vec<_> = arr.keys().cloned().collect();
+        let keys: Vec<_> = arr.keys().collect();
         if let Some(k) = keys.get(i) {
             arr.remove(k);
             if let PhpValue::Array(data) = iso.get_prop(id, "info") {
@@ -1955,7 +1961,6 @@ fn attach_heap_methods(def: &mut ClassDef, with_priority: bool) {
     def.add_native_method("current", heap_current);
     def.add_native_method("key", heap_key);
     def.add_native_method("next", heap_next);
-    def.add_native_method("recoverFromCorruption", |_, _, _| Ok(PhpValue::Bool(true)));
 }
 
 fn heap_kind_for(class: &str) -> HeapKind {
@@ -1985,14 +1990,14 @@ fn heap_construct(
         iter_key: 0,
     });
     if let Some(o) = iso.arena.get_mut(id) {
-        o.native_resource = Some(rid);
+        o.set_native_resource(Some(rid));
     }
     Ok(PhpValue::Null)
 }
 
 fn heap_of(iso: &mut RequestIsolate, this: Option<ObjectId>) -> Option<&mut HeapStore> {
     let id = this?;
-    let rid = iso.arena.get(id)?.native_resource?;
+    let rid = iso.arena.get(id)?.native_resource()?;
     iso.resources.get_downcast_mut::<HeapStore>(rid)
 }
 
@@ -2072,14 +2077,14 @@ fn heap_payload(
     let flags = iso
         .arena
         .get(id)
-        .and_then(|o| o.native_resource)
+        .and_then(|o| o.native_resource())
         .and_then(|rid| iso.resources.get_downcast::<HeapStore>(rid))
         .map(|h| h.flags)
         .unwrap_or(EXTR_DATA);
     let kind = iso
         .arena
         .get(id)
-        .and_then(|o| o.native_resource)
+        .and_then(|o| o.native_resource())
         .and_then(|rid| iso.resources.get_downcast::<HeapStore>(rid))
         .map(|h| h.kind)
         .unwrap_or(HeapKind::Max);

@@ -41,7 +41,7 @@ pub mod xsl;
 pub mod yaml;
 pub mod zlib;
 
-use phc_value::{PhpArray, PhpValue, php_bytes, string_from_bytes};
+use phc_value::{PhpArray, PhpValue};
 use phc_vm::{CallContext, ExtensionRegistry, RequestIsolate, VmSignal};
 use std::sync::Arc;
 
@@ -88,6 +88,7 @@ pub fn default_registry() -> ExtensionRegistry {
         ("str_replace", &[3][..]),
         ("str_ireplace", &[3][..]),
         ("parse_str", &[1][..]),
+        ("flock", &[2][..]),
         ("headers_sent", &[0, 1][..]),
         ("headers_sent_info", &[0, 1][..]),
         ("similar_text", &[2][..]),
@@ -155,13 +156,21 @@ pub(crate) fn arg_str(
 }
 
 /// Byte view of a string argument.
-pub(crate) fn arg_bytes(
+pub(crate) fn arg_bytes<'a>(
     iso: &mut RequestIsolate,
-    ctx: &CallContext,
+    ctx: &'a CallContext,
     i: usize,
-) -> Result<Vec<u8>, VmSignal> {
-    let s = arg_str(iso, ctx, i)?;
-    Ok(php_bytes(&s).into_owned())
+) -> Result<std::borrow::Cow<'a, [u8]>, VmSignal> {
+    use std::borrow::Cow;
+    match ctx.arg(i) {
+        None | Some(PhpValue::Null) => Ok(Cow::Borrowed(&[])),
+        Some(PhpValue::String(s)) => Ok(Cow::Borrowed(s.as_bytes())),
+        Some(PhpValue::Array(_)) => Err(iso.throw_error(
+            "TypeError",
+            &format!("Argument #{} must be of type string, array given", i + 1),
+        )),
+        Some(v) => Ok(Cow::Owned(iso.to_bytes_string(v)?.into_bytes())),
+    }
 }
 
 pub(crate) fn arg_int(ctx: &CallContext, i: usize, default: i64) -> i64 {
@@ -210,11 +219,11 @@ pub(crate) fn arg_array(
 }
 
 pub(crate) fn str_val(s: impl AsRef<str>) -> PhpValue {
-    PhpValue::from_string(s)
+    PhpValue::from_string(s.as_ref())
 }
 
 pub(crate) fn bytes_val(b: &[u8]) -> PhpValue {
-    PhpValue::from_string(string_from_bytes(b))
+    PhpValue::from_string(b)
 }
 
 pub(crate) fn arr_val(a: PhpArray) -> PhpValue {
@@ -227,3 +236,34 @@ pub(crate) fn value_error(iso: &mut RequestIsolate, msg: &str) -> VmSignal {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod byte_tests {
+    use super::*;
+    #[test]
+    fn string_arguments_borrow_the_original_storage() {
+        let mut iso = RequestIsolate::new(
+            std::sync::Arc::new(default_registry()),
+            phc_vm::ScriptCache::new(),
+        );
+        let ctx = CallContext::new(
+            vec![
+                PhpValue::from_string([255, 0]),
+                PhpValue::from_string([128; 32]),
+                PhpValue::Int(42),
+            ],
+            false,
+            1,
+        );
+        for i in 0..2 {
+            let Some(PhpValue::String(s)) = ctx.arg(i) else {
+                panic!()
+            };
+            let Ok(std::borrow::Cow::Borrowed(bytes)) = arg_bytes(&mut iso, &ctx, i) else {
+                panic!()
+            };
+            assert!(std::ptr::eq(bytes, s.as_bytes()));
+        }
+        assert!(matches!(arg_bytes(&mut iso,&ctx,2),Ok(std::borrow::Cow::Owned(v)) if v==b"42"));
+    }
+}

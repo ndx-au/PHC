@@ -222,7 +222,7 @@ fn ndx_cli_has_no_authority() {
 fn http_disabled_listener_errors() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("phc.toml");
-    std::fs::write(&file, "[server]\nhttp_enabled=false").unwrap();
+    std::fs::write(&file, "[http]\nenabled=false").unwrap();
     for (args, message) in [
         (vec![], "all listeners disabled"),
         (vec!["--listen", "127.0.0.1:0"], "--listen conflicts"),
@@ -235,5 +235,30 @@ fn http_disabled_listener_errors() {
             .unwrap();
         assert_eq!(output.status.code(), Some(78));
         assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+}
+
+#[test]
+fn config_diagnostics_and_effective_cli_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("phc.toml");
+    std::fs::write(&file, "[runtime]\nworkers=2\n[http]\nmax_in_flight=2\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_phc"))
+        .args(["check", "--config"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["capacity"]["workers"], 2);
+    assert_eq!(result["supervision"]["enforcement"], "none");
+    for workers in ["0", "3"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_phc"))
+            .args(["serve", "--config"])
+            .arg(&file)
+            .args(["--workers", workers])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(78));
     }
 }

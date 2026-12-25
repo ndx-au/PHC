@@ -9,41 +9,62 @@ listener on loopback behind a TLS reverse proxy. Server mode is experimental; re
 A minimal configuration (paths are relative to this file):
 
 ```toml
-[server]
+[http]
 listen = "127.0.0.1:8080"
 document_root = "app/public"
 front_controller = "index.php"
-workers = 4
-queue = 32
 max_in_flight = 8
 max_connections = 64
 max_body_mb = 4
 max_upload_mb = 4
 max_static_mb = 2
-max_buffered_body_mb = 32
-request_timeout_secs = 15
+buffer_budget_mb = 32
 requests_per_second = 10
 request_burst = 20
 rate_limit_clients = 10000
 trusted_proxies = ["127.0.0.1", "::1"]
 ops_allow = ["127.0.0.1", "::1"]
 
+[runtime]
+backend = "threads"
+workers = 4
+queue = 32
+php_stack_mb = 4
+
+[code]
+validation = "checked"
+revalidate_ms = 0
+cache_mb = 128
+preload = []
+
+[supervision]
+memory_mb = 256
+
 [sandbox]
 allowed_roots = ["app"]
 allow_network = false
 allow_file_databases = false
 
-[session]
+[php.session]
 save_path = "state/sessions"
 cookie_secure = true
 cookie_httponly = true
 cookie_samesite = "Lax"
 
 [limits]
-memory_mb = 128
+request_timeout_secs = 15
+request_memory_mb = 128
 max_ticks = 200000000
 max_call_depth = 8192
 ```
+
+Validate with `phc check --config phc.toml`. Unknown keys and obsolete tables fail at startup.
+The four capacity fields accept positive integers or `"auto"` (default). Worker count
+is twice available parallelism clamped to 2–32. Queue size is four times the worker
+count with a minimum of 64. In-flight capacity is twice the worker count with a
+minimum of 16. Connections default to four times in-flight capacity with a minimum
+of 128. Explicit values must satisfy workers ≤ in-flight ≤ connections.
+Keep at least one HTTP, FastCGI or NDX ingress listener enabled.
 
 Create explicit session directories owned by the service user with mode 0700. The
 default session location is a stable per-document-root private directory beneath the
@@ -84,7 +105,7 @@ location / {
 location = /_phc/metrics { deny all; }
 ```
 
-For FastCGI enable `server.fastcgi_listen = "127.0.0.1:9000"`, then use an nginx
+For FastCGI enable `http.fastcgi_listen = "127.0.0.1:9000"`, then use an nginx
 location with `include fastcgi_params; fastcgi_pass 127.0.0.1:9000;` and explicitly
 set forwarded scheme/address parameters for the deployment. PHC routes from its own
 document root and ignores externally supplied SCRIPT_FILENAME. Restrict FastCGI
@@ -97,20 +118,44 @@ at the outer trust boundary, not accepted verbatim from clients.
 
 ## Lifecycle and observability
 
+[Supervision guarantees and per-slot IPC metric definitions](decisions/p33-config-ipc-capabilities.md)
+explain the memory gauge and timing counters for each backend.
+
 `/_phc/health` exposes public liveness JSON and busy/queued counts. It does not
 reserve PHP capacity or validate external dependencies.
 `/_phc/metrics` reports request/status and
 duration histograms, PHP failures/panics, queue/thread utilization, cache entries,
 idle PostgreSQL connections, concurrency and rate rejections, body/queue/execution
 stage totals and counts, timeouts/cancellations, and session-write/PG-reset failures.
-Set `server.request_log = true` for JSON request-completion records (request ID,
+
+`phc_script_compiles_total` counts parse attempts including dynamic source.
+`phc_script_compilations_total` counts successfully built and verified file units.
+`phc_function_compile_attempts_total` includes methods and closure bodies.
+A warm file hit should add zero unit builds and zero callable compilations.
+`phc_script_cache_retained_bytes` estimates retained syntax, source, declarations,
+constant pools and code. It excludes allocator overhead and runtime class links.
+`phc_script_cache_total` separates hits, misses and capacity evictions.
+`phc_sandbox_fs_ops_total` counts sandbox open and metadata operations, including
+descriptor checks during script loading. `phc_lock_wait_seconds_total` measures time
+loading script cache snapshots and acquiring sandbox root locks. These counters span the process and
+include deltas from supervised workers when their result frames arrive.
+With outbound NDX configured, `phc_ndx_stage_seconds` records connect and handshake,
+identity exchange, call through response body receipt, and decode as separate histograms.
+Interrupted stages include time until cancellation.
+
+For a native CPU baseline, compile `scripts/bench-cpu-control.rs` with
+`rustc -O --edition 2024` and run the binary with the same CPU affinity as the server.
+Pass thread counts as positional arguments, for example `2 4 8 16`.
+Compare iterations per second per thread at each width.
+
+Set `http.request_log = true` for JSON request-completion records (request ID,
 status and elapsed time). Early admission rejections are represented by counters. Metrics have no URL,
 session, user or database labels. Request IDs are generated unless a trusted proxy
 supplies a bounded valid ID. PHP errors go to stderr with the request ID; avoid logging
 request bodies, DSNs and cookies in surrounding infrastructure.
 
 SIGTERM/SIGINT stops new admissions. HTTP, FastCGI and the PHP pool share a single
-`[server]` shutdown budget, `shutdown_grace_secs` (default 5, range 1–1800).
+`[http]` shutdown budget, `shutdown_grace_secs` (default 5, range 1–1800).
 Accepted work can finish within that budget. An unexpected listener exit initiates
 the same drain. Listener failures, failed worker joins and expired drains cause a
 nonzero process exit. At expiry the server signals cancellation. Native work may
@@ -124,10 +169,10 @@ The script supervises disposable HTTP and FastCGI requests across a restart.
 Run `cargo test -p phc-server --lib server_lifecycle -- --nocapture` for the same
 checks with a test-only unexpected listener completion and failed PHP thread join.
 
-Worker mode bootstraps once on a dedicated PHP thread. Only declarations, supported
-constants and named autoloaders may cross requests. Bootstrap globals, mutable function
-statics, request closures and arena objects are rejected. Restart the service after
-changing preload/bootstrap code; do not expect hot reload of the warm snapshot.
+Use `[code] preload` for ordered PHP files compiled at boot and executed in
+each request. With `validation = "immutable"`, restart the service or call
+`Engine::reload_generation()` to replace the verified application. Budget
+for both generations while requests finish.
 
 Use `scripts/benchmark.py --help` for a small reproducible baseline. It is not a
 capacity forecast. Profile representative real applications before proposing bytecode,
@@ -137,18 +182,17 @@ Drupal `perf` profile deferred bytecode; see
 
 ## Supervised worker pilot on Linux
 
-For a single trusted app, set `server.supervised_cgroup` to an absolute
-delegated cgroup v2 parent. `server.workers` sets the number of independent
-workers, and `server.supervised_memory_mb` sets the budget for each worker
+For a single trusted app, set `runtime.backend = "supervised"` and `supervision.cgroup` to an absolute
+delegated cgroup v2 parent. `runtime.workers` sets the number of independent
+workers, and `supervision.memory_mb` sets the budget for each worker
 process (default 256 MiB).
 Set the delegated parent's `cgroup.subtree_control` to include `memory` and
 run the frontend in a separate leaf. Use a service manager that cleans up the
 whole service cgroup on exit. PHC creates a sibling leaf for each worker
-and fails startup if it cannot configure or boot the pool. The existing `mode`
-setting still controls whether the worker runs a bootstrap.
+and fails startup if it cannot configure or boot the pool.
 
 The worker budget covers PHP, caches, native state, and IPC buffers. Use
-`limits.memory_mb` for the PHP-visible budget, and allow additional headroom
+`limits.request_memory_mb` for the PHP-visible budget, and allow additional headroom
 in the worker budget. Swap is disabled in the worker leaf. Limit the overall
 service separately, including the frontend and non-PHP work. Keep the
 delegated cgroup paths outside the application's sandbox roots. The pilot
@@ -164,8 +208,8 @@ database commit or file write can already be visible when the client receives
 an error. Frontend metrics cover admission and queue usage. The protected scrape
 also reports each worker slot's cgroup memory use, peak, configured limit,
 OOM kill count, population, and successful replacement count. Slot labels
-remain stable when a worker is replaced. Child-local cache and database
-pool metrics are unavailable in this pilot.
+remain stable when a worker is replaced. Child-local cache occupancy and database
+pool gauges are unavailable in this pilot.
 
 Run the disposable HTTP timeout, FastCGI routing, and kernel OOM test from the repository root.
 

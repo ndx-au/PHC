@@ -157,16 +157,16 @@ impl RequestIsolate {
                 self.warn(msg)?;
                 v.clone()
             }
-            PhpValue::String(s) => match parse_numeric_prefix(s) {
+            PhpValue::String(s) => match parse_numeric_prefix(&s.to_utf8_lossy()) {
                 Some((n, true)) => self.increment_value(&n.to_value(), inc)?,
                 _ if inc => {
-                    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    if s.is_empty() || !s.as_bytes().iter().all(|b| b.is_ascii_alphanumeric()) {
                         self.deprecated("Increment on non-alphanumeric string is deprecated")?;
                     }
                     PhpValue::from_string(if s.is_empty() {
                         "1".into()
                     } else {
-                        crate::expr::perl_increment(s)
+                        crate::expr::perl_increment(&s.to_utf8_lossy())
                     })
                 }
                 _ if s.is_empty() => {
@@ -199,7 +199,7 @@ impl RequestIsolate {
             PhpValue::Bool(b) => Ok(Num::Int(i64::from(*b))),
             PhpValue::Int(i) => Ok(Num::Int(*i)),
             PhpValue::Float(f) => Ok(Num::Float(*f)),
-            PhpValue::String(s) => match parse_numeric_prefix(s) {
+            PhpValue::String(s) => match parse_numeric_prefix(&s.to_utf8_lossy()) {
                 Some((n, true)) => Ok(n),
                 Some((n, false)) => {
                     self.warn("A non-numeric value encountered")?;
@@ -237,8 +237,8 @@ impl RequestIsolate {
         {
             let mut out: PhpArray = (**x).clone();
             for (k, v) in y.iter() {
-                if !out.contains_key(k) {
-                    out.insert(k.clone(), v.clone());
+                if !out.contains_key(&k) {
+                    out.insert(k, v.clone());
                 }
             }
             return Ok(PhpValue::Array(Arc::new(out)));
@@ -272,7 +272,7 @@ impl RequestIsolate {
                     return Err(self.throw_error("DivisionByZeroError", "Division by zero"));
                 }
                 match (x, y) {
-                    (Num::Int(i), Num::Int(j)) if j != 0 && i % j == 0 => i
+                    (Num::Int(i), Num::Int(j)) if i.checked_rem(j) == Some(0) => i
                         .checked_div(j)
                         .map(Num::Int)
                         .unwrap_or(Num::Float(i as f64 / j as f64)),
@@ -340,11 +340,10 @@ impl RequestIsolate {
                 match (self.arena.get(*x), self.arena.get(*y)) {
                     (Some(ox), Some(oy)) => {
                         ox.class_name == oy.class_name
-                            && ox.properties.len() == oy.properties.len()
-                            && ox.properties.iter().all(|(k, v)| {
-                                oy.properties
-                                    .get(k)
-                                    .is_some_and(|w| self.loose_equals(v, w))
+                            && ox.property_count() == oy.property_count()
+                            && self.iter_properties(*x).all(|(k, v)| {
+                                oy.has_property(k)
+                                    && self.loose_equals(&v, &self.stored_property_value(*y, k))
                             })
                     }
                     _ => false,
@@ -353,7 +352,7 @@ impl RequestIsolate {
             (PhpValue::Array(x), PhpValue::Array(y)) => {
                 x.len() == y.len()
                     && x.iter()
-                        .all(|(k, v)| y.get(k).is_some_and(|w| self.loose_equals(v, w)))
+                        .all(|(k, v)| y.get(&k).is_some_and(|w| self.loose_equals(v, w)))
             }
             _ => a.loose_eq(b),
         }
@@ -365,13 +364,16 @@ impl RequestIsolate {
         }
         match (a, b) {
             (PhpValue::String(x), PhpValue::String(y)) => {
-                match (parse_numeric_prefix(x), parse_numeric_prefix(y)) {
+                match (
+                    x.as_str().and_then(parse_numeric_prefix),
+                    y.as_str().and_then(parse_numeric_prefix),
+                ) {
                     (Some((nx, true)), Some((ny, true))) => nx.compare(ny),
                     _ => x.as_bytes().cmp(y.as_bytes()),
                 }
             }
             (PhpValue::String(s), PhpValue::Int(_) | PhpValue::Float(_)) => {
-                match parse_numeric_prefix(s) {
+                match parse_numeric_prefix(&s.to_utf8_lossy()) {
                     Some((n, true)) => n.compare(match b {
                         PhpValue::Int(i) => Num::Int(*i),
                         _ => Num::Float(b.to_float()),
@@ -380,7 +382,7 @@ impl RequestIsolate {
                 }
             }
             (PhpValue::Int(_) | PhpValue::Float(_), PhpValue::String(s)) => {
-                match parse_numeric_prefix(s) {
+                match parse_numeric_prefix(&s.to_utf8_lossy()) {
                     Some((n, true)) => (match a {
                         PhpValue::Int(i) => Num::Int(*i),
                         _ => Num::Float(a.to_float()),
@@ -394,7 +396,7 @@ impl RequestIsolate {
                     return x.len().cmp(&y.len());
                 }
                 for (k, v) in x.iter() {
-                    match y.get(k) {
+                    match y.get(&k) {
                         Some(w) => {
                             let c = self.compare_values(v, w);
                             if c != Ordering::Equal {
@@ -412,10 +414,11 @@ impl RequestIsolate {
                 }
                 match (self.arena.get(*x), self.arena.get(*y)) {
                     (Some(ox), Some(oy)) if x != y && ox.class_name == oy.class_name => {
-                        for (k, v) in &ox.properties {
-                            match oy.properties.get(k) {
-                                Some(w) => {
-                                    let c = self.compare_values(v, w);
+                        for (k, v) in self.iter_properties(*x) {
+                            match oy.slot(k) {
+                                Some(_) => {
+                                    let c =
+                                        self.compare_values(&v, &self.stored_property_value(*y, k));
                                     if c != Ordering::Equal {
                                         return c;
                                     }
@@ -437,7 +440,7 @@ impl RequestIsolate {
     /// instant regardless of class or time zone.
     fn instant_key(&self, id: phc_value::ObjectId) -> Option<(i64, i64)> {
         let o = self.arena.get(id)?;
-        match (o.properties.get("\0ts"), o.properties.get("\0us")) {
+        match (o.value("\0ts"), o.value("\0us")) {
             (Some(PhpValue::Int(ts)), Some(us)) => Some((*ts, us.to_int())),
             _ => None,
         }
@@ -461,6 +464,17 @@ fn num_to_int(n: Num) -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn division_handles_integer_overflow_and_zero() {
+        let mut iso =
+            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
+        let min = PhpValue::Int(i64::MIN);
+        assert_eq!(
+            iso.arith(BinaryOp::Div, &min, &PhpValue::Int(-1)).unwrap(),
+            PhpValue::Float(-(i64::MIN as f64))
+        );
+        assert!(iso.arith(BinaryOp::Div, &min, &PhpValue::Int(0)).is_err());
+    }
     #[test]
     fn numeric_prefix_parsing() {
         assert_eq!(parse_numeric_prefix("42"), Some((Num::Int(42), true)));

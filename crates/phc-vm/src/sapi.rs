@@ -10,6 +10,7 @@ pub struct OutputBufferStack {
     pub exhausted: bool,
     top_level: Vec<u8>,
     stack: Vec<Vec<u8>>,
+    buffered_capacity: usize,
 }
 
 impl Default for OutputBufferStack {
@@ -23,14 +24,14 @@ impl OutputBufferStack {
         Self {
             top_level: Vec::new(),
             stack: Vec::new(),
+            buffered_capacity: 0,
             limit: usize::MAX,
             exhausted: false,
         }
     }
 
     pub fn write_str(&mut self, s: &str) {
-        let bytes = phc_value::php_bytes(s);
-        self.write_bytes(&bytes);
+        self.write_bytes(s.as_bytes());
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) {
@@ -39,7 +40,9 @@ impl OutputBufferStack {
             return;
         }
         if let Some(active) = self.stack.last_mut() {
+            let old = active.capacity();
             active.extend_from_slice(bytes);
+            self.buffered_capacity += active.capacity() - old;
         } else {
             self.top_level.extend_from_slice(bytes);
         }
@@ -53,8 +56,10 @@ impl OutputBufferStack {
         self.stack.push(Vec::new());
     }
 
-    pub fn ob_get_contents(&self) -> Option<String> {
-        self.stack.last().map(|b| phc_value::string_from_bytes(b))
+    pub fn ob_get_contents(&self) -> Option<phc_value::PhpString> {
+        self.stack
+            .last()
+            .map(|b| phc_value::PhpString::from_bytes(b))
     }
 
     pub fn ob_get_length(&self) -> Option<usize> {
@@ -70,16 +75,21 @@ impl OutputBufferStack {
         }
     }
 
+    fn pop_buffer(&mut self) -> Option<Vec<u8>> {
+        let buf = self.stack.pop()?;
+        self.buffered_capacity -= buf.capacity();
+        Some(buf)
+    }
     pub fn ob_end_clean(&mut self) -> bool {
-        self.stack.pop().is_some()
+        self.pop_buffer().is_some()
     }
 
-    pub fn ob_get_clean(&mut self) -> Option<String> {
-        self.stack.pop().map(|b| phc_value::string_from_bytes(&b))
+    pub fn ob_get_clean(&mut self) -> Option<phc_value::PhpString> {
+        self.pop_buffer().map(phc_value::PhpString::from_vec)
     }
 
     pub fn ob_end_flush(&mut self) -> bool {
-        if let Some(buf) = self.stack.pop() {
+        if let Some(buf) = self.pop_buffer() {
             self.write_bytes(&buf);
             true
         } else {
@@ -89,9 +99,7 @@ impl OutputBufferStack {
 
     /// Bytes buffered across all levels (the response body is held until the request ends).
     pub fn total_len(&self) -> usize {
-        self.top_level.capacity()
-            + self.stack.iter().map(Vec::capacity).sum::<usize>()
-            + self.stack.capacity() * 24
+        self.top_level.capacity() + self.buffered_capacity + self.stack.capacity() * 24
     }
 
     pub fn set_limit(&mut self, limit: usize) {
@@ -104,7 +112,7 @@ impl OutputBufferStack {
 
     /// Flush the current buffer into its parent without destroying the buffer.
     pub fn ob_flush(&mut self) -> bool {
-        let Some(active) = self.stack.pop() else {
+        let Some(active) = self.pop_buffer() else {
             return false;
         };
         self.write_bytes(&active);
@@ -247,9 +255,7 @@ impl Default for SessionState {
 
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
-    pub(crate) fs_roots: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, crate::filesystem::PinnedRoot>>,
-    >,
+    pub(crate) fs_roots: std::sync::OnceLock<std::sync::Arc<crate::filesystem::SandboxRoots>>,
     pub(crate) upload_reads:
         std::collections::HashMap<PathBuf, (std::sync::Arc<cap_std::fs::Dir>, std::ffi::OsString)>,
     pub allowed_roots: Vec<PathBuf>,

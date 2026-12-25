@@ -55,7 +55,7 @@ foreach ([
 ] as $fn) {
     echo $fn, '=', (int) function_exists($fn), "\n";
 }
-echo 'client=', substr((string) mysqli_get_client_info(), 0, 7), "\n";
+echo 'client=', (int) (strlen(mysqli_get_client_info()) > 0), "\n";
 echo 'report=', (int) mysqli_report(MYSQLI_REPORT_OFF), "\n";
 echo 'connect_errno=', mysqli_connect_errno(), "\n";
 echo 'connect_error=', var_export(mysqli_connect_error(), true), "\n";

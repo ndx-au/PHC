@@ -4,6 +4,7 @@
 import argparse
 import difflib
 import json
+import os
 import subprocess
 import sys
 
@@ -34,24 +35,25 @@ def matrix():
         yield f"loop {op}", f"for ($i=0; $i<2; $i+=1) {{ $v{op}; }}", 2
 
 
-def source(body, fallback):
-    # A by-reference parameter prevents optimization of both function and loop.
-    param = "&$v" if fallback else "$v"
+def source(body, by_ref):
+    # Keep the reference variant as an independent semantic control.
+    param = "&$v" if by_ref else "$v"
     src = PRELUDE + f"function probe({param}) {{ {body} return $v; }}\n"
     for value in INPUTS:
         src += f"echo 'input {value}', PHP_EOL; $arg = {value}; observe(probe($arg));\n"
     return src
 
 
-def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+def run(cmd, disabled=False):
+    env = dict(os.environ, PHC_DISABLE_SPECIALIZATION=str(int(disabled)))
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
 
 
-def compare(args, label, src, path, count):
+def compare(args, label, src, disabled, count):
     reference = run([args.php, "-r", src])
     if reference.returncode or reference.stderr or reference.stdout.count("input ") != len(INPUTS):
         raise RuntimeError(f"{label} failed on PHP 8.4: {reference}")
-    candidate = run([args.phc, "-r", src])
+    candidate = run([args.phc, "-r", src], disabled)
     if candidate.returncode != reference.returncode or candidate.stderr != reference.stderr:
         print(f"{label}: exit={candidate.returncode} stderr={candidate.stderr}", file=sys.stderr)
         return False
@@ -62,14 +64,15 @@ def compare(args, label, src, path, count):
         return False
     if args.values_only:
         return True
-    traced = run([args.phc, "run", "--operator-report", "-r", src])
+    traced = run([args.phc, "run", "--operator-report", "-r", src],
+                 disabled=disabled)
     expected = {"event": "operator_counts", "ast": 0, "bytecode": 0}
-    expected[path] = count * len(INPUTS)
+    expected["bytecode"] = count * len(INPUTS)
     if traced.returncode or traced.stdout != candidate.stdout or json.loads(traced.stderr) != expected:
         print(f"{label}: execution coverage failed, expected {expected}, got {traced.stderr}",
               file=sys.stderr)
         return False
-    print(f"{label}: {expected[path]} {path} updates")
+    print(f"{label}: {expected['bytecode']} register updates")
     return True
 
 
@@ -77,8 +80,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--php", default="php")
     parser.add_argument("--phc", default="target/debug/phc")
-    parser.add_argument("--force-fallback", action="store_true",
-                        help="Negative control. Expect a coverage failure on otherwise correct output.")
     parser.add_argument("--values-only", action="store_true",
                         help="Reproduce historical defects on binaries predating --operator-report.")
     args = parser.parse_args()
@@ -86,11 +87,12 @@ def main():
     if version.returncode or version.stdout != "8.4":
         parser.error("requires PHP 8.4")
     failures = 0
-    for path in ("bytecode", "ast"):
-        for label, body, count in matrix():
-            src = source(body, args.force_fallback or path == "ast")
-            if not compare(args, f"{path} {label}", src, path, count):
-                failures += 1
+    for disabled, mode in [(False, "specialized"), (True, "generic")]:
+        for ref in (False, True):
+            for label, body, count in matrix():
+                src = source(body, ref)
+                if not compare(args, f"{mode} ref={ref} {label}", src, disabled, count):
+                    failures += 1
     if failures:
         sys.exit(f"{failures} failed groups")
     print("Value checks only" if args.values_only else "Values, diagnostics and execution paths match")

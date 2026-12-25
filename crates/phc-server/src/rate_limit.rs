@@ -1,5 +1,5 @@
 //! Bounded, process-local per-client token buckets, shared by both transports.
-use crate::config::ServerSection;
+use crate::config::HttpSection;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -31,7 +31,7 @@ struct Bucket {
     updated: Instant,
 }
 impl RateLimiter {
-    pub fn new(cfg: &ServerSection) -> Self {
+    pub fn new(cfg: &HttpSection) -> Self {
         Self {
             rate: cfg.requests_per_second as f64,
             burst: cfg.request_burst as f64,
@@ -94,7 +94,7 @@ mod tests {
     use std::time::Duration;
     #[test]
     fn burst_refill_capacity_and_mapped_addresses() {
-        let limiter = RateLimiter::new(&ServerSection {
+        let limiter = RateLimiter::new(&HttpSection {
             requests_per_second: 2,
             request_burst: 2,
             rate_limit_clients: 1,
@@ -126,7 +126,7 @@ mod tests {
     }
     #[test]
     fn churn_never_resets_unpaid_buckets_or_grows_the_ring() {
-        let limiter = RateLimiter::new(&ServerSection {
+        let limiter = RateLimiter::new(&HttpSection {
             requests_per_second: 1,
             request_burst: 1,
             rate_limit_clients: 16,

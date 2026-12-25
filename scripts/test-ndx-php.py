@@ -96,15 +96,16 @@ def configure(root, group):
     (public / 'jobs/item').write_text('shadow')
     (public / 'index.php').write_text(BACKEND)
     sock = root / 'phc.sock'
-    text = f"""[server]
-http_enabled=false
-workers=4
-mode="worker"
+    text = f"""[http]
+enabled=false
 document_root="public"
 max_body_mb=1
 max_upload_mb=1
 max_static_mb=1
+[limits]
 request_timeout_secs=12
+[runtime]
+workers=4
 {group.config if group else ''}
 [sandbox]
 allow_network=false

@@ -6,6 +6,9 @@ pub mod app;
 pub mod config;
 pub mod engine;
 pub mod fastcgi;
+mod generation;
+mod guarantee;
+pub use guarantee::SupervisionGuarantee;
 pub mod http;
 #[cfg(feature = "ndx-ingress")]
 pub mod ingress;
@@ -53,22 +56,21 @@ pub async fn run(cfg: AppConfig) -> Result<(), String> {
     #[cfg(feature = "ndx-ingress")]
     let ingress = ingress::bind(&cfg)?;
     let app = App::new(cfg)?;
-    let listener = if app.cfg.server.http_enabled {
-        let listener = tokio::net::TcpListener::bind(&app.cfg.server.listen)
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"phc.runtime","supervision":app.cfg.guarantee(),"workers":app.pool.size()})
+    );
+    let listener = if app.cfg.http.enabled {
+        let listener = tokio::net::TcpListener::bind(&app.cfg.http.listen)
             .await
-            .map_err(|e| format!("cannot listen on {}: {e}", app.cfg.server.listen))?;
+            .map_err(|e| format!("cannot listen on {}: {e}", app.cfg.http.listen))?;
         eprintln!(
-            "phc: serving {} on http://{} ({} mode, {} PHP threads)",
-            app.cfg.server.document_root.display(),
+            "phc: serving {} on http://{} ({} PHP workers)",
+            app.cfg.http.document_root.display(),
             listener
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
-            if app.cfg.server.mode == config::ExecMode::Worker {
-                "worker"
-            } else {
-                "isolate"
-            },
             app.pool.size()
         );
         Some(listener)
@@ -80,7 +82,7 @@ pub async fn run(cfg: AppConfig) -> Result<(), String> {
         let _ = rx.wait_for(|v| *v).await;
     };
     let mut tasks = tokio::task::JoinSet::new();
-    if let Some(addr) = app.cfg.server.fastcgi_listen.clone() {
+    if let Some(addr) = app.cfg.http.fastcgi_listen.clone() {
         let fl = tokio::net::TcpListener::bind(&addr)
             .await
             .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
@@ -120,7 +122,7 @@ async fn supervise(
         Some(result) = tasks.join_next() => listener_result(result).and(Err("listener exited unexpectedly".into())),
         _ = shutdown_signal() => Ok(()),
     };
-    let grace = std::time::Duration::from_secs(app.cfg.server.shutdown_grace_secs);
+    let grace = std::time::Duration::from_secs(app.cfg.http.shutdown_grace_secs);
     app.begin_drain();
     eprintln!("phc: shutting down, draining requests");
     let drain = async {

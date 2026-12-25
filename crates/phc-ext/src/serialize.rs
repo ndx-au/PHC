@@ -2,7 +2,7 @@
 //! PHP session data remains readable.
 
 use crate::{NativeResult, arg_bytes, bytes_val};
-use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, RefId, php_bytes, string_from_bytes};
+use phc_value::{ArrayKey, ObjectId, PhpArray, PhpValue, RefId};
 use phc_vm::{CallContext, ClassDef, ExtensionRegistry, RequestIsolate, VmSignal};
 use std::sync::Arc;
 
@@ -24,10 +24,10 @@ fn float_repr(f: f64) -> String {
     }
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
-    let b = php_bytes(s);
+fn write_str(out: &mut Vec<u8>, s: &phc_value::PhpString) {
+    let b = s.as_bytes();
     out.extend_from_slice(format!("s:{}:\"", b.len()).as_bytes());
-    out.extend_from_slice(&b);
+    out.extend_from_slice(b);
     out.extend_from_slice(b"\";");
 }
 
@@ -99,7 +99,7 @@ pub fn serialize_into(
             out.extend_from_slice(format!("a:{}:{{", a.len()).as_bytes());
             st.depth += 1;
             for (k, item) in a.iter() {
-                let key_bytes = match k {
+                let key_bytes = match &k {
                     ArrayKey::Str(s) => s.len().saturating_add(32),
                     _ => 32,
                 };
@@ -107,8 +107,8 @@ pub fn serialize_into(
                     st.arrays_in_progress.remove(&ptr);
                     return Err(iso.fatal("serialize(): output budget exceeded"));
                 }
-                write_key(out, k);
-                if let Some(rid) = a.reference(k) {
+                write_key(out, &k);
+                if let Some(rid) = a.reference(&k) {
                     if let Some(&first) = st.array_refs.get(&rid) {
                         out.extend_from_slice(format!("R:{first};").as_bytes());
                         continue;
@@ -136,36 +136,34 @@ pub fn serialize_into(
                     iso.throw_error("Exception", "Serialization of 'Closure' is not allowed")
                 );
             }
-            let props: Vec<(ArrayKey, PhpValue)> = if iso
-                .find_method(&class_lower, "__serialize")
-                .is_some()
-            {
-                match iso.call_method(id, "__serialize", Vec::new())? {
-                    PhpValue::Array(a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    _ => {
-                        return Err(iso.throw_error(
-                            "TypeError",
-                            &format!("{class}::__serialize() must return an array"),
-                        ));
+            let props: Vec<(ArrayKey, PhpValue)> =
+                if iso.find_method(&class_lower, "__serialize").is_some() {
+                    match iso.call_method(id, "__serialize", Vec::new())? {
+                        PhpValue::Array(a) => a.iter().map(|(k, v)| (k, v.clone())).collect(),
+                        _ => {
+                            return Err(iso.throw_error(
+                                "TypeError",
+                                &format!("{class}::__serialize() must return an array"),
+                            ));
+                        }
                     }
-                }
-            } else if iso.find_method(&class_lower, "__sleep").is_some() {
-                let names = iso.call_method(id, "__sleep", Vec::new())?;
-                let mut list = Vec::new();
-                if let PhpValue::Array(n) = names {
-                    for name in n.values() {
-                        let key = name.to_php_string();
-                        let val = iso.get_prop(id, &key);
-                        list.push((ArrayKey::Str(key.as_str().into()), val));
+                } else if iso.find_method(&class_lower, "__sleep").is_some() {
+                    let names = iso.call_method(id, "__sleep", Vec::new())?;
+                    let mut list = Vec::new();
+                    if let PhpValue::Array(n) = names {
+                        for name in n.values() {
+                            let key = name.to_php_string();
+                            let val = iso.get_prop(id, &key);
+                            list.push((ArrayKey::Str(key.as_str().into()), val));
+                        }
                     }
-                }
-                list
-            } else {
-                iso.wire_object_properties(id)
-                    .into_iter()
-                    .map(|(key, value)| (ArrayKey::from(key), value))
-                    .collect()
-            };
+                    list
+                } else {
+                    iso.wire_object_properties(id)
+                        .into_iter()
+                        .map(|(key, value)| (ArrayKey::from(key), value))
+                        .collect()
+                };
             // Hooks can grow the PHP heap; refresh the available output budget
             // at those boundaries while ordinary scalar traversal stays linear.
             if iso.find_method(&class_lower, "__serialize").is_some()
@@ -174,7 +172,7 @@ pub fn serialize_into(
                 cap = cap.min(iso.remaining_memory().saturating_div(4));
                 st.max_bytes = Some(cap);
             }
-            let cb = php_bytes(&class).into_owned();
+            let cb = class.as_bytes().to_vec();
             out.extend_from_slice(format!("O:{}:\"", cb.len()).as_bytes());
             out.extend_from_slice(&cb);
             out.extend_from_slice(format!("\":{}:{{", props.len()).as_bytes());
@@ -370,7 +368,9 @@ impl<'a> Parser<'a> {
                 let Some(name_b) = self.read_string_body() else {
                     return Ok(None);
                 };
-                let class_name = string_from_bytes(name_b);
+                let Ok(class_name) = String::from_utf8(name_b.to_vec()) else {
+                    return Ok(None);
+                };
                 if self.expect(b':').is_none() {
                     return Ok(None);
                 }
@@ -442,7 +442,7 @@ impl<'a> Parser<'a> {
         self.values.truncate(save);
         Ok(match k {
             Some(PhpValue::Int(i)) => Some(ArrayKey::Int(i)),
-            Some(PhpValue::String(s)) => Some(ArrayKey::from_str_canonical(&s)),
+            Some(PhpValue::String(s)) => Some(ArrayKey::from_value(&PhpValue::String(s))),
             _ => None,
         })
     }
@@ -520,14 +520,14 @@ pub fn session_encode(iso: &mut RequestIsolate, data: &PhpArray) -> Result<Vec<u
         ..Default::default()
     };
     for (k, v) in data.iter() {
-        let name = k.to_string();
-        if name.contains('|') {
+        let name = iso.to_bytes_string(&k.to_php_value())?;
+        if name.as_bytes().contains(&b'|') {
             continue;
         }
         if out.len().saturating_add(name.len()).saturating_add(1) > cap {
             return Err(iso.fatal("session_encode(): output budget exceeded"));
         }
-        out.extend_from_slice(&php_bytes(&name));
+        out.extend_from_slice(name.as_bytes());
         out.push(b'|');
         serialize_into(iso, v, &mut out, &mut st)?;
     }
@@ -541,11 +541,11 @@ pub fn session_decode(iso: &mut RequestIsolate, s: &[u8]) -> Result<Option<PhpAr
         let Some(name) = p.read_until(b'|') else {
             return Ok(None);
         };
-        let name = string_from_bytes(name);
+
         let Some(v) = p.value(iso, 0)? else {
             return Ok(None);
         };
-        out.insert(ArrayKey::Str(name.as_str().into()), v);
+        out.insert(ArrayKey::Str(phc_value::PhpString::from_bytes(name)), v);
     }
     p.finish(iso)?;
     Ok(Some(out))

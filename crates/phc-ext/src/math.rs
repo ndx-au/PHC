@@ -34,8 +34,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("rand", rand_fn),
         ("mt_rand", rand_fn),
         ("random_int", random_int),
-        ("mt_srand", noop),
-        ("srand", noop),
         ("mt_getrandmax", getrandmax),
         ("getrandmax", getrandmax),
         ("base_convert", base_convert),
@@ -64,7 +62,7 @@ fn num(
         PhpValue::Int(_) | PhpValue::Float(_) => v,
         PhpValue::Null => PhpValue::Int(0),
         PhpValue::Bool(b) => PhpValue::Int(b as i64),
-        PhpValue::String(ref s) => match phc_vm::ops::parse_numeric_prefix(s) {
+        PhpValue::String(ref s) => match phc_vm::ops::parse_numeric_prefix(&s.to_utf8_lossy()) {
             Some((n, true)) => n.to_value(),
             _ => {
                 return Err(iso.throw_error(
@@ -236,10 +234,6 @@ fn random_int(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         ));
     }
     Ok(PhpValue::Int(OsRng.gen_range(lo..=hi)))
-}
-
-fn noop(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Null)
 }
 
 fn getrandmax(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {

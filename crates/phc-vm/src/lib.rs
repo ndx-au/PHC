@@ -10,7 +10,10 @@ pub mod arena;
 pub mod builtins;
 pub mod bytecode;
 pub mod call;
+pub mod compiled;
 pub mod contracts;
+#[cfg(test)]
+mod encoding_experiment;
 pub mod eval;
 pub mod exec;
 pub mod expr;
@@ -18,14 +21,19 @@ pub mod fast_hash;
 pub mod fiber;
 pub mod filesystem;
 pub mod heap;
-mod integer_leaf;
 pub mod language;
+pub mod layout;
+pub mod native;
 pub mod ops;
 pub mod properties;
 pub mod references;
 pub mod reflection;
+mod register_path;
 pub mod registry;
 pub mod sapi;
+mod specialization;
+pub mod symbols;
+pub mod telemetry;
 pub mod vm_dispatch;
 pub mod weak;
 
@@ -33,9 +41,10 @@ pub use arena::{PhpClosure, PhpObject, PhpResource, ResourceArena, VarSlot};
 pub use call::MethodRef;
 pub use eval::{
     E_ALL, E_DEPRECATED, E_ERROR, E_NOTICE, E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE,
-    E_USER_WARNING, E_WARNING, ExecutionOutcome, ExtState, RequestIsolate, VmError, VmSignal,
-    WarmState,
+    E_USER_WARNING, E_WARNING, ExecutionOutcome, ExtState, FixedCode, RequestIsolate, VmError,
+    VmSignal,
 };
+pub use native::{CallbackRequest, NativeOutcome};
 pub use registry::{
     CallContext, ClassDef, ExtensionRegistry, FileCtx, NativeFn, NativeMethodFn, PhcExtension,
     ScriptCache,
@@ -987,7 +996,7 @@ mod tests {
         let mut reg = core_registry();
         reg.register_function("grow", |iso, _| {
             let mut object = crate::arena::PhpObject::new("stdClass");
-            object.properties.insert(
+            object.initialize_property(
                 "data".into(),
                 phc_value::PhpValue::from_string("x".repeat(4096)),
             );

@@ -35,6 +35,10 @@ fn arguments(ctx: &CallContext, policy: &NdxPolicy, write: bool) -> Result<Call,
     let Some(PhpValue::String(operation)) = ctx.arg_named(0, "operation") else {
         return Err(deny);
     };
+    let Some(operation) = operation.as_str() else {
+        return Err(deny);
+    };
+    let entries;
     let mut params = HashMap::new();
     if let Some(value) = ctx.arg_named(params_index, "params") {
         let PhpValue::Array(array) = value else {
@@ -43,14 +47,18 @@ fn arguments(ctx: &CallContext, policy: &NdxPolicy, write: bool) -> Result<Call,
         if array.len() > 8 {
             return Err(deny);
         }
-        for (k, v) in array.iter() {
+        entries = array.iter().collect::<Vec<_>>();
+        for (k, v) in &entries {
             let (ArrayKey::Str(k), PhpValue::String(v)) = (k, v) else {
                 return Err(deny);
             };
             if k.len() > 32 || v.len() > 255 {
                 return Err(deny);
             }
-            params.insert(k.as_ref(), v.as_str());
+            let (Some(k), Some(v)) = (k.as_str(), v.as_str()) else {
+                return Err(deny);
+            };
+            params.insert(k, v);
         }
     }
     let mut call = policy.render(operation, &params)?;
@@ -67,18 +75,20 @@ fn arguments(ctx: &CallContext, policy: &NdxPolicy, write: bool) -> Result<Call,
         };
         if !(1..=128).contains(&id.len())
             || !id
-                .bytes()
+                .as_bytes()
+                .iter()
+                .copied()
                 .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
             || body.len() > 4 * limit
         {
             return Err(deny);
         }
-        // PHC strings can contain escaped binary bytes. Validate the original
+        // Validate the original
         // bytes, then transmit them verbatim (including JSON whitespace).
-        let bytes = phc_value::php_bytes(body);
+        let bytes = body.as_bytes();
         if bytes.len() > limit
-            || std::str::from_utf8(&bytes).is_err()
-            || serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
+            || std::str::from_utf8(bytes).is_err()
+            || serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err()
         {
             return Err(deny);
         }
@@ -104,7 +114,10 @@ fn execute(iso: &mut RequestIsolate, ctx: &CallContext, write: bool) -> NativeRe
     };
     let policy = &host.policy;
     let operation = match ctx.arg_named(0, "operation") {
-        Some(PhpValue::String(name)) if policy.configured(name) => name.as_str(),
+        Some(PhpValue::String(name)) => name
+            .as_str()
+            .filter(|n| policy.configured(n))
+            .unwrap_or("_unknown"),
         _ => "_unknown",
     };
     let record = |error: Option<&Failure>| {
@@ -136,7 +149,11 @@ fn execute(iso: &mut RequestIsolate, ctx: &CallContext, write: bool) -> NativeRe
         .max_bytes()
         .min(iso.remaining_memory().saturating_sub(fixed) / FACTOR);
     iso.reserve_native(fixed + max * FACTOR)?;
-    let result = host.client.call(&call, max, deadline, &host.cancel);
+    let mut stages = [None; 4];
+    let result = host
+        .client
+        .call_timed(&call, max, deadline, &host.cancel, &mut stages);
+    policy.metrics().observe_stages(stages);
     record(result.as_ref().err());
     iso.check_native_budget()?;
     if Instant::now() >= host.server_deadline {

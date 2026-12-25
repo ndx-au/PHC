@@ -1,16 +1,17 @@
-[server]
+[http]
 listen = "127.0.0.1:8080"
 document_root = "public"
 front_controller = "index.php"
-workers = 2
-queue = 8
 requests_per_second = 10
 request_burst = 20
 
+[runtime]
+workers = 2
+queue = 8
 [sandbox]
 allowed_roots = ["public"]
 allow_network = false
 allow_file_databases = false
 
-[ini]
+[php.ini]
 display_errors = "0"

@@ -670,7 +670,7 @@ impl Parser {
                 TokenKind::OpenTag | TokenKind::CloseTag | TokenKind::InlineHtml(_)
             ) {
                 if let TokenKind::InlineHtml(s) = self.peek_kind() {
-                    if s.trim().is_empty() {
+                    if s.as_bytes().trim_ascii().is_empty() {
                         self.advance();
                         continue;
                     }
@@ -1244,6 +1244,7 @@ impl Parser {
     }
 
     fn parse_type_hint(&mut self) -> Result<String, ParseError> {
+        let _guard = self.enter()?;
         let mut out = String::new();
         if self.eat(&TokenKind::Question) {
             out.push('?');
@@ -1407,7 +1408,7 @@ impl Parser {
                             Expr::Variable(v)
                         } else {
                             let ident = self.parse_identifier_or_keyword()?;
-                            Expr::String(Arc::from(ident))
+                            Expr::String(ident.into())
                         };
                         if self.eat_first_class_call() {
                             lhs = Expr::FirstClassCallable {
@@ -1499,7 +1500,7 @@ impl Parser {
                                 lhs = Expr::FirstClassCallable {
                                     target: Box::new(Expr::StaticCall {
                                         class: Box::new(lhs),
-                                        method: Box::new(Expr::String(Arc::from(member))),
+                                        method: Box::new(Expr::String(member.into())),
                                         args: Vec::new(),
                                         line,
                                     }),
@@ -1509,7 +1510,7 @@ impl Parser {
                                 let args = self.parse_call_args()?;
                                 lhs = Expr::StaticCall {
                                     class: Box::new(lhs),
-                                    method: Box::new(Expr::String(Arc::from(member))),
+                                    method: Box::new(Expr::String(member.into())),
                                     args,
                                     line,
                                 };
@@ -1663,14 +1664,14 @@ impl Parser {
             }
             TokenKind::StringLiteral(s) => {
                 self.advance();
-                Ok(Expr::String(Arc::from(s)))
+                Ok(Expr::String(s))
             }
             TokenKind::InterpolatedString(segments) => {
                 self.advance();
                 let mut parts = Vec::with_capacity(segments.len());
                 for seg in segments {
                     match seg {
-                        StringSegment::Literal(lit) => parts.push(Expr::String(Arc::from(lit))),
+                        StringSegment::Literal(lit) => parts.push(Expr::String(lit)),
                         StringSegment::Variable(v) => parts.push(Expr::Variable(v)),
                         StringSegment::ExprSource(src) => {
                             let mut sub_lex = Lexer::new_php_mode(&src, line);
@@ -1987,7 +1988,7 @@ impl Parser {
                             Expr::Variable(p)
                         } else {
                             let ident = self.parse_identifier_or_keyword()?;
-                            Expr::String(Arc::from(ident))
+                            Expr::String(ident.into())
                         };
                         lhs = Expr::PropertyFetch {
                             target: Box::new(lhs),
@@ -2105,6 +2106,7 @@ impl Parser {
                 // Sparse destructuring `[ , $b ] = $arr`
                 self.advance();
                 elements.push(ArrayElement {
+                    omitted: true,
                     key: None,
                     value: Expr::Null,
                     unpack: false,
@@ -2119,6 +2121,7 @@ impl Parser {
                 by_ref = self.eat(&TokenKind::Ampersand);
                 let value = self.parse_expr()?;
                 elements.push(ArrayElement {
+                    omitted: false,
                     key: Some(first),
                     value,
                     unpack: false,
@@ -2126,6 +2129,7 @@ impl Parser {
                 });
             } else {
                 elements.push(ArrayElement {
+                    omitted: false,
                     key: None,
                     value: first,
                     unpack,

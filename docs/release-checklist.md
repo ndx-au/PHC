@@ -5,6 +5,25 @@ evidence links for each gate. Missing or cancelled jobs leave the gate open.
 The [roadmap](../ROADMAP.md) defines who owns each qualification. Results from
 a different build are historical evidence.
 
+## M15 candidate checks
+
+- [ ] Repeat the [P34 measurements](decisions/p34-ndx-transport-and-1-0-gate.md)
+  on the candidate. Record parity, performance exceptions, native scaling,
+  soak and chaos results. Require explicit review of misses and zero open
+  critical or high-priority release defects.
+- [ ] Verify the [runtime architecture](../ROADMAP.md) with both specialization
+  settings. Check the three-address register VM, 16 B strings, values, keys and
+  slots, 48 B array and 56 B object headers, and 4 MiB default PHP stack.
+- [ ] Check the [1.0 phc.toml schema](operations.md), checked validation with
+  and without a TTL, and `[code]` preload with `validation = "immutable"`.
+  Verify the [extension matrix](compatibility/extension-matrix.md) and run
+  strict Clippy and workspace tests for default, minimal, NDX and NDX ingress.
+- [ ] Confirm fresh nonces, single-exchange PNX1, immediate revocation,
+  ambiguous C2 without retries and proportional admission. Verify the real
+  broker separately from the local adapter.
+- [ ] Attach WordPress, Drupal, Symfony and Laravel acceptance results and
+  native Linux, OpenBSD, macOS and WSL2 qualification for the same revision.
+
 ## Public CI and build review
 
 | Workflow | Runner |

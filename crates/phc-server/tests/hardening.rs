@@ -26,16 +26,16 @@ fn app() -> (tempfile::TempDir, Arc<App>) {
     std::fs::write(root.join("asset.txt"), "asset").unwrap();
     std::fs::write(root.join("upload.php"),"<?php $file=$_FILES['doc']['tmp_name']; file_put_contents(__DIR__.'/../started',$file); usleep(400000); file_put_contents(__DIR__.'/../finished','unexpected');").unwrap();
     let mut cfg = AppConfig::for_document_root(&root).unwrap();
-    cfg.server.workers = 1;
-    cfg.server.queue = 4;
-    cfg.server.max_body_mb = 1;
-    cfg.server.max_upload_mb = 1;
-    cfg.server.max_static_mb = 1;
-    cfg.server.max_buffered_body_mb = 1;
-    cfg.server.max_in_flight = 1;
-    cfg.server.request_timeout_secs = 2;
-    cfg.server.upload_tmp_dir = Some(dir.path().join("uploads"));
-    cfg.session.save_path = Some(dir.path().join("sessions"));
+    cfg.runtime.workers = 1.into();
+    cfg.runtime.queue = 4.into();
+    cfg.http.max_body_mb = 1;
+    cfg.http.max_upload_mb = 1;
+    cfg.http.max_static_mb = 1;
+    cfg.http.buffer_budget_mb = 1;
+    cfg.http.max_in_flight = 1.into();
+    cfg.limits.request_timeout_secs = 2;
+    cfg.http.upload_tmp_dir = Some(dir.path().join("uploads"));
+    cfg.php.session.save_path = Some(dir.path().join("sessions"));
     (dir, App::new(cfg).unwrap())
 }
 async fn get(app: &Arc<App>, path: &str) -> Response {
@@ -169,10 +169,10 @@ async fn rate_limit_respects_proxy_trust_and_rejects_before_body_polling() {
     let (dir, old) = app();
     let mut cfg = (*old.cfg).clone();
     drop(old);
-    cfg.server.upload_tmp_dir = Some(dir.path().join("uploads"));
-    cfg.server.requests_per_second = 1;
-    cfg.server.request_burst = 1;
-    cfg.server.trusted_proxies.clear();
+    cfg.http.upload_tmp_dir = Some(dir.path().join("uploads"));
+    cfg.http.requests_per_second = 1;
+    cfg.http.request_burst = 1;
+    cfg.http.trusted_proxies.clear();
     let app = App::new(cfg.clone()).unwrap();
     assert_eq!(get(&app, "/asset.txt").await.status, 200);
     let mut request = head("/index.php");
@@ -192,7 +192,7 @@ async fn rate_limit_respects_proxy_trust_and_rejects_before_body_polling() {
             .any(|(k, v)| k == "Retry-After" && v == "1")
     );
     assert_eq!(get(&app, "/_phc/health").await.status, 200);
-    cfg.server.trusted_proxies = vec!["127.0.0.1".into()];
+    cfg.http.trusted_proxies = vec!["127.0.0.1".into()];
     let trusted = App::new(cfg).unwrap();
     assert_eq!(get(&trusted, "/asset.txt").await.status, 200);
     assert_eq!(
@@ -208,25 +208,17 @@ async fn rate_limit_respects_proxy_trust_and_rejects_before_body_polling() {
 }
 
 #[test]
-fn worker_rejects_reference_bearing_autoloaders() {
+fn removed_mode_and_unauthorized_preloads_fail_closed() {
+    let err = toml::from_str::<AppConfig>("[http]\nmode='worker'").unwrap_err();
+    assert!(err.to_string().contains("unknown field"));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("app/public");
     std::fs::create_dir_all(&root).unwrap();
-    let bootstrap = dir.path().join("app/bootstrap.php");
-    std::fs::write(&bootstrap, "<?php class Loader { public static function load($name) {} } function spec() { $method='load'; return ['Loader', &$method]; } spl_autoload_register(spec());").unwrap();
+    let outside = dir.path().join("outside.php");
+    std::fs::write(&outside, "<?php echo 1;").unwrap();
     let mut cfg = AppConfig::for_document_root(&root).unwrap();
-    cfg.server.mode = phc_server::config::ExecMode::Worker;
-    cfg.server.workers = 1;
-    cfg.worker.bootstrap = Some(bootstrap.clone());
-    cfg.session.save_path = Some(dir.path().join("sessions"));
-    assert!(
-        App::new(cfg.clone())
-            .err()
-            .unwrap()
-            .contains("named autoloaders")
-    );
-    std::fs::write(bootstrap, "<?php class Loader { public static function load($name) {} } spl_autoload_register(['Loader', 'load']);").unwrap();
-    assert!(App::new(cfg).is_ok());
+    cfg.code.preload.push(outside);
+    assert!(phc_server::engine::Engine::new(Arc::new(cfg)).is_err());
 }
 
 #[cfg(feature = "ndx")]
@@ -243,6 +235,15 @@ mod ndx {
         memory: usize,
         max: usize,
     ) -> (tempfile::TempDir, Arc<App>, UnixListener) {
+        setup_workers(script, memory, max, 1)
+    }
+
+    fn setup_workers(
+        script: &str,
+        memory: usize,
+        max: usize,
+        workers: usize,
+    ) -> (tempfile::TempDir, Arc<App>, UnixListener) {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -253,9 +254,9 @@ mod ndx {
         let socket = dir.path().join("broker");
         let listener = UnixListener::bind(&socket).unwrap();
         let mut cfg = AppConfig::for_document_root(&root).unwrap();
-        cfg.server.workers = 1;
-        cfg.server.request_timeout_secs = 2;
-        cfg.limits.memory_mb = memory;
+        cfg.runtime.workers = workers.into();
+        cfg.limits.request_timeout_secs = 2;
+        cfg.limits.request_memory_mb = memory;
         cfg.ndx = toml::from_str::<AppConfig>(&format!(
             r#"
 [ndx]
@@ -295,16 +296,26 @@ max_request_bytes=16
         (dir, App::new(cfg).unwrap(), listener)
     }
     async fn request(s: &mut BufReader<UnixStream>) -> Vec<u8> {
+        read_request(s, None).await
+    }
+    async fn read_request(s: &mut BufReader<UnixStream>, nonce: Option<&str>) -> Vec<u8> {
         let mut length = 0;
+        let mut received = None;
         loop {
             let mut line = String::new();
             assert_ne!(s.read_line(&mut line).await.unwrap(), 0);
             if line == "\r\n" {
                 break;
             }
+            if let Some(value) = line.strip_prefix("ndx-request-id: ") {
+                assert!(received.replace(value.trim().to_owned()).is_none());
+            }
             if let Some(n) = line.strip_prefix("content-length: ") {
                 length = n.trim().parse().unwrap();
             }
+        }
+        if nonce.is_some() {
+            assert_eq!(received.as_deref(), nonce);
         }
         let mut bytes = vec![0; length];
         s.read_exact(&mut bytes).await.unwrap();
@@ -469,6 +480,56 @@ catch (PhcNdxException $e) {echo json_encode([$e->getCategory(),$e->isAmbiguous(
     }
 
     #[tokio::test]
+    async fn revoked_target_denied_on_every_concurrent_call() {
+        let script = r#"<?php
+try { echo phc_ndx_call('lookup',['id'=>'ABC-123'])['body']; }
+catch(PhcNdxException $e) { echo $e->getCategory(), $e->getWireCode(); }"#;
+        let (_dir, app, listener) = setup_workers(script, 128, 32, 4);
+        // Same target and operation throughout. Revoke before starting the next batch.
+        for (allowed, count) in [(true, 1), (false, 4)] {
+            let broker = async {
+                for i in 0..count {
+                    let mut s = BufReader::new(listener.accept().await.unwrap().0);
+                    assert!(request(&mut s).await.is_empty());
+                    let id = include_str!("../../phc-ext/src/ndx/fixtures/identity.json");
+                    let nonce = format!("n{count}{i}");
+                    s.write_all(format!("HTTP/1.1 200 OK\r\nNdx-Request-Id: {nonce}\r\nContent-Length: {}\r\n\r\n{id}", id.len()).as_bytes()).await.unwrap();
+                    let call: serde_json::Value =
+                        serde_json::from_slice(&read_request(&mut s, Some(&nonce)).await).unwrap();
+                    assert_eq!(call["target_device_id"], format!("ndi:{}a", "b".repeat(51)));
+                    assert_eq!(call["path"], "/v1/ABC-123");
+                    let (status, body) = if allowed {
+                        (200, r#"{"status":200,"headers":{},"body":"aGk="}"#)
+                    } else {
+                        (403, "REVOKED")
+                    };
+                    s.write_all(
+                        format!(
+                            "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            let calls = futures_util::future::join_all((0..count).map(|_| get(&app, "/index.php")));
+            let (responses, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(calls, broker)
+            })
+            .await
+            .unwrap();
+            for r in responses {
+                assert_eq!(
+                    String::from_utf8_lossy(&r.body),
+                    if allowed { "hi" } else { "auth_deniedREVOKED" }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn write_delivery_and_metrics() {
         for (fault, category, ambiguous) in [
             ("ok", "", false),
@@ -480,8 +541,10 @@ catch (PhcNdxException $e) {echo json_encode([$e->getCategory(),$e->isAmbiguous(
             ("REPLAY", "replay", false),
         ] {
             let (_d, app, l) = setup(WRITE, 128, 2);
+            let mut attempts = 0;
             let broker = async {
                 let mut s = BufReader::new(l.accept().await.unwrap().0);
+                attempts += 1;
                 assert!(request(&mut s).await.is_empty());
                 let id = include_str!("../../phc-ext/src/ndx/fixtures/identity.json");
                 s.write_all(format!("HTTP/1.1 200 OK\r\nNdx-Request-Id: nonce\r\nContent-Length: {}\r\n\r\n{id}",id.len()).as_bytes()).await.unwrap();
@@ -525,13 +588,31 @@ catch (PhcNdxException $e) {echo json_encode([$e->getCategory(),$e->isAmbiguous(
                 },
                 "{fault}"
             );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), l.accept())
-                    .await
-                    .is_err()
-            );
+            // A retry would already be queued even if its identity GET timed out.
+            if let Ok(accepted) = tokio::time::timeout(Duration::from_millis(20), l.accept()).await
+            {
+                drop(accepted.unwrap());
+                attempts += 1;
+            }
+            assert_eq!(attempts, 1, "{fault}");
             let response = get(&app, "/_phc/metrics").await;
             let metrics = String::from_utf8_lossy(&response.body);
+            if category.is_empty() {
+                for line in metrics.lines().filter(|line| {
+                    line.starts_with("phc_ndx_stage_seconds_sum")
+                        || line.starts_with("phc_ndx_stage_seconds_count")
+                }) {
+                    println!("{line}");
+                }
+                for stage in ["connect", "identity", "call", "decode"] {
+                    assert!(
+                        metrics.contains(&format!(
+                            r#"phc_ndx_stage_seconds_count{{stage="{stage}"}} 1"#
+                        )),
+                        "{metrics}"
+                    );
+                }
+            }
             let labels = r#"operation="change",direction="outbound",class="C2""#;
             for (metric, value) in [
                 ("calls_total", 1),
@@ -562,9 +643,9 @@ async fn ingress_never_inherits_ip_privileges_or_resets_on_rotation() {
     use phc_server::request::RequestOrigin;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = AppConfig::for_document_root(dir.path()).unwrap();
-    cfg.server.workers = 1;
-    cfg.server.requests_per_second = 1;
-    cfg.server.request_burst = 1;
+    cfg.runtime.workers = 1.into();
+    cfg.http.requests_per_second = 1;
+    cfg.http.request_burst = 1;
     let app = App::new(cfg).unwrap();
     let mut h = head("/_phc/metrics");
     h.headers = vec![
@@ -622,7 +703,7 @@ async fn ingress_never_inherits_ip_privileges_or_resets_on_rotation() {
 async fn body_leases_cover_declared_and_streamed_input() {
     let (_dir, old) = app();
     let mut cfg = (*old.cfg).clone();
-    cfg.server.max_in_flight = 4;
+    cfg.http.max_in_flight = 4.into();
     drop(old);
     let app = App::new(cfg).unwrap();
     let post = |len: &str| {

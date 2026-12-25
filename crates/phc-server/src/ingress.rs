@@ -69,7 +69,11 @@ impl Ingress {
 
 // The URL never enters the filesystem router. Recheck the binding for every
 // request and again in supervised children before installing peer authority.
-pub(crate) fn handler(cfg: &AppConfig, head: &RequestHead) -> Option<(PathBuf, String)> {
+pub(crate) fn handler(
+    cfg: &AppConfig,
+    head: &RequestHead,
+    generation: &crate::generation::ApplicationGeneration,
+) -> Option<(PathBuf, String)> {
     let RequestOrigin::Ndx { verified } = &head.origin else {
         return None;
     };
@@ -83,7 +87,12 @@ pub(crate) fn handler(cfg: &AppConfig, head: &RequestHead) -> Option<(PathBuf, S
             && b.method == head.method
             && b.path == head.path
     })?;
-    let script = crate::router::fixed_handler(cfg, &binding.handler)?;
+    let script = if generation.code.closed {
+        let path = cfg.http.document_root.join(&binding.handler);
+        generation.code.units.contains_key(&path).then_some(path)?
+    } else {
+        crate::router::fixed_handler(cfg, &binding.handler)?
+    };
     Some((script, format!("/{}", binding.handler)))
 }
 
@@ -153,6 +162,7 @@ pub(crate) async fn serve(
             Some(result) = tasks.join_next(), if !tasks.is_empty() => result?,
             accepted = listener.socket.accept() => {
                 let (stream, _) = accepted?;
+                let admitting = Instant::now();
                 if !stream.peer_cred().is_ok_and(|cred| cred.uid() == listener.uid) {
                     reject(&app);
                     continue;
@@ -161,13 +171,13 @@ pub(crate) async fn serve(
                     reject(&app);
                     continue;
                 };
-                // The framed decoder allocates before exposing its length.
-                let Some(admission) = app.reserve_ingress().filter(|lease| {
-                    lease.charge(app.cfg.server.max_body_mb * (1 << 20)).is_ok()
-                }) else {
+                let Some(admission) = app.reserve_ingress() else {
                     reject(&app);
                     continue;
                 };
+                app.metrics.ingress_admission_ns.fetch_add(
+                    admitting.elapsed().as_nanos() as u64, Ordering::Relaxed,
+                );
                 let app = Arc::clone(&app);
                 let start = Instant::now();
                 tasks.spawn(async move {
@@ -192,13 +202,35 @@ async fn exchange(
     admission: Arc<crate::app::Admission>,
     start: Instant,
 ) -> io::Result<()> {
-    let server = &app.cfg.server;
-    let host_deadline = start + Duration::from_secs(server.request_timeout_secs.min(30));
+    let server = &app.cfg.http;
+    let host_deadline = start + Duration::from_secs(app.cfg.limits.request_timeout_secs.min(30));
     let mut stop = app.draining.subscribe();
     let incoming = tokio::select! {
         biased;
         _ = stop.wait_for(|v| *v) => return Ok(()),
-        request = timeout_at(host_deadline, pnx::read_request(&mut stream, server.max_body_mb as usize * 1024 * 1024)) => request??,
+        request = timeout_at(host_deadline, pnx::read_request(&mut stream, server.max_body_mb as usize * 1024 * 1024, |size| {
+            admission.charge(size as u64).map_err(|_| io::ErrorKind::WouldBlock.into())
+        })) => request?,
+    };
+    let incoming = match incoming {
+        Ok(request) => request,
+        Err(error) => {
+            let status = match error.kind() {
+                io::ErrorKind::WouldBlock => 503,
+                io::ErrorKind::FileTooLarge => 413,
+                _ => return Err(error),
+            };
+            let meta = pnx::ResponseMeta {
+                status,
+                headers: pnx::Headers::new(),
+            };
+            timeout_at(
+                host_deadline,
+                pnx::write_response(&mut stream, &meta, &[], 0),
+            )
+            .await??;
+            return Err(error);
+        }
     };
     let deadline =
         host_deadline.min(start + Duration::from_millis(incoming.remaining_ms.min(30_000)));
@@ -273,6 +305,119 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
+    async fn eight_held_c1_exchanges_fit_default_body_budget() {
+        held_exchanges(false).await;
+    }
+
+    #[tokio::test]
+    async fn immutable_handler_survives_removal_and_failed_reload() {
+        held_exchanges(true).await;
+    }
+
+    async fn held_exchanges(immutable: bool) {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("c1.sock");
+        fs::write(dir.path().join("index.php"), "<?php echo 'ok';").unwrap();
+        let file = dir.path().join("phc.toml");
+        fs::write(
+            &file,
+            format!(
+                r#"[runtime]
+workers=1
+[http]
+enabled=false
+max_in_flight=8
+[sandbox]
+allowed_roots=["."]
+[ndx.ingress]
+enabled=true
+socket="{}"
+expected_adapter_uid={}
+[ndx.ingress.services.read]
+service="inventory"
+action="read"
+method="GET"
+path="/inventory"
+consequence=1
+handler="index.php"
+"#,
+                path.display(),
+                rustix::process::geteuid().as_raw()
+            ),
+        )
+        .unwrap();
+        let mut cfg = AppConfig::load(&file).unwrap();
+        if immutable {
+            cfg.code.validation = crate::config::Validation::Immutable;
+        }
+        assert_eq!((cfg.http.max_body_mb, cfg.http.buffer_budget_mb), (32, 64));
+        let listener = bind(&cfg).unwrap().unwrap();
+        let app = App::new(cfg).unwrap();
+        if immutable {
+            fs::remove_file(dir.path().join("index.php")).unwrap();
+            assert!(app.engine.reload_generation().is_err());
+        }
+        let (stop, wait) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve(app.clone(), listener, async { wait.await.unwrap() }));
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "peer":{"device_id":format!("ndi:{}", "aeaqcaib".repeat(6)+"aeaq"),
+              "incarnation_hex":"02".repeat(32),"network_hex":"03".repeat(32),
+              "capability_hex":"04".repeat(32),"grant_hex":"05".repeat(32),
+              "generation":"1","expires_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()+600},
+            "service":{"name":"inventory","action":"read","consequence":1,"port":443,"protocol":6},
+            "request":{"method":"GET","path":"/inventory","query":"","headers":{}},
+            "remaining_ms":15000
+        })).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut clients = Vec::new();
+            for _ in 0..8 {
+                let mut client = UnixStream::connect(&path).await.unwrap();
+                client.write_all(b"PNX1").await.unwrap();
+                client.write_u32(meta.len() as u32).await.unwrap();
+                client.write_all(&meta).await.unwrap();
+                clients.push(client);
+            }
+            // Withhold the lengths until all eight admissions are held.
+            while app.reserve_ingress().is_some() {
+                tokio::task::yield_now().await;
+            }
+            for client in &mut clients {
+                client.write_u64(0).await.unwrap();
+            }
+            for mut client in clients {
+                assert_eq!(
+                    client.read_u32().await.unwrap(),
+                    u32::from_be_bytes(*b"PNX1")
+                );
+                let mut raw = vec![0; client.read_u32().await.unwrap() as usize];
+                client.read_exact(&mut raw).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<pnx::ResponseMeta>(&raw)
+                        .unwrap()
+                        .status,
+                    200
+                );
+                assert_eq!(client.read_u64().await.unwrap(), 2);
+                let mut body = [0; 2];
+                client.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"ok");
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(app.metrics.ingress_rejections.load(Ordering::Relaxed), 0);
+        let returned: Vec<_> = (0..8).map(|_| app.reserve_ingress().unwrap()).collect();
+        assert!(app.reserve_ingress().is_none());
+        drop(returned);
+    }
+
+    #[tokio::test]
     async fn rejects_uid_and_capacity_before_read_and_drains() {
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -286,9 +431,10 @@ mod tests {
             fs::write(
                 &file,
                 format!(
-                    r#"[server]
-http_enabled=false
+                    r#"[runtime]
 workers=1
+[http]
+enabled=false
 max_in_flight=1
 [ndx.ingress]
 enabled=true

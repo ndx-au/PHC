@@ -2,8 +2,8 @@
 
 use crate::config::AppConfig;
 use crate::engine::{Engine, PhpJob, PhpResult};
-use crate::request::RequestHead;
-use phc_value::{ArrayKey, PhpArray, PhpValue};
+use crate::generation::ApplicationGeneration;
+use crate::request::{FormField, MultipartData, RequestBody, RequestHead, UploadedFile};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -23,14 +23,24 @@ const READY: [u8; 4] = *b"PHC1";
 
 pub(crate) struct Supervisor {
     cfg: Arc<AppConfig>,
+    generation: Arc<ApplicationGeneration>,
     pub(crate) metrics: Arc<WorkerMetrics>,
     worker: Option<Worker>,
+    scratch: Scratch,
+    responses: Arc<std::sync::Mutex<Vec<u8>>>,
     retry_at: Instant,
 }
 
 pub(crate) struct WorkerMetrics {
     isolation: platform::Isolation,
     replacements: AtomicU64,
+    ipc_transfer_nanoseconds: AtomicU64,
+    ipc_roundtrip_nanoseconds: AtomicU64,
+    ipc_bytes: AtomicU64,
+    executions: AtomicU64,
+    source_stats: AtomicU64,
+    compiles: AtomicU64,
+    reaps: AtomicU64,
 }
 
 pub(crate) fn render_worker_metrics(output: &mut String, slots: &[Arc<WorkerMetrics>]) {
@@ -51,6 +61,35 @@ type WorkerMetric = (
 );
 
 const WORKER_METRICS: &[WorkerMetric] = &[
+    (
+        "phc_supervised_worker_ipc_transfer_nanoseconds_total",
+        "counter",
+        |slot| Ok(slot.ipc_transfer_nanoseconds.load(Ordering::Relaxed)),
+    ),
+    (
+        "phc_supervised_worker_ipc_roundtrip_nanoseconds_total",
+        "counter",
+        |slot| Ok(slot.ipc_roundtrip_nanoseconds.load(Ordering::Relaxed)),
+    ),
+    ("phc_supervised_worker_ipc_bytes_total", "counter", |slot| {
+        Ok(slot.ipc_bytes.load(Ordering::Relaxed))
+    }),
+    (
+        "phc_supervised_worker_executions_total",
+        "counter",
+        |slot| Ok(slot.executions.load(Ordering::Relaxed)),
+    ),
+    (
+        "phc_supervised_worker_source_stats_total",
+        "counter",
+        |slot| Ok(slot.source_stats.load(Ordering::Relaxed)),
+    ),
+    ("phc_supervised_worker_compiles_total", "counter", |slot| {
+        Ok(slot.compiles.load(Ordering::Relaxed))
+    }),
+    ("phc_supervised_worker_reaps_total", "counter", |slot| {
+        Ok(slot.reaps.load(Ordering::Relaxed))
+    }),
     #[cfg(target_os = "linux")]
     ("phc_supervised_worker_memory_bytes", "gauge", |slot| {
         slot.isolation.read_number("memory.current")
@@ -92,8 +131,8 @@ mod platform {
     impl Isolation {
         pub(super) fn new(cfg: &AppConfig) -> io::Result<Self> {
             let parent = cfg
-                .server
-                .supervised_cgroup
+                .supervision
+                .cgroup
                 .as_ref()
                 .ok_or_else(|| io::Error::other("missing supervised_cgroup"))?;
             let parent = parent.canonicalize()?;
@@ -111,7 +150,7 @@ mod platform {
         fn configure(&self, cfg: &AppConfig) -> io::Result<()> {
             fs::write(
                 self.group.join("memory.max"),
-                (cfg.server.supervised_memory_mb * MIB).to_string(),
+                (cfg.supervision.memory_mb * MIB).to_string(),
             )?;
             fs::write(self.group.join("memory.swap.max"), "0")?;
             fs::write(self.group.join("memory.oom.group"), "1")?;
@@ -192,7 +231,7 @@ mod platform {
     }
 
     fn limit_bytes(cfg: &AppConfig) -> u64 {
-        cfg.server.supervised_memory_mb as u64 * MIB as u64
+        cfg.supervision.memory_mb as u64 * MIB as u64
     }
 
     impl Isolation {
@@ -335,15 +374,28 @@ pub(crate) enum Failure {
 }
 
 impl Supervisor {
-    pub(crate) fn new(cfg: Arc<AppConfig>) -> io::Result<Self> {
+    pub(crate) fn new(
+        cfg: Arc<AppConfig>,
+        generation: Arc<ApplicationGeneration>,
+    ) -> io::Result<Self> {
         let isolation = platform::Isolation::new(&cfg)?;
         let mut supervisor = Self {
+            generation,
             cfg,
             metrics: Arc::new(WorkerMetrics {
                 isolation,
                 replacements: AtomicU64::new(0),
+                ipc_transfer_nanoseconds: AtomicU64::new(0),
+                ipc_roundtrip_nanoseconds: AtomicU64::new(0),
+                ipc_bytes: AtomicU64::new(0),
+                executions: AtomicU64::new(0),
+                source_stats: AtomicU64::new(0),
+                compiles: AtomicU64::new(0),
+                reaps: AtomicU64::new(0),
             }),
             worker: None,
+            scratch: Scratch::default(),
+            responses: Default::default(),
             retry_at: Instant::now(),
         };
         supervisor.start(Instant::now() + Duration::from_secs(30), &[], false)?;
@@ -394,10 +446,23 @@ impl Supervisor {
             }
             let mut ipc = Transfer {
                 stream: &mut worker.stream,
+                bytes: 0,
                 deadline,
                 cancel,
             };
-            send_json(&mut ipc, &(&*self.cfg, &self.cfg.base_dir), CONFIG_LIMIT)?;
+            send_json(
+                &mut ipc,
+                &(
+                    &*self.cfg,
+                    &self.cfg.base_dir,
+                    self.generation.sources.len(),
+                ),
+                CONFIG_LIMIT,
+            )?;
+            for (path, source) in &self.generation.sources {
+                send_json(&mut ipc, path, CONFIG_LIMIT)?;
+                send_frame(&mut ipc, source.as_bytes())?;
+            }
             let mut ready = [0; READY.len()];
             ipc.read_exact(&mut ready)?;
             if ready != READY {
@@ -420,12 +485,17 @@ impl Supervisor {
         &mut self,
         job: PhpJob,
         stopping: &AtomicBool,
+        generation: Arc<ApplicationGeneration>,
     ) -> Result<PhpResult, Failure> {
         let deadline = job.deadline;
         let cancelled = Arc::clone(&job.cancelled);
         let cancel = [&*cancelled, stopping];
         if stopped(deadline, &cancel) {
             return Err(Failure::Deadline);
+        }
+        if !Arc::ptr_eq(&generation, &self.generation) {
+            self.retire();
+            self.generation = generation;
         }
         if let Some(worker) = self.worker.as_mut()
             && platform::unusable(worker)
@@ -451,6 +521,7 @@ impl Supervisor {
         let response = (|| {
             let mut ipc = Transfer {
                 stream: &mut worker.stream,
+                bytes: 0,
                 deadline,
                 cancel: &cancel,
             };
@@ -459,21 +530,50 @@ impl Supervisor {
                 .as_millis()
                 .max(1) as u64;
             let (meta, body) = JobMeta::from_job(job, remaining);
-            send_json(&mut ipc, &meta, METADATA_LIMIT)?;
-            send_frame(&mut ipc, &body)?;
-            drop(body);
+            let started = Instant::now();
+            self.scratch.send(&mut ipc, &meta, METADATA_LIMIT)?;
+            for frame in body {
+                send_frame(&mut ipc, &frame)?;
+            }
             drop(meta);
-            let meta: ResultMeta = recv_json(&mut ipc, METADATA_LIMIT)?;
+            let sent = started.elapsed();
+            // Exclude the wait for PHP from transfer time. The round trip includes it.
+            let len = read_length(&mut ipc, METADATA_LIMIT)?;
+            let receiving = Instant::now();
+            let meta: ResultMeta = self.scratch.decode(&mut ipc, len)?;
             meta.validate()?;
+
             #[cfg(feature = "ndx")]
             if let Some(policy) = self.cfg.outbound() {
                 policy.metrics().merge(meta.ndx, policy);
             }
-            let body = recv_frame(&mut ipc, self.cfg.limits.memory_mb * MIB)?;
+            let size = read_length(&mut ipc, self.cfg.limits.request_memory_mb * MIB)?;
+            let body = ResponseBuffer::receive(&self.responses, &mut ipc, size)?;
+            use phc_vm::telemetry::Counter;
+            let metrics = &self.metrics;
+            metrics.ipc_bytes.fetch_add(ipc.bytes, Ordering::Relaxed);
+            metrics.ipc_transfer_nanoseconds.fetch_add(
+                (sent + receiving.elapsed()).as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            metrics
+                .ipc_roundtrip_nanoseconds
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            metrics.executions.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .compiles
+                .fetch_add(meta.counters[Counter::Unit as usize], Ordering::Relaxed);
+            metrics.source_stats.fetch_add(
+                meta.counters[Counter::SourceStat as usize],
+                Ordering::Relaxed,
+            );
+            phc_vm::telemetry::merge_worker(meta.counters);
             if stopped(deadline, &cancel) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "worker deadline"));
             }
             Ok(PhpResult {
+                materialize_us: meta.materialize_us,
+                execution_us: meta.execution_us,
                 status: meta.status,
                 headers: meta.headers,
                 diagnostics: meta.diagnostics,
@@ -512,6 +612,9 @@ impl Supervisor {
                 monitor.stop();
             }
             self.metrics.isolation.terminate(&mut worker.child);
+            if matches!(worker.child.try_wait(), Ok(Some(_))) {
+                self.metrics.reaps.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -528,6 +631,7 @@ fn stopped(deadline: Instant, cancel: &[&AtomicBool]) -> bool {
 
 struct Transfer<'a> {
     stream: &'a mut UnixStream,
+    bytes: u64,
     deadline: Instant,
     cancel: &'a [&'a AtomicBool],
 }
@@ -555,13 +659,17 @@ impl Transfer<'_> {
 
 impl Read for Transfer<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.io(|stream| stream.read(buf))
+        let n = self.io(|stream| stream.read(buf))?;
+        self.bytes += n as u64;
+        Ok(n)
     }
 }
 
 impl Write for Transfer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.io(|stream| stream.write(buf))
+        let n = self.io(|stream| stream.write(buf))?;
+        self.bytes += n as u64;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -570,46 +678,96 @@ impl Write for Transfer<'_> {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Input {
-    Int(i64),
-    String(Arc<String>),
-    Array(Vec<(ArrayKey, Input)>),
+enum BodyMeta {
+    Empty,
+    Raw,
+    UrlEncoded,
+    Multipart {
+        count: usize,
+        files: Vec<UploadedFile>,
+        vars_exceeded: bool,
+        files_exceeded: bool,
+    },
 }
 
-impl Input {
-    fn array(array: &PhpArray) -> Self {
-        Self::Array(
-            array
-                .iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        PhpValue::Int(value) => Self::Int(*value),
-                        PhpValue::String(value) => Self::String(Arc::clone(value)),
-                        PhpValue::Array(value) => Self::array(value),
-                        _ => unreachable!(
-                            "request parser only constructs strings, integers and arrays"
-                        ),
-                    };
-                    (key.clone(), value)
-                })
-                .collect(),
-        )
+impl BodyMeta {
+    fn split(body: RequestBody) -> (Self, Vec<bytes::Bytes>) {
+        match body {
+            RequestBody::Empty => (Self::Empty, vec![]),
+            RequestBody::Raw(b) => (Self::Raw, vec![b]),
+            RequestBody::UrlEncoded(b) => (Self::UrlEncoded, vec![b]),
+            RequestBody::Multipart(data) => {
+                let meta = Self::Multipart {
+                    count: data.fields.len(),
+                    files: data.files,
+                    vars_exceeded: data.vars_exceeded,
+                    files_exceeded: data.files_exceeded,
+                };
+                (
+                    meta,
+                    data.fields
+                        .into_iter()
+                        .flat_map(|f| [f.name.into(), f.value.into()])
+                        .collect(),
+                )
+            }
+        }
     }
 
-    fn into_array(self) -> io::Result<PhpArray> {
-        let Self::Array(items) = self else {
-            return Err(io::Error::other("invalid request array"));
-        };
-        let mut array = PhpArray::with_capacity(items.len());
-        for (key, value) in items {
-            let value = match value {
-                Self::Int(value) => PhpValue::Int(value),
-                Self::String(value) => PhpValue::String(value),
-                value @ Self::Array(_) => PhpValue::from_array(value.into_array()?),
-            };
-            array.insert(key, value);
-        }
-        Ok(array)
+    fn read(
+        self,
+        input: &mut impl Read,
+        raw: &mut Vec<u8>,
+        mut remaining: usize,
+        max_vars: usize,
+        max_files: usize,
+    ) -> io::Result<RequestBody> {
+        Ok(match self {
+            Self::Empty => RequestBody::Empty,
+            Self::Raw | Self::UrlEncoded => {
+                let size = read_length(input, remaining)?;
+                // Avoid charging an earlier large allocation to a smaller request.
+                if raw.len() != size {
+                    *raw = Vec::new();
+                }
+                fill(input, raw, size)?;
+                let bytes = std::mem::take(raw).into();
+                if matches!(self, Self::Raw) {
+                    RequestBody::Raw(bytes)
+                } else {
+                    RequestBody::UrlEncoded(bytes)
+                }
+            }
+            Self::Multipart {
+                count,
+                files,
+                vars_exceeded,
+                files_exceeded,
+            } => {
+                if count > max_vars || files.len() > max_files {
+                    return Err(io::Error::other("multipart count exceeds limit"));
+                }
+                let mut fields = Vec::new();
+                let mut next = || -> io::Result<Vec<u8>> {
+                    let bytes = recv_frame(input, remaining)?;
+                    remaining -= bytes.len();
+                    Ok(bytes)
+                };
+                for _ in 0..count {
+                    fields.push(FormField {
+                        name: next()?,
+                        value: next()?,
+                    });
+                }
+                RequestBody::Multipart(MultipartData {
+                    fields,
+                    files,
+                    vars_exceeded,
+                    files_exceeded,
+                    uploads: Default::default(),
+                })
+            }
+        })
     }
 }
 
@@ -619,8 +777,7 @@ struct JobMeta {
     script_name: String,
     path_info: Option<String>,
     head: RequestHead,
-    post: Input,
-    files: Input,
+    body: BodyMeta,
     uploads: Vec<PathBuf>,
     request_id: String,
     received_at: SystemTime,
@@ -628,25 +785,31 @@ struct JobMeta {
 }
 
 impl JobMeta {
-    fn from_job(job: PhpJob, remaining_ms: u64) -> (Self, Vec<u8>) {
+    fn from_job(job: PhpJob, remaining_ms: u64) -> (Self, Vec<bytes::Bytes>) {
+        let (body, frames) = BodyMeta::split(job.body);
         (
             Self {
                 script: job.script,
                 script_name: job.script_name,
                 path_info: job.path_info,
                 head: job.head,
-                post: Input::array(&job.post),
-                files: Input::array(&job.files),
+                body,
                 uploads: job.uploads,
                 request_id: job.request_id,
                 received_at: job.received_at,
                 remaining_ms,
             },
-            job.raw_body,
+            frames,
         )
     }
 
-    fn into_job(self, raw_body: Vec<u8>, frame_started: Instant) -> io::Result<PhpJob> {
+    fn into_job(
+        self,
+        input: &mut impl Read,
+        cfg: &AppConfig,
+        raw: &mut Vec<u8>,
+        frame_started: Instant,
+    ) -> io::Result<PhpJob> {
         #[cfg(feature = "ndx-ingress")]
         if let crate::request::RequestOrigin::Ndx { verified } = &self.head.origin
             && (!verified.valid(&self.head.method)
@@ -662,9 +825,13 @@ impl JobMeta {
             script_name: self.script_name,
             path_info: self.path_info,
             head: self.head,
-            post: self.post.into_array()?,
-            files: self.files.into_array()?,
-            raw_body,
+            body: self.body.read(
+                input,
+                raw,
+                cfg.http.max_body_mb as usize * MIB,
+                cfg.http.max_input_vars,
+                cfg.http.max_file_uploads,
+            )?,
             uploads: self.uploads,
             request_id: self.request_id,
             received_at: self.received_at,
@@ -676,6 +843,9 @@ impl JobMeta {
 
 #[derive(Serialize, Deserialize)]
 struct ResultMeta {
+    materialize_us: u64,
+    execution_us: u64,
+    counters: phc_vm::telemetry::Counts,
     #[cfg(feature = "ndx")]
     ndx: phc_ext::ndx::NdxMetrics,
     status: u16,
@@ -700,9 +870,87 @@ impl ResultMeta {
     }
 }
 
-struct BoundedBuffer(Vec<u8>, usize);
+const RETAIN: usize = 2 * MIB;
 
-impl Write for BoundedBuffer {
+// Retain initialized bytes between reads. Only the exact, fully read prefix
+// is exposed to a decoder. Discard oversized allocations even on errors.
+#[derive(Default)]
+struct Scratch(Vec<u8>);
+
+impl Scratch {
+    fn bounded<T>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> io::Result<T>) -> io::Result<T> {
+        let result = f(&mut self.0);
+        if self.0.capacity() > RETAIN {
+            self.0 = Vec::new();
+        }
+        result
+    }
+    fn send(&mut self, io: &mut impl Write, value: &impl Serialize, max: usize) -> io::Result<()> {
+        self.bounded(|buf| {
+            buf.clear();
+            serde_json::to_writer(BoundedBuffer(buf, max), value).map_err(io::Error::other)?;
+            send_frame(io, buf)
+        })
+    }
+    fn decode<T: DeserializeOwned>(&mut self, io: &mut impl Read, size: usize) -> io::Result<T> {
+        self.bounded(|buf| {
+            fill(io, buf, size)?;
+            serde_json::from_slice(buf).map_err(io::Error::other)
+        })
+    }
+}
+
+fn fill(io: &mut impl Read, buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    buf.resize(size, 0);
+    io.read_exact(buf)
+}
+
+// HTTP can retain a response after its worker has accepted another job.
+// Return at most one allocation per slot on final Bytes release.
+struct ResponseBuffer {
+    data: Vec<u8>,
+    slot: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl ResponseBuffer {
+    fn receive(
+        slot: &Arc<std::sync::Mutex<Vec<u8>>>,
+        io: &mut impl Read,
+        size: usize,
+    ) -> io::Result<bytes::Bytes> {
+        if !(64 * 1024..=RETAIN).contains(&size) {
+            let mut data = vec![0; size];
+            io.read_exact(&mut data)?;
+            return Ok(data.into());
+        }
+        let mut data = std::mem::take(&mut *slot.lock().unwrap());
+        fill(io, &mut data, size)?;
+        Ok(bytes::Bytes::from_owner(Self {
+            data,
+            slot: Arc::clone(slot),
+        }))
+    }
+}
+
+impl AsRef<[u8]> for ResponseBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for ResponseBuffer {
+    fn drop(&mut self) {
+        if self.data.capacity() <= RETAIN
+            && let Ok(mut slot) = self.slot.lock()
+        {
+            *slot = std::mem::take(&mut self.data);
+        }
+    }
+}
+
+struct BoundedBuffer<'a>(&'a mut Vec<u8>, usize);
+
+impl Write for BoundedBuffer<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.1 - self.0.len() {
             return Err(io::Error::other("worker metadata exceeds frame limit"));
@@ -717,9 +965,7 @@ impl Write for BoundedBuffer {
 }
 
 fn send_json(io: &mut impl Write, value: &impl Serialize, max: usize) -> io::Result<()> {
-    let mut buffer = BoundedBuffer(Vec::new(), max);
-    serde_json::to_writer(&mut buffer, value).map_err(io::Error::other)?;
-    send_frame(io, &buffer.0)
+    Scratch::default().send(io, value, max)
 }
 
 fn recv_json<T: DeserializeOwned>(io: &mut impl Read, max: usize) -> io::Result<T> {
@@ -751,28 +997,36 @@ fn send_frame(io: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 
 /// Internal child entry point. Only the parent owns listeners.
 pub fn run_supervised_worker() -> io::Result<()> {
-    let (mut cfg, base_dir): (AppConfig, PathBuf) =
+    let (mut cfg, base_dir, count): (AppConfig, PathBuf, usize) =
         recv_json(&mut io::stdin().lock(), CONFIG_LIMIT)?;
     cfg.base_dir = base_dir;
     cfg.validate_limits().map_err(io::Error::other)?;
-    if !cfg.server.is_supervised() {
+    if !cfg.is_supervised() {
         return Err(io::Error::other("missing supervised worker configuration"));
     }
     #[cfg(target_os = "openbsd")]
     platform::limit_child(&cfg)?;
     std::thread::Builder::new()
         .name("phc-supervised-php".into())
-        .stack_size(cfg.server.php_stack_mb * MIB)
-        .spawn(move || worker_loop(cfg))?
+        .stack_size(cfg.runtime.php_stack_mb * MIB)
+        .spawn(move || worker_loop(cfg, count))?
         .join()
         .map_err(|_| io::Error::other("supervised PHP thread panicked"))?
 }
 
-fn worker_loop(cfg: AppConfig) -> io::Result<()> {
-    let max_body = cfg.server.max_body_mb as usize * MIB;
-    let engine = Engine::new(Arc::new(cfg)).map_err(io::Error::other)?;
+fn worker_loop(cfg: AppConfig, count: usize) -> io::Result<()> {
     let mut input = io::stdin().lock();
+    let mut files = Vec::new();
+    for _ in 0..count {
+        let path = recv_json(&mut input, CONFIG_LIMIT)?;
+        let source = String::from_utf8(recv_frame(&mut input, phc_syntax::MAX_SOURCE_BYTES)?)
+            .map_err(io::Error::other)?;
+        files.push((path, source));
+    }
+    let engine = Engine::boot(Arc::new(cfg), true, Some(files)).map_err(io::Error::other)?;
     let mut output = io::BufWriter::new(io::stdout().lock());
+    let mut metadata = Scratch::default();
+    let mut raw = Vec::new();
     output.write_all(&READY)?;
     output.flush()?;
     loop {
@@ -782,22 +1036,38 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
         }
         let frame_started = Instant::now();
         let input = &mut first.as_slice().chain(&mut input);
-        let meta: JobMeta = recv_json(input, METADATA_LIMIT)?;
-        let body = recv_frame(input, max_body)?;
+        let size = read_length(input, METADATA_LIMIT)?;
+        let meta: JobMeta = metadata.decode(input, size)?;
+        let job = meta.into_job(input, &engine.cfg, &mut raw, frame_started)?;
         #[cfg(feature = "ndx-ingress")]
-        if let crate::request::RequestOrigin::Ndx { verified } = &meta.head.origin {
-            let (script, name) = crate::ingress::handler(&engine.cfg, &meta.head)
-                .ok_or_else(|| io::Error::other("unbound ingress job"))?;
-            if script != meta.script
-                || name != meta.script_name
-                || body.len() > 256 << 10
-                || (verified.service.consequence == 1 && !body.is_empty())
+        if let crate::request::RequestOrigin::Ndx { verified } = &job.head.origin {
+            let (script, name) =
+                crate::ingress::handler(&engine.cfg, &job.head, &engine.generation())
+                    .ok_or_else(|| io::Error::other("unbound ingress job"))?;
+            let len = match &job.body {
+                RequestBody::Empty => 0,
+                RequestBody::Raw(b) | RequestBody::UrlEncoded(b) => b.len(),
+                RequestBody::Multipart(_) => {
+                    return Err(io::Error::other("invalid ingress multipart"));
+                }
+            };
+            if script != job.script
+                || name != job.script_name
+                || len > 256 << 10
+                || (verified.service.consequence == 1 && len != 0)
             {
                 return Err(io::Error::other("invalid ingress script or body"));
             }
         }
-        let result = engine.execute(meta.into_job(body, frame_started)?);
+        let result =
+            engine.execute_cached(job, &engine.cache, &engine.generation(), Some(&mut raw));
+        if raw.capacity() > RETAIN {
+            raw = Vec::new();
+        }
         let meta = ResultMeta {
+            materialize_us: result.materialize_us,
+            execution_us: result.execution_us,
+            counters: phc_vm::telemetry::drain_worker(),
             #[cfg(feature = "ndx")]
             ndx: engine
                 .cfg
@@ -809,7 +1079,7 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
             diagnostics: result.diagnostics,
             failed: result.failed,
         };
-        send_json(&mut output, &meta, METADATA_LIMIT)?;
+        metadata.send(&mut output, &meta, METADATA_LIMIT)?;
         send_frame(&mut output, &result.body)?;
         output.flush()?;
     }
@@ -818,6 +1088,51 @@ fn worker_loop(cfg: AppConfig) -> io::Result<()> {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+    #[test]
+    fn form_payloads_stay_out_of_metadata() {
+        let raw = bytes::Bytes::from_static(b"v[]=first&v[]=second");
+        let (meta, frames) = BodyMeta::split(RequestBody::UrlEncoded(raw.clone()));
+        assert_eq!(frames, [raw]);
+        assert_eq!(serde_json::to_string(&meta).unwrap(), r#""UrlEncoded""#);
+
+        let (meta, frames) = BodyMeta::split(RequestBody::Multipart(MultipartData {
+            fields: vec![FormField {
+                name: b"v[]".to_vec(),
+                value: vec![255; 1 << 20],
+            }],
+            ..Default::default()
+        }));
+        assert!(serde_json::to_vec(&meta).unwrap().len() < 128);
+        let mut wire = Vec::new();
+        for frame in frames {
+            send_frame(&mut wire, &frame).unwrap();
+        }
+        assert!(
+            meta.read(&mut wire.as_slice(), &mut vec![], 1 << 20, 1, 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn response_ownership_and_retention() {
+        let slot = Default::default();
+        let a = ResponseBuffer::receive(&slot, &mut io::repeat(1), MIB).unwrap();
+        let b = ResponseBuffer::receive(&slot, &mut io::repeat(2), MIB).unwrap();
+        assert_eq!((a[0], b[0]), (1, 2));
+        let ptr = a.as_ptr();
+        drop(a);
+        let c = ResponseBuffer::receive(&slot, &mut io::repeat(3), MIB).unwrap();
+        assert_eq!(ptr, c.as_ptr());
+        assert_eq!((b[0], c[0]), (2, 3));
+        let mut scratch = Scratch::default();
+        assert!(
+            scratch
+                .decode::<String>(&mut io::empty(), RETAIN + 1)
+                .is_err()
+        );
+        assert!(scratch.0.capacity() <= RETAIN);
+    }
+
     #[test]
     fn checked_frame_reads() {
         let mut data = Vec::new();

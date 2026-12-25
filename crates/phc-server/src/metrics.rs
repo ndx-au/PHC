@@ -17,10 +17,12 @@ pub struct Metrics {
     #[cfg(feature = "ndx-ingress")]
     pub ingress_rejections: AtomicU64,
     #[cfg(feature = "ndx-ingress")]
+    pub ingress_admission_ns: AtomicU64,
+    #[cfg(feature = "ndx-ingress")]
     pub ingress_disconnects: AtomicU64,
     pub cancelled: AtomicU64,
-    stages_us: [AtomicU64; 3],
-    stages_count: [AtomicU64; 3],
+    stages_us: [AtomicU64; 4],
+    stages_count: [AtomicU64; 4],
     timeouts: AtomicU64,
     duration_buckets: [AtomicU64; BUCKETS_MS.len()],
     duration_sum_us: AtomicU64,
@@ -41,6 +43,8 @@ impl Default for Metrics {
             #[cfg(feature = "ndx-ingress")]
             ingress_rejections: AtomicU64::new(0),
             #[cfg(feature = "ndx-ingress")]
+            ingress_admission_ns: AtomicU64::new(0),
+            #[cfg(feature = "ndx-ingress")]
             ingress_disconnects: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
             stages_us: Default::default(),
@@ -55,6 +59,7 @@ impl Default for Metrics {
 
 pub struct Snapshot {
     pub cached_scripts: usize,
+    pub retained_bytes: u64,
     pub pool_size: usize,
     pub pool_busy: usize,
     pub pool_queued: usize,
@@ -82,7 +87,11 @@ impl Metrics {
     }
 
     pub fn observe_stage(&self, stage: usize, started: Instant) {
-        self.stages_us[stage].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.record_us(stage, started.elapsed().as_micros() as u64);
+    }
+
+    pub(crate) fn record_us(&self, stage: usize, us: u64) {
+        self.stages_us[stage].fetch_add(us, Ordering::Relaxed);
         self.stages_count[stage].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -109,6 +118,41 @@ impl Metrics {
     pub fn render(&self, snap: &Snapshot) -> String {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let mut o = String::new();
+        use phc_vm::telemetry::Counter::*;
+        for (name, counter) in [
+            ("phc_script_compiles_total", Script),
+            ("phc_script_compilations_total", Unit),
+            ("phc_function_compile_attempts_total", Function),
+        ] {
+            o.push_str(&format!(
+                "# TYPE {name} counter\n{name} {}\n",
+                counter.get()
+            ));
+        }
+        o.push_str("# TYPE phc_script_cache_total counter\n");
+        for (result, counter) in [("hit", Hit), ("miss", Miss), ("evict", Evict)] {
+            o.push_str(&format!(
+                "phc_script_cache_total{{result=\"{result}\"}} {}\n",
+                counter.get()
+            ));
+        }
+        o.push_str("# TYPE phc_sandbox_fs_ops_total counter\n");
+        for (op, counter) in [("stat", Stat), ("open", Open)] {
+            o.push_str(&format!(
+                "phc_sandbox_fs_ops_total{{op=\"{op}\"}} {}\n",
+                counter.get()
+            ));
+        }
+        o.push_str("# TYPE phc_lock_wait_seconds_total counter\n");
+        for (lock, counter) in [
+            ("script_cache", CacheWaitNs),
+            ("sandbox_roots", RootsWaitNs),
+        ] {
+            o.push_str(&format!(
+                "phc_lock_wait_seconds_total{{lock=\"{lock}\"}} {}\n",
+                counter.get() as f64 / 1e9
+            ));
+        }
         o.push_str("# TYPE phc_http_requests_total counter\n");
         for (class, count) in self.status.iter().enumerate().take(6).skip(1) {
             o.push_str(&format!(
@@ -138,7 +182,10 @@ impl Metrics {
         o.push_str(
             "# TYPE phc_stage_seconds_sum counter\n# TYPE phc_stage_seconds_count counter\n",
         );
-        for (i, stage) in ["body", "queue", "execution"].iter().enumerate() {
+        for (i, stage) in ["body_read", "queue", "materialize", "execution"]
+            .iter()
+            .enumerate()
+        {
             o.push_str(&format!("phc_stage_seconds_sum{{stage=\"{stage}\"}} {}\nphc_stage_seconds_count{{stage=\"{stage}\"}} {}\n", g(&self.stages_us[i]) as f64 / 1e6, g(&self.stages_count[i])));
         }
         for (name, kind, v) in [
@@ -147,6 +194,12 @@ impl Metrics {
                 "phc_ndx_ingress_rejections_total",
                 "counter",
                 g(&self.ingress_rejections),
+            ),
+            #[cfg(feature = "ndx-ingress")]
+            (
+                "phc_ndx_ingress_admission_nanoseconds_total",
+                "counter",
+                g(&self.ingress_admission_ns),
             ),
             #[cfg(feature = "ndx-ingress")]
             (
@@ -193,6 +246,11 @@ impl Metrics {
                 "phc_script_cache_entries",
                 "gauge",
                 snap.cached_scripts as u64,
+            ),
+            (
+                "phc_script_cache_retained_bytes",
+                "gauge",
+                snap.retained_bytes,
             ),
             ("phc_php_threads", "gauge", snap.pool_size as u64),
             ("phc_php_threads_busy", "gauge", snap.pool_busy as u64),

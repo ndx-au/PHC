@@ -1,5 +1,9 @@
 # Bounded request execution and application compatibility
 
+
+The 1.0 [configuration contract](operations.md) selects `runtime.backend` and
+separates HTTP admission, VM limits, code validation and OS supervision.
+
 **Status:** Proposal, 2026-11-19.
 
 PHC should offer a production deployment profile for a specific application release. An operator should be able to tell which PHP capabilities the release needs, what resource limits the server enforces when native code stalls, and which user workflows were verified under those limits. The proposed design combines a supervised pool of warm PHC workers, a request-local heap traversal shared by metering and collection, and a compatibility report that ties the evidence to a deployable build.
@@ -27,7 +31,7 @@ The comparison covers source at the linked revisions. phpr targets PHP 8.5.7. De
 
 ## Give each active request a killable worker
 
-Use a supervised Linux backend for the first production profile. Start a bounded number of children with safe Rust process APIs. Each child runs the existing engine on a dedicated PHP thread, processes one request at a time, and owns its parsed-script cache and optional worker bootstrap snapshot. It creates a fresh request isolate for each job. Per-process caches and database pools multiply with worker count, so size them against the aggregate service budget and measure warm-up and cache duplication.
+Use a supervised Linux backend for the first production profile. Start a bounded number of children with safe Rust process APIs. Each child runs the existing engine on a dedicated PHP thread, processes one request at a time, and owns its compiled cache and optional preloaded code. It creates a fresh request isolate for each job. Per-process caches and database pools multiply with worker count, so size them against the aggregate service budget and measure warm-up and cache duplication.
 
 Keep HTTP and FastCGI ingress, document-root routing, body limits, and staged uploads in the parent. Send a length-bounded, versioned job over private IPC with the remaining monotonic deadline, routed script metadata, and bounded request data. Validate response frames, headers, and sizes before delivering the existing buffered response. Retain the upload and admission leases until the child acknowledges completion or the supervisor confirms termination. A job whose deadline expires in the queue never starts. The worker stays unavailable while termination is pending.
 

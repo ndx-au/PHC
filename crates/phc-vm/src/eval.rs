@@ -103,13 +103,38 @@ pub struct ExecutionOutcome {
     pub fatal: Option<String>,
 }
 
-/// Declaration tables captured from a booted worker; cloned into each fresh request.
-#[derive(Debug, Clone, Default)]
-pub struct WarmState {
-    pub constants: IndexMap<String, PhpValue>,
-    pub autoloaders: Vec<PhpValue>,
-    pub functions: IndexMap<String, UserFunctionDef>,
-    pub classes: IndexMap<String, ClassDef>,
+/// Fully verified code pinned for one request. A closed set has no disk fallback.
+#[derive(Default)]
+pub struct FixedCode {
+    pub units: std::collections::HashMap<PathBuf, Arc<crate::compiled::CompiledUnit>>,
+    pub preload: Vec<(PathBuf, Arc<crate::compiled::CompiledUnit>)>,
+    pub closed: bool,
+    links: Arc<crate::layout::Links>,
+}
+
+impl FixedCode {
+    pub fn new(closed: bool) -> Self {
+        Self {
+            closed,
+            ..Self::default()
+        }
+    }
+
+    pub fn compile(&mut self, path: PathBuf, source: &str) -> Result<(), String> {
+        use crate::telemetry::Counter;
+        Counter::Script.increment();
+        let program = phc_syntax::parse_php_source(source, Some(path.clone()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let unit = crate::compiled::CompiledUnit::build(
+            Arc::new(program),
+            &self.links,
+            source.len() as u64,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        Counter::Unit.increment();
+        self.units.insert(path, unit);
+        Ok(())
+    }
 }
 
 const SUPERGLOBAL_NAMES: &[&str] = &[
@@ -132,14 +157,14 @@ pub struct OperatorCounts {
 
 /// All state for one PHP request. Dropping it releases every object, closure, reference cell
 /// and native resource the request created, in O(arena) time and without reference cycles.
-#[derive(Clone)]
 pub struct RequestIsolate {
+    /// Run the same verified instructions with generic operations and lookups.
+    pub disable_specialization: bool,
+    pub(crate) inline_caches: crate::specialization::InlineCaches,
     pub arena: ObjectArena,
     pub closures: ClosureArena,
     pub refs: RefArena,
-    pub(crate) property_refs: FxHashMap<(ObjectId, String), RefId>,
-    pub(crate) static_props: FxHashMap<String, IndexMap<String, PhpValue>>,
-    pub(crate) static_refs: FxHashMap<(String, String), RefId>,
+    pub(crate) native_static_slots: FxHashMap<String, IndexMap<String, VarSlot>>,
     pub(crate) global_refs: FxHashMap<String, RefId>,
     pub(crate) reference_constraints: FxHashMap<RefId, Vec<LBase>>,
     pub(crate) argument_paths: Option<Vec<crate::references::ArgumentPath>>,
@@ -147,10 +172,15 @@ pub struct RequestIsolate {
     pub resources: ResourceArena,
     pub superglobals: IndexMap<String, PhpValue>,
     pub frames: Vec<CallFrame>,
-    /// Optional counts of updates actually dispatched by the AST and bytecode.
+    /// Register update counts. The historical AST counter stays zero for report compatibility.
     pub operator_counts: Option<OperatorCounts>,
+    pub(crate) unwinds: Vec<crate::vm_dispatch::Transfer>,
+    pub(crate) native_frames: Vec<crate::native::NativeFrame>,
+    pub(crate) parked_registers: Vec<VarSlot>,
     pub(crate) bytecode_frames: Vec<crate::vm_dispatch::BytecodeFrame>,
     pub ctx_stack: Vec<Arc<FileCtx>>,
+    // Escaping declarations and closures must outlive eviction of their source.
+    generations: FxHashMap<crate::symbols::UnitId, Arc<crate::compiled::CompiledUnit>>,
     pub functions: IndexMap<String, UserFunctionDef>,
     pub classes: IndexMap<String, ClassDef>,
     pub constants: IndexMap<String, PhpValue>,
@@ -159,6 +189,7 @@ pub struct RequestIsolate {
     pub autoloading: HashSet<String>,
     pub included_files: HashSet<PathBuf>,
     pub extensions: Arc<ExtensionRegistry>,
+    native_classes: Box<[std::sync::OnceLock<Box<ClassDef>>]>,
     pub script_cache: ScriptCache,
     pub output: OutputBufferStack,
     pub response: ResponseMeta,
@@ -180,9 +211,7 @@ pub struct RequestIsolate {
     pub is_cli: bool,
     pub argv: Vec<String>,
     pub services: FxHashMap<TypeId, Arc<dyn Any + Send + Sync>>,
-    /// Classes declared during this request, as they were at declaration (for worker warm-up).
-    pub declared_classes: Vec<ClassDef>,
-    pub declared_functions: Vec<UserFunctionDef>,
+    fixed: Arc<FixedCode>,
     pub started_at: Instant,
     /// Per-request mutable state owned by extensions (json/preg last error, timezone, ...).
     pub ext_state: ExtState,
@@ -193,28 +222,17 @@ pub struct RequestIsolate {
     /// Set before extension shutdown hooks when the request ended in a fatal error
     /// (resource limit, uncaught engine failure); hooks must not persist partial state.
     pub request_failed: bool,
-    /// Set while a generator function is executing: `yield` collects into `generator_items`.
-    pub(crate) collecting_generator: bool,
-    pub(crate) generator_next_key: i64,
-    /// Sink for `(key, value)` pairs produced by `yield` in the active generator.
-    pub(crate) cached_heap_bytes: usize,
-    pub(crate) incremental_alloc_bytes: usize,
+    pub(crate) quota: phc_value::quota::Quota,
     pub(crate) peak_heap_bytes: usize,
     pub(crate) gc_alloc_count: usize,
-    pub(crate) reconciled_arena_len: usize,
-    pub(crate) native_allocation_charge: usize,
     pub(crate) constant_evaluations: Vec<(String, String)>,
-    pub(crate) generator_items: Option<Vec<(PhpValue, PhpValue)>>,
     /// Counter for anonymous-class unique names.
     pub(crate) anonymous_seq: usize,
     /// `class_alias` map: alias (lower) -> canonical original (lower).
     pub(crate) class_aliases: IndexMap<String, String>,
     pub(crate) in_error_handler: bool,
     pub(crate) active_fiber: Option<ObjectId>,
-    pub(crate) fiber_threads: usize,
-    next_memory_check: u64,
     pub(crate) plain_object_gc_at: Option<usize>,
-    plain_object_gc_claimed: bool,
     pub(crate) gc: crate::heap::GcState,
     pub(crate) returned_reference: Option<RefId>,
     pub(crate) native_reference_requested: bool,
@@ -249,14 +267,38 @@ impl ExtState {
 
 impl RequestIsolate {
     pub fn class_def(&self, key: &str) -> Option<&ClassDef> {
+        self.classes.get(key).or_else(|| {
+            let (i, _, frozen) = self.extensions.classes.get_full(key)?;
+            Some(
+                self.native_classes
+                    .get(i)?
+                    .get_or_init(|| Box::new(frozen.materialize()))
+                    .as_ref(),
+            )
+        })
+    }
+    pub(crate) fn static_slot(&self, owner: &str, prop: &str) -> Option<&VarSlot> {
         self.classes
-            .get(key)
-            .or_else(|| self.extensions.classes.get(key))
+            .get(owner)
+            .map(|c| &c.static_slots)
+            .or_else(|| self.native_static_slots.get(owner))?
+            .get(prop)
+    }
+    pub(crate) fn static_slots_mut(&mut self, owner: &str) -> &mut IndexMap<String, VarSlot> {
+        if let Some(c) = self.classes.get_mut(owner) {
+            &mut c.static_slots
+        } else {
+            self.native_static_slots
+                .entry(owner.to_string())
+                .or_default()
+        }
     }
     pub(crate) fn static_value(&self, owner: &str, prop: &str) -> Option<&PhpValue> {
-        self.static_props
-            .get(owner)
-            .and_then(|values| values.get(prop))
+        self.static_slot(owner, prop)
+            .and_then(|slot| match slot {
+                VarSlot::Value(v) => Some(v),
+                VarSlot::Ref(id) => self.refs.get(*id),
+            })
             .or_else(|| self.class_def(owner)?.static_properties.get(prop))
     }
 
@@ -266,9 +308,7 @@ impl RequestIsolate {
             arena: ObjectArena::default(),
             closures: ClosureArena::with_key(),
             refs: RefArena::with_key(),
-            property_refs: Default::default(),
-            static_props: Default::default(),
-            static_refs: Default::default(),
+            native_static_slots: Default::default(),
             global_refs: Default::default(),
             reference_constraints: Default::default(),
             argument_paths: None,
@@ -276,8 +316,15 @@ impl RequestIsolate {
             resources: ResourceArena::new(),
             superglobals: IndexMap::new(),
             frames: vec![CallFrame::default()],
+            unwinds: Vec::new(),
+            disable_specialization: std::env::var_os("PHC_DISABLE_SPECIALIZATION")
+                .is_some_and(|v| v == "1"),
+            inline_caches: Default::default(),
+            native_frames: Vec::new(),
+            parked_registers: Vec::new(),
             bytecode_frames: Vec::new(),
             operator_counts: None,
+            generations: Default::default(),
             ctx_stack: vec![Arc::new(FileCtx::default())],
             functions: IndexMap::new(),
             classes,
@@ -286,6 +333,9 @@ impl RequestIsolate {
             autoloaders: Vec::new(),
             autoloading: HashSet::new(),
             included_files: HashSet::new(),
+            native_classes: (0..extensions.classes.len())
+                .map(|_| Default::default())
+                .collect(),
             extensions,
             script_cache,
             output: OutputBufferStack::new(),
@@ -308,31 +358,21 @@ impl RequestIsolate {
             is_cli: true,
             argv: Vec::new(),
             services: FxHashMap::default(),
-            declared_classes: Vec::new(),
-            declared_functions: Vec::new(),
+            fixed: Arc::default(),
             started_at: Instant::now(),
             ext_state: ExtState::default(),
             ext_roots: FxHashMap::default(),
             native_called_class: None,
             request_failed: false,
-            collecting_generator: false,
-            generator_next_key: 0,
-            cached_heap_bytes: 0,
-            incremental_alloc_bytes: 0,
+            quota: phc_value::quota::Quota::new(),
             peak_heap_bytes: 0,
             gc_alloc_count: 0,
-            reconciled_arena_len: 0,
-            native_allocation_charge: 0,
             constant_evaluations: Vec::new(),
-            generator_items: None,
             anonymous_seq: 0,
             class_aliases: IndexMap::new(),
             in_error_handler: false,
             active_fiber: None,
-            fiber_threads: 0,
-            next_memory_check: 0,
             plain_object_gc_at: None,
-            plain_object_gc_claimed: false,
             gc: crate::heap::GcState::default(),
             returned_reference: None,
             native_reference_requested: false,
@@ -356,16 +396,8 @@ impl RequestIsolate {
         }
     }
 
-    pub fn with_warm_state(mut self, warm: &WarmState) -> Self {
-        self.constants.extend(warm.constants.clone());
-        self.autoloaders = warm.autoloaders.clone();
-        for (k, v) in &warm.functions {
-            self.functions.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-        for (k, v) in &warm.classes {
-            self.classes.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-        self
+    pub fn bind_code(&mut self, code: Arc<FixedCode>) {
+        self.fixed = code;
     }
 
     // ----- host services -----
@@ -440,14 +472,9 @@ impl RequestIsolate {
         }
     }
 
-    pub fn set_var(&mut self, name: &str, value: PhpValue) {
-        let alloc = match &value {
-            PhpValue::String(s) => 24 + s.len(),
-            PhpValue::Array(a) => 48 + a.len() * 32,
-            _ => 0,
-        };
-        if alloc > 0 {
-            self.record_alloc(alloc);
+    pub fn set_var(&mut self, name: &str, mut value: PhpValue) {
+        if let PhpValue::String(text) = &mut value {
+            text.adopt(&self.quota);
         }
         if is_superglobal_name(name) {
             if name != "GLOBALS" {
@@ -605,12 +632,14 @@ impl RequestIsolate {
                         .get(prop)
                         .cloned()
                         .unwrap_or(PhpValue::Null);
-                    Ok(self
-                        .static_props
-                        .entry(owner.clone())
-                        .or_default()
+                    match self
+                        .static_slots_mut(owner)
                         .entry(prop.clone())
-                        .or_insert(initial))
+                        .or_insert(VarSlot::Value(initial))
+                    {
+                        VarSlot::Value(v) => Ok(v),
+                        VarSlot::Ref(_) => Err("unresolved static reference".into()),
+                    }
                 } else {
                     Err(format!(
                         "Access to undeclared static property {owner}::${prop}"
@@ -620,7 +649,7 @@ impl RequestIsolate {
             LBase::Prop(id, prop) => self
                 .arena
                 .get_mut(*id)
-                .map(|o| o.properties.entry(prop.clone()).or_insert(PhpValue::Null))
+                .and_then(|o| o.ensure_value(prop))
                 .ok_or_else(|| "object no longer exists".to_string()),
         }
     }
@@ -645,7 +674,7 @@ impl RequestIsolate {
             };
             cur = match dim {
                 Some(k) => arr.get_or_insert_null(k.clone()),
-                None => arr.push_get_mut(),
+                None => arr.get_or_insert_null(arr.append_key()?),
             };
         }
         Ok(cur)
@@ -671,7 +700,7 @@ impl RequestIsolate {
                 }
             }
             LBase::StaticProp(owner, prop) => self.static_value(owner, prop)?.clone(),
-            LBase::Prop(id, prop) => self.arena.get(*id)?.properties.get(prop)?.clone(),
+            LBase::Prop(id, prop) => self.arena.get(*id)?.value(prop)?.clone(),
         };
         for dim in &path.dims {
             let key = dim.as_ref()?;
@@ -692,26 +721,18 @@ impl RequestIsolate {
         if !self
             .arena
             .get_mut(id)
-            .is_some_and(|o| o.magic_sets.insert(name.to_string()))
+            .is_some_and(|o| o.enter_magic(crate::arena::Magic::Set, name.to_string()))
         {
             return Ok(false);
         }
         let result = self.call_method(id, "__set", vec![PhpValue::from_string(name), value]);
         if let Some(o) = self.arena.get_mut(id) {
-            o.magic_sets.remove(name);
+            o.leave_magic(crate::arena::Magic::Set, name);
         }
         result.map(|_| true)
     }
 
     pub fn write_path(&mut self, path: &LPath, value: PhpValue) -> Result<(), VmSignal> {
-        let alloc = match &value {
-            PhpValue::String(s) => 24 + s.len(),
-            PhpValue::Array(a) => 48 + a.len() * 32,
-            _ => 0,
-        };
-        if alloc > 0 {
-            self.record_alloc(alloc);
-        }
         if let (LBase::Var(name), [key]) = (&path.base, path.dims.as_slice())
             && !is_superglobal_name(name)
             && !name.starts_with('\0')
@@ -719,25 +740,58 @@ impl RequestIsolate {
                 self.frame_mut().vars.get_mut(name)
             && key.as_ref().is_none_or(|k| array.reference(k).is_none())
         {
-            let copied = if Arc::strong_count(array) > 1 {
-                array.len() * 32
-            } else {
-                0
-            };
             let array = Arc::make_mut(array);
-            let before = array.len();
+
             match key {
                 Some(k) => array.insert(k.clone(), value),
-                None => array.push(value),
+                None => match array.append_key() {
+                    Ok(k) => array.insert(k, value),
+                    Err(message) => return Err(self.throw_error("Error", message)),
+                },
             }
-            let growth = (array.len() - before)
-                * (32
-                    + match key {
-                        Some(ArrayKey::Str(k)) => k.len(),
-                        _ => 0,
-                    });
-            self.record_alloc(copied + growth);
             return Ok(());
+        }
+        if let Some((key, dims)) = path.dims.split_last() {
+            let parent = LPath {
+                base: path.base.clone(),
+                dims: dims.to_vec(),
+            };
+            if let Some(PhpValue::String(s)) = self.read_path(&parent) {
+                let Some(ArrayKey::Int(index)) = key else {
+                    return Err(self.throw_error("TypeError", "Invalid string offset"));
+                };
+                let mut bytes = s.into_bytes();
+                let pos = if *index < 0 {
+                    bytes.len() as i64 + index
+                } else {
+                    *index
+                };
+                let Ok(pos) = usize::try_from(pos) else {
+                    self.warn(&format!("Illegal string offset {index}"))?;
+                    return Ok(());
+                };
+                let replacement = self.to_bytes_string(&value)?;
+                let replacement = replacement.as_bytes();
+                let Some(&first) = replacement.first() else {
+                    return Err(self
+                        .throw_error("Error", "Cannot assign an empty string to a string offset"));
+                };
+                if replacement.len() > 1 {
+                    self.warn("Only the first byte will be assigned to the string offset")?;
+                }
+                if pos >= bytes.len() {
+                    self.check_budget(pos.saturating_add(1))?;
+                    bytes
+                        .try_reserve(pos - bytes.len() + 1)
+                        .map_err(|_| self.throw_error("Error", "String offset too large"))?;
+                    bytes.resize(pos + 1, b' ');
+                }
+                bytes[pos] = first;
+                return self.write_path(
+                    &parent,
+                    PhpValue::String(phc_value::PhpString::from_vec(bytes)),
+                );
+            }
         }
         let canonical = self.property_path(path);
         let path = &canonical;
@@ -766,14 +820,11 @@ impl RequestIsolate {
         let value = self.validate_property_write(path, value)?;
         if let (LBase::Prop(id, prop), true) = (&path.base, path.dims.is_empty()) {
             let (exists, class) = match self.arena.get(*id) {
-                Some(o) => (o.properties.contains_key(prop), o.class_name.clone()),
+                Some(o) => (o.has_property(prop), o.class_name.clone()),
                 None => (true, String::new()),
             };
             let declared = self.property_contract(&path.base).is_some();
-            let explicitly_unset = self
-                .arena
-                .get(*id)
-                .is_some_and(|o| o.unset_properties.contains(prop));
+            let explicitly_unset = self.arena.get(*id).is_some_and(|o| o.was_unset(prop));
             if !exists
                 && (!declared || explicitly_unset)
                 && self
@@ -787,21 +838,36 @@ impl RequestIsolate {
 
         let result = self.lvalue_mut(path).map(|slot| *slot = value);
         result.map_err(|m| self.throw_error("Error", &m))?;
-        if path.dims.is_empty()
-            && let LBase::Prop(id, name) = &path.base
-            && let Some(object) = self.arena.get_mut(*id)
-        {
-            object.unset_properties.remove(name);
-        }
-        if let LBase::Reference(id) = normalized.base {
-            self.mirror_property_reference(id);
-        }
         Ok(())
     }
 
     pub fn unset_path(&mut self, path: &LPath) -> Result<(), VmSignal> {
         let canonical = self.property_path(path);
         let path = &canonical;
+        if let LBase::Prop(id, key) = &path.base
+            && path.dims.is_empty()
+        {
+            let overloaded = match self.property_contract(&path.base) {
+                Some((owner, p, _)) => !self.property_visible(&owner, p.visibility),
+                None => self.arena.get(*id).is_some_and(|o| !o.has_property(key)),
+            };
+            let name = Self::property_display_name(key);
+            if overloaded
+                && self
+                    .find_method(&self.object_class_lower(*id), "__unset")
+                    .is_some()
+                && self
+                    .arena
+                    .get_mut(*id)
+                    .is_some_and(|o| o.enter_magic(crate::arena::Magic::Unset, name.into()))
+            {
+                let result = self.call_method(*id, "__unset", vec![PhpValue::from_string(name)]);
+                if let Some(o) = self.arena.get_mut(*id) {
+                    o.leave_magic(crate::arena::Magic::Unset, name);
+                }
+                return result.map(|_| ());
+            }
+        }
         self.property_access(&path.base)?;
         if let Some((owner, p, _)) = self.property_contract(&path.base)
             && p.is_readonly
@@ -822,16 +888,19 @@ impl RequestIsolate {
                 LBase::Reference(_) => {
                     return Err(self.throw_error("Error", "Cannot unset a reference cell directly"));
                 }
-                LBase::Var(name) => self.unset_var(name),
+                LBase::Var(name) => {
+                    let previous = self.read_var(name);
+                    self.unset_var(name);
+                    if let Some(PhpValue::Object(id)) = previous {
+                        let mut ctx = crate::CallContext::new(vec![], false, self.current_line);
+                        let result = self.finalize_unset_object(id, &mut ctx);
+                        self.drive_native(&mut ctx, result)?;
+                    }
+                }
                 LBase::Prop(id, prop) => {
                     self.detach_property_constraint(&path.base);
-                    self.property_refs.remove(&(*id, prop.clone()));
-                    let declared = self.property_contract(&path.base).is_some();
                     if let Some(o) = self.arena.get_mut(*id) {
-                        o.properties.shift_remove(prop);
-                        if declared {
-                            o.unset_properties.insert(prop.clone());
-                        }
+                        o.remove_property(prop);
                     }
                 }
                 LBase::StaticProp(..) => {
@@ -867,6 +936,18 @@ impl RequestIsolate {
     /// Raises a PHP warning/notice/deprecation, honouring `@`, `error_reporting()` and
     /// `set_error_handler()`. A user handler may throw (e.g. `ErrorException`), which propagates.
     pub fn raise(&mut self, level: i64, message: &str) -> Result<(), VmSignal> {
+        let mut ctx = crate::CallContext::new(vec![], false, self.current_line);
+        let result = self.raise_native(level, message, &mut ctx, PhpValue::Null);
+        self.drive_native(&mut ctx, result).map(|_| ())
+    }
+
+    pub(crate) fn raise_native(
+        &mut self,
+        level: i64,
+        message: &str,
+        ctx: &mut crate::CallContext,
+        success: PhpValue,
+    ) -> Result<PhpValue, VmSignal> {
         let file = self.current_file();
         let line = self.current_line;
         self.last_error = Some(LastError {
@@ -876,29 +957,42 @@ impl RequestIsolate {
             line,
         });
         if self.silence_depth > 0 {
-            return Ok(());
+            return Ok(success);
         }
         if !self.in_error_handler
             && let Some(handler) = self.error_handlers.last().cloned()
             && !handler.is_null()
         {
             self.in_error_handler = true;
-            let r = self.call_callable(
-                &handler,
+            let message = message.to_owned();
+            return ctx.invoke(
+                handler,
                 vec![
                     PhpValue::Int(level),
-                    PhpValue::from_string(message),
+                    PhpValue::from_string(&message),
                     PhpValue::from_string(&file),
                     PhpValue::Int(i64::from(line)),
                 ],
+                move |iso, _, result| {
+                    iso.in_error_handler = false;
+                    if matches!(result?.0, PhpValue::Bool(false)) {
+                        iso.report_error(level, &message, &file, line)?;
+                    }
+                    Ok(success)
+                },
             );
-            self.in_error_handler = false;
-            match r {
-                Ok(v) if !matches!(v, PhpValue::Bool(false)) => return Ok(()),
-                Ok(_) => {}
-                Err(e) => return Err(e),
-            }
         }
+        self.report_error(level, message, &file, line)?;
+        Ok(success)
+    }
+
+    fn report_error(
+        &mut self,
+        level: i64,
+        message: &str,
+        file: &str,
+        line: u32,
+    ) -> Result<(), VmSignal> {
         if self.error_reporting & level == 0 {
             return Ok(());
         }
@@ -998,16 +1092,12 @@ impl RequestIsolate {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "Error".to_string());
         let mut obj = PhpObject::new(class_name);
-        obj.properties
-            .insert("message".into(), PhpValue::from_string(message));
-        obj.properties.insert("code".into(), PhpValue::Int(code));
-        obj.properties
-            .insert("file".into(), PhpValue::from_string(self.current_file()));
-        obj.properties
-            .insert("line".into(), PhpValue::Int(i64::from(self.current_line)));
-        obj.properties.insert("previous".into(), PhpValue::Null);
-        obj.properties
-            .insert("trace".into(), self.exception_trace());
+        obj.initialize_property("message".into(), PhpValue::from_string(message));
+        obj.initialize_property("code".into(), PhpValue::Int(code));
+        obj.initialize_property("file".into(), PhpValue::from_string(self.current_file()));
+        obj.initialize_property("line".into(), PhpValue::Int(i64::from(self.current_line)));
+        obj.initialize_property("previous".into(), PhpValue::Null);
+        obj.initialize_property("trace".into(), self.exception_trace());
         self.arena.insert(obj)
     }
 
@@ -1025,35 +1115,27 @@ impl RequestIsolate {
     // ----- limits -----
 
     #[inline]
-    pub(crate) fn record_alloc(&mut self, bytes: usize) {
-        self.incremental_alloc_bytes = self.incremental_alloc_bytes.saturating_add(bytes);
-        let cur = self.current_estimated_bytes();
-        if cur > self.peak_heap_bytes {
-            self.peak_heap_bytes = cur;
-        }
-    }
-
-    #[inline]
     pub fn current_estimated_bytes(&self) -> usize {
-        self.cached_heap_bytes
-            .saturating_add(self.incremental_alloc_bytes)
-            .saturating_add(self.arena.growth)
-            .saturating_add(self.native_allocation_charge)
+        self.quota
+            .bytes()
+            .saturating_add(self.raw_body.capacity())
+            .saturating_add(self.arena.estimated_bytes())
             .saturating_add(self.resources.estimated_bytes())
+            .saturating_add(self.frames.capacity() * size_of::<CallFrame>())
+            .saturating_add(
+                self.bytecode_frames.capacity() * size_of::<crate::vm_dispatch::BytecodeFrame>(),
+            )
+            .saturating_add(self.native_frames.capacity() * size_of::<crate::native::NativeFrame>())
+            .saturating_add(self.parked_registers.capacity() * size_of::<VarSlot>())
+            .saturating_add(self.unwinds.capacity() * size_of::<crate::vm_dispatch::Transfer>())
+            .saturating_add(self.closures.capacity() * size_of::<crate::PhpClosure>())
+            .saturating_add(self.refs.capacity() * size_of::<PhpValue>())
             .saturating_add(self.output.total_len())
     }
 
     pub fn reconcile_memory_accounting(&mut self) {
-        let used = self.estimate_memory();
-        self.cached_heap_bytes = used;
-        self.arena.growth = 0;
-        self.incremental_alloc_bytes = 0;
-        self.native_allocation_charge = 0;
         self.gc_alloc_count = 0;
-        self.reconciled_arena_len = self.arena.len();
-        if used > self.peak_heap_bytes {
-            self.peak_heap_bytes = used;
-        }
+        self.reported_memory_usage();
     }
 
     pub fn check_budget(&mut self, additional: usize) -> Result<(), VmSignal> {
@@ -1066,7 +1148,8 @@ impl RequestIsolate {
                 } else {
                     self.reconcile_memory_accounting();
                 }
-                if self.cached_heap_bytes.saturating_add(additional) > self.limits.max_memory_bytes
+                if self.current_estimated_bytes().saturating_add(additional)
+                    > self.limits.max_memory_bytes
                 {
                     return Err(VmError::MemoryLimitExceeded {
                         line: self.current_line,
@@ -1078,33 +1161,11 @@ impl RequestIsolate {
         Ok(())
     }
 
-    /// Reserve bounded native output without walking the entire request heap
-    /// for each tiny operation. The scan interval shrinks as the cached heap
-    /// approaches its quota, with immediate checks at the quota boundary.
     pub fn reserve_native(&mut self, additional: usize) -> Result<(), VmSignal> {
-        self.check_control_budget()?;
-        if self.limits.max_memory_bytes == 0 {
-            return Ok(());
-        }
-        let charge = self.native_allocation_charge.saturating_add(additional);
-        let headroom = self
-            .limits
-            .max_memory_bytes
-            .saturating_sub(self.cached_heap_bytes);
-        let scan_interval = (headroom / 4).clamp(64 * 1024, 256 * 1024);
-        if self.limits.current_ticks >= self.next_memory_check
-            || charge >= scan_interval
-            || charge > headroom
-        {
-            self.check_budget(additional)?;
-            self.native_allocation_charge = additional;
-        } else {
-            self.native_allocation_charge = charge;
-        }
-        Ok(())
+        self.check_budget(additional)
     }
 
-    fn check_control_budget(&self) -> Result<(), VmSignal> {
+    pub(crate) fn check_control_budget(&self) -> Result<(), VmSignal> {
         if self.output.exhausted {
             return Err(VmError::MemoryLimitExceeded {
                 line: self.current_line,
@@ -1177,14 +1238,6 @@ impl RequestIsolate {
                 let used = self.current_estimated_bytes();
                 if used >= limit {
                     self.check_budget(0)?;
-                } else if used >= limit - limit / 4
-                    && self
-                        .incremental_alloc_bytes
-                        .saturating_add(self.arena.growth)
-                        >= (limit / 32).max(64 * 1024)
-                {
-                    self.reconcile_memory_accounting();
-                    self.check_budget(0)?;
                 }
             }
         }
@@ -1210,52 +1263,8 @@ impl RequestIsolate {
         self.peak_heap_bytes = self.current_estimated_bytes();
     }
 
-    /// Coarse heap estimate used for the per-isolate memory quota. Walks live data
-    /// iteratively (arbitrarily deep arrays are fine) and counts each shared copy-on-write
-    /// array once.
     pub fn estimate_memory(&self) -> usize {
-        let mut total = self.closures.len() * 128
-            + self.output.total_len()
-            + self.resources.estimated_bytes()
-            + self.raw_body.len()
-            + self.diagnostics.iter().map(String::len).sum::<usize>();
-        let mut pending: Vec<&PhpValue> = Vec::new();
-        for o in self.arena.values() {
-            total +=
-                std::mem::size_of::<PhpObject>() + o.class_name.len() + o.properties.len() * 48;
-            total += o
-                .unset_properties
-                .iter()
-                .chain(&o.magic_sets)
-                .chain(&o.magic_gets)
-                .chain(&o.magic_issets)
-                .map(|name| name.len() + 48)
-                .sum::<usize>();
-            pending.extend(o.properties.values());
-        }
-        for slot in self.frames.iter().flat_map(|f| f.vars.values()) {
-            match slot {
-                VarSlot::Value(v) => pending.push(v),
-                VarSlot::Ref(_) => total += 16,
-            }
-        }
-        pending.extend(self.refs.values());
-        pending.extend(self.superglobals.values());
-        pending.extend(self.resources.php_values());
-        let mut seen_arrays: HashSet<usize> = HashSet::new();
-        while let Some(v) = pending.pop() {
-            match v {
-                PhpValue::String(s) => total += 24 + s.len(),
-                PhpValue::Array(a) => {
-                    if seen_arrays.insert(Arc::as_ptr(a) as usize) {
-                        total += 48 + a.len() * 32 + a.reference_slots().count() * 64;
-                        pending.extend(a.values());
-                    }
-                }
-                _ => total += 16,
-            }
-        }
-        total
+        self.current_estimated_bytes()
     }
 
     // ----- includes & program execution -----
@@ -1286,7 +1295,32 @@ impl RequestIsolate {
             IncludeKind::IncludeOnce => "include_once",
         };
         let is_require = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
-        let Some(path) = self.resolve_include_path(raw_path) else {
+        let fixed = &self.fixed;
+        let lookup = |p: PathBuf| {
+            let p = crate::sapi::normalize_lexically(&p);
+            fixed.units.contains_key(&p).then_some(p)
+        };
+        let pinned = if fixed.units.is_empty() {
+            None
+        } else {
+            lookup(self.cwd.join(raw_path))
+                .or_else(|| lookup(self.current_ctx().dir()?.join(raw_path)))
+        };
+        let resolved = if pinned.is_some() || fixed.closed {
+            Ok(pinned)
+        } else {
+            self.script_cache.resolve_code(self, raw_path)
+        };
+        let Some(canon) = (match resolved {
+            Ok(path) => path,
+            Err(msg) => {
+                if is_require {
+                    return Err(self.fatal(msg));
+                }
+                self.warn(&format!("{fn_name}(): {msg}"))?;
+                return Ok(PhpValue::Bool(false));
+            }
+        }) else {
             let msg =
                 format!("{fn_name}({raw_path}): Failed to open stream: No such file or directory");
             if is_require {
@@ -1297,54 +1331,45 @@ impl RequestIsolate {
             self.warn(&msg)?;
             return Ok(PhpValue::Bool(false));
         };
-        let path = match self.sandbox.check_path(&path) {
-            Ok(p) => p,
-            Err(msg) => {
-                if is_require {
-                    return Err(self.fatal(msg));
-                }
-                self.warn(&format!("{fn_name}(): {msg}"))?;
-                return Ok(PhpValue::Bool(false));
-            }
-        };
-        let canon = path.canonicalize().unwrap_or(path);
         if matches!(kind, IncludeKind::RequireOnce | IncludeKind::IncludeOnce)
             && self.included_files.contains(&canon)
         {
             return Ok(PhpValue::Bool(true));
         }
         self.included_files.insert(canon.clone());
+        if let Some(unit) = self.fixed.units.get(&canon).cloned() {
+            return self.exec_with_context(unit.program.clone(), unit.ctx.clone(), &unit.entry);
+        }
         let program = match self.script_cache.load_script(&canon, &self.sandbox) {
             Ok(p) => p,
             Err(e) => {
                 return Err(self.throw_error("ParseError", &e.to_string()));
             }
         };
-        self.exec_with_context(program.0, program.1)
+        self.exec_with_context(program.program.clone(), program.ctx.clone(), &program.entry)
     }
 
     pub fn exec_program(&mut self, program: Arc<Program>) -> Result<PhpValue, VmSignal> {
-        let ctx = Arc::new(scan_file_ctx(
-            &program.statements,
-            program.file_path.clone(),
-            program.strict_types,
-            None,
-        ));
-        self.exec_with_context(program, ctx)
+        let unit = crate::compiled::CompiledUnit::build(program, &Arc::default(), 0)
+            .map_err(|e| self.fatal(format!("Bytecode verification failed: {e}")))?;
+        self.exec_with_context(unit.program.clone(), unit.ctx.clone(), &unit.entry)
     }
 
     fn exec_with_context(
         &mut self,
         program: Arc<Program>,
         ctx: Arc<FileCtx>,
+        entry: &crate::bytecode::VerifiedChunk,
     ) -> Result<PhpValue, VmSignal> {
+        let _scope = self.quota.enter();
+        if let Some(unit) = ctx.unit.compiled()
+            && unit.compiled_count() > 1
+        {
+            self.generations.entry(unit.unit_id()).or_insert(unit);
+        }
         self.ctx_stack.push(ctx);
         self.hoist_declarations(&program.statements);
-        let main_boundary = self.plain_object_gc_at.is_some()
-            && self.ctx_stack.len() == 2
-            && self.frames.len() == 1
-            && !std::mem::replace(&mut self.plain_object_gc_claimed, true);
-        let result = self.exec_block_with_boundaries(&program.statements, main_boundary);
+        let result = self.execute_verified_stmt_chunk(entry);
         self.ctx_stack.pop();
         match result {
             Ok(()) => Ok(PhpValue::Int(1)),
@@ -1377,22 +1402,23 @@ impl RequestIsolate {
             self.current_line
         ));
         let source = format!("<?php {code}");
+        crate::telemetry::Counter::Script.increment();
         let program = phc_syntax::parse_php_source(&source, Some(path))
             .map_err(|e| self.throw_error("ParseError", &e.to_string()))?;
-        let mut ctx = scan_file_ctx(
-            &program.statements,
-            program.file_path,
-            program.strict_types,
-            None,
-        );
+        let unit = crate::compiled::CompiledUnit::build(Arc::new(program), &Arc::default(), 0)
+            .map_err(|e| self.throw_error("ParseError", &e.to_string()))?;
+        if unit.compiled_count() > 1 {
+            self.generations.insert(unit.unit_id(), unit.clone());
+        }
+        let mut ctx = (*unit.ctx).clone();
         ctx.eval_source = true;
         self.ctx_stack.push(Arc::new(ctx));
         let function = self.frame_mut().function_name.take();
         let by_ref = std::mem::replace(&mut self.frame_mut().returns_reference, false);
         let returned = self.frame_mut().returned_reference.take();
         let line = self.current_line;
-        self.hoist_declarations(&program.statements);
-        let result = self.exec_block(&program.statements);
+        self.hoist_declarations(&unit.program.statements);
+        let result = self.execute_verified_stmt_chunk(&unit.entry);
         self.current_line = line;
         self.frame_mut().function_name = function;
         self.frame_mut().returns_reference = by_ref;
@@ -1410,6 +1436,7 @@ impl RequestIsolate {
 
     /// Runs `source` as the main script (used by tests, `phc run -r`, and embedding).
     pub fn execute_source(&mut self, source: &str, file_path: Option<PathBuf>) -> ExecutionOutcome {
+        crate::telemetry::Counter::Script.increment();
         match phc_syntax::parse_php_source(source, file_path) {
             Ok(program) => {
                 let program = Arc::new(program);
@@ -1433,13 +1460,26 @@ impl RequestIsolate {
 
     pub fn execute_main(&mut self, path: &Path) -> ExecutionOutcome {
         let path_str = path.display().to_string();
-        if let Ok(canon) = path.canonicalize()
+        let canon = if self.fixed.closed || self.fixed.units.contains_key(path) {
+            Some(path.to_owned())
+        } else {
+            path.canonicalize().ok()
+        };
+        if let Some(canon) = canon
             && let Some(dir) = canon.parent()
             && !self.is_cli
         {
             self.cwd = dir.to_path_buf();
         }
-        self.execute_main_with(move |iso| iso.include_file(&path_str, IncludeKind::Require))
+        self.execute_main_with(move |iso| {
+            let code = iso.fixed.clone();
+            for (name, unit) in &code.preload {
+                if iso.included_files.insert(name.clone()) {
+                    iso.exec_with_context(unit.program.clone(), unit.ctx.clone(), &unit.entry)?;
+                }
+            }
+            iso.include_file(&path_str, IncludeKind::Require)
+        })
     }
 
     fn execute_main_with<F>(&mut self, run: F) -> ExecutionOutcome
@@ -1595,8 +1635,7 @@ impl RequestIsolate {
             return "unknown exception".to_string();
         };
         let msg = obj
-            .properties
-            .get("message")
+            .value("message")
             .map(PhpValue::to_php_string)
             .unwrap_or_default();
         let (file, line) = self.exception_location(id);
@@ -1608,14 +1647,10 @@ impl RequestIsolate {
             return (String::new(), 0);
         };
         (
-            obj.properties
-                .get("file")
+            obj.value("file")
                 .map(PhpValue::to_php_string)
                 .unwrap_or_default(),
-            obj.properties
-                .get("line")
-                .map(PhpValue::to_int)
-                .unwrap_or(0),
+            obj.value("line").map(PhpValue::to_int).unwrap_or(0),
         )
     }
 
@@ -1634,6 +1669,8 @@ pub fn scan_file_ctx(
     namespace: Option<String>,
 ) -> FileCtx {
     let mut ctx = FileCtx {
+        unit: Default::default(),
+        links: Default::default(),
         eval_source: false,
         file_path,
         namespace,

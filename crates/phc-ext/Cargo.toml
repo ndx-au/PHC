@@ -48,7 +48,6 @@ tzdb_data.workspace = true
 ureq.workspace = true
 crc32fast.workspace = true
 url.workspace = true
-urlencoding.workspace = true
 rusqlite.workspace = true
 postgres.workspace = true
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls-ring"] }

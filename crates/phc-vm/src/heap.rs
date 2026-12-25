@@ -4,7 +4,7 @@ use crate::arena::VarSlot;
 use crate::eval::{LBase, RequestIsolate};
 use phc_value::{ArrayKey, ClosureId, ObjectId, PhpValue, RefId};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) const WEAK_KEYS_PROP: &str = "\0weak_keys";
@@ -83,7 +83,7 @@ enum Edge<'a> {
     Reference(RefId),
 }
 
-struct Trace<'a> {
+pub(crate) struct Trace<'a> {
     pending: Vec<Edge<'a>>,
     objects: HashSet<ObjectId>,
     closures: HashSet<ClosureId>,
@@ -117,6 +117,41 @@ impl RequestIsolate {
         })
     }
 
+    pub(crate) fn finalize_unset_object(
+        &mut self,
+        id: ObjectId,
+        ctx: &mut crate::CallContext,
+    ) -> Result<PhpValue, crate::VmSignal> {
+        if crate::fiber::is_suspended(self, id) {
+            if !self.trace_reachable(None).unwrap().objects.contains(&id) {
+                crate::fiber::close(self, id)?;
+            }
+            return Ok(PhpValue::Null);
+        }
+        if self.gc.finalized_objects.contains(&id)
+            || self
+                .find_method(&self.object_class_lower(id), "__destruct")
+                .is_none()
+        {
+            return Ok(PhpValue::Null);
+        }
+        // Trace the object's outgoing edges too. Cycles belong to the collector.
+        let mut trace = Trace::new(None);
+        if let Some(object) = self.arena.get(id) {
+            trace
+                .slots(object.slots().map(|(_, v)| v))
+                .expect("unbounded trace");
+        }
+        trace.walk(self).expect("unbounded trace");
+        if !trace.objects.contains(&id) {
+            self.gc.finalized_objects.insert(id);
+            return ctx.invoke(Self::destructor(id), vec![], |_, _, answer| {
+                answer.map(|_| PhpValue::Null)
+            });
+        }
+        Ok(PhpValue::Null)
+    }
+
     pub fn gc_enable(&mut self) {
         self.gc.enabled = true;
     }
@@ -148,17 +183,49 @@ impl RequestIsolate {
     /// Re-entrant calls (e.g. from inside `__destruct()`) return `Ok(0)` immediately without
     /// corrupting GC state or double-finalizing objects.
     pub fn collect_cycles(&mut self) -> Result<usize, crate::VmSignal> {
+        let mut ctx = crate::CallContext::new(vec![], false, self.current_line);
+        let outcome = self.collect_cycles_native(&mut ctx);
+        self.drive_native(&mut ctx, outcome)
+            .map(|value| value.to_int() as usize)
+    }
+
+    pub fn collect_cycles_native(
+        &mut self,
+        ctx: &mut crate::CallContext,
+    ) -> Result<PhpValue, crate::VmSignal> {
         if self.gc.running {
-            return Ok(0);
+            return Ok(PhpValue::Int(0));
         }
         self.gc.running = true;
-        let result = self.collect_cycles_inner();
-        self.gc.running = false;
+        let result = self.prepare_collection(ctx);
+        if ctx.pending.is_none() {
+            self.gc.running = false;
+        }
         result
     }
 
-    fn collect_cycles_inner(&mut self) -> Result<usize, crate::VmSignal> {
+    fn prepare_collection(
+        &mut self,
+        ctx: &mut crate::CallContext,
+    ) -> Result<PhpValue, crate::VmSignal> {
         let initial = self.trace_reachable(None).expect("unbounded trace");
+
+        let abandoned: Vec<_> = self
+            .arena
+            .iter()
+            .filter_map(|(id, _)| {
+                (!initial.objects.contains(&id) && crate::fiber::is_suspended(self, id))
+                    .then_some(id)
+            })
+            .collect();
+        for id in &abandoned {
+            crate::fiber::close(self, *id)?;
+        }
+        let initial = if abandoned.is_empty() {
+            initial
+        } else {
+            self.trace_reachable(None).unwrap()
+        };
 
         // Identify unreachable objects with `__destruct()` that have not yet been finalized.
         let to_finalize: Vec<ObjectId> = self
@@ -173,20 +240,60 @@ impl RequestIsolate {
             })
             .collect();
 
-        // Invoke `__destruct()` once per unreachable object.
-        for id in &to_finalize {
-            self.gc.finalized_objects.insert(*id);
-            self.call_method(*id, "__destruct", Vec::new())?;
+        if to_finalize.is_empty() {
+            return Ok(self.sweep(initial));
         }
+        self.resume_finalizers(ctx, to_finalize.into_iter())
+    }
 
-        // Resurrection recheck (PEP 442): re-trace from roots if any destructors ran,
-        // retaining any object resurrected during `__destruct()` and its transitive closure.
-        let reachable = if to_finalize.is_empty() {
-            initial
-        } else {
-            self.trace_reachable(None).expect("unbounded trace")
+    fn resume_finalizers(
+        &mut self,
+        ctx: &mut crate::CallContext,
+        mut pending: std::vec::IntoIter<ObjectId>,
+    ) -> Result<PhpValue, crate::VmSignal> {
+        let Some(id) = pending.next() else {
+            // A destructor may resurrect any part of its outgoing graph.
+            let live = self.trace_reachable(None).expect("unbounded trace");
+            let count = self.sweep(live);
+            self.gc.running = false;
+            return Ok(count);
         };
+        self.gc.finalized_objects.insert(id);
+        ctx.invoke(Self::destructor(id), vec![], move |iso, ctx, answer| {
+            if let Err(error) = answer {
+                iso.gc.running = false;
+                return Err(error);
+            }
+            iso.resume_finalizers(ctx, pending)
+        })
+    }
 
+    fn destructor(id: ObjectId) -> PhpValue {
+        PhpValue::from_array(phc_value::PhpArray::from_vec(vec![
+            PhpValue::Object(id),
+            PhpValue::from_string("__destruct"),
+        ]))
+    }
+
+    fn sweep(&mut self, reachable: ReachableGraph) -> PhpValue {
+        let garbage: Vec<_> = self
+            .arena
+            .iter()
+            .filter(|(id, _)| !reachable.objects.contains(id))
+            .filter_map(|(_, o)| o.native_resource())
+            .filter(|&rid| {
+                self.resources
+                    .get_downcast::<crate::fiber::FiberState>(rid)
+                    .is_some()
+                    || self
+                        .resources
+                        .get_downcast::<crate::language::GeneratorState>(rid)
+                        .is_some()
+            })
+            .collect();
+        for rid in garbage {
+            self.resources.remove(rid);
+        }
         let obj_before = self.arena.len();
         self.arena.retain(|id, _| reachable.objects.contains(&id));
         let reclaimed_objects = obj_before.saturating_sub(self.arena.len());
@@ -200,11 +307,11 @@ impl RequestIsolate {
         self.refs.retain(|id, _| reachable.references.contains(&id));
         let reclaimed_refs = ref_before.saturating_sub(self.refs.len());
 
-        self.property_refs.retain(|(owner, _), ref_id| {
-            reachable.objects.contains(owner) && reachable.references.contains(ref_id)
+        self.reference_constraints.retain(|id, owners| {
+            owners
+                .retain(|base| !matches!(base,LBase::Prop(o,_) if !reachable.objects.contains(o)));
+            reachable.references.contains(id) && !owners.is_empty()
         });
-        self.reference_constraints
-            .retain(|ref_id, _| reachable.references.contains(ref_id));
         self.gc
             .finalized_objects
             .retain(|id| self.arena.contains_key(*id));
@@ -216,7 +323,7 @@ impl RequestIsolate {
         self.gc.runs = self.gc.runs.saturating_add(1);
         self.gc.collected = self.gc.collected.saturating_add(reclaimed as u64);
         self.reconcile_memory_accounting();
-        Ok(reclaimed)
+        PhpValue::Int(reclaimed as i64)
     }
 
     fn clear_dead_weak_entries(&mut self) {
@@ -239,21 +346,20 @@ impl RequestIsolate {
                 let target_dead = self
                     .arena
                     .get(id)
-                    .and_then(|o| o.properties.get(WEAK_TARGET_PROP))
+                    .and_then(|o| o.value(WEAK_TARGET_PROP))
                     .is_some_and(|v| match v {
                         PhpValue::Object(tid) => !self.arena.contains_key(*tid),
                         PhpValue::Closure(tid) => !self.closures.contains_key(*tid),
                         _ => false,
                     });
                 if target_dead && let Some(obj) = self.arena.get_mut(id) {
-                    obj.properties
-                        .insert(WEAK_TARGET_PROP.to_string(), PhpValue::Null);
+                    obj.initialize_property(WEAK_TARGET_PROP.to_string(), PhpValue::Null);
                 }
             } else {
                 let dead_keys: Vec<ArrayKey> = self
                     .arena
                     .get(id)
-                    .and_then(|o| o.properties.get(WEAK_KEYS_PROP))
+                    .and_then(|o| o.value(WEAK_KEYS_PROP))
                     .and_then(|v| match v {
                         PhpValue::Array(a) => Some(a),
                         _ => None,
@@ -277,13 +383,12 @@ impl RequestIsolate {
                     && let Some(obj) = self.arena.get_mut(id)
                 {
                     for prop in [WEAK_KEYS_PROP, WEAK_VALUES_PROP] {
-                        if let Some(PhpValue::Array(arr)) = obj.properties.get(prop).cloned() {
+                        if let Some(PhpValue::Array(arr)) = obj.value(prop).cloned() {
                             let mut next = (*arr).clone();
                             for k in &dead_keys {
                                 next.remove(k);
                             }
-                            obj.properties
-                                .insert(prop.to_string(), PhpValue::from_array(next));
+                            obj.initialize_property(prop.to_string(), PhpValue::from_array(next));
                         }
                     }
                 }
@@ -382,21 +487,21 @@ impl<'a> Trace<'a> {
         Ok(())
     }
 
-    fn values(&mut self, values: impl IntoIterator<Item = &'a PhpValue>) -> Budget {
+    pub(crate) fn values(&mut self, values: impl IntoIterator<Item = &'a PhpValue>) -> Budget {
         for value in values {
             self.push(Edge::Value(value))?;
         }
         Ok(())
     }
 
-    fn reference_ids(&mut self, ids: impl IntoIterator<Item = RefId>) -> Budget {
+    pub(crate) fn reference_ids(&mut self, ids: impl IntoIterator<Item = RefId>) -> Budget {
         for id in ids {
             self.push(Edge::Reference(id))?;
         }
         Ok(())
     }
 
-    fn slots(&mut self, slots: impl IntoIterator<Item = &'a VarSlot>) -> Budget {
+    pub(crate) fn slots(&mut self, slots: impl IntoIterator<Item = &'a VarSlot>) -> Budget {
         for slot in slots {
             self.push(match slot {
                 VarSlot::Value(value) => Edge::Value(value),
@@ -406,8 +511,18 @@ impl<'a> Trace<'a> {
         Ok(())
     }
 
-    fn roots(&mut self, iso: &'a RequestIsolate) -> Budget {
-        for frame in &iso.frames {
+    pub(crate) fn object(&mut self, id: ObjectId) -> Budget {
+        self.push(Edge::Object(id))
+    }
+    pub(crate) fn execution(
+        &mut self,
+        frames: &'a [crate::eval::CallFrame],
+        transfers: &'a [crate::vm_dispatch::Transfer],
+        windows: &'a [VarSlot],
+        registers: &'a [crate::vm_dispatch::BytecodeFrame],
+        natives: &'a [crate::native::NativeFrame],
+    ) -> Budget {
+        for frame in frames {
             self.charge()?;
             self.slots(frame.vars.values())?;
             self.values(&frame.args)?;
@@ -417,42 +532,90 @@ impl<'a> Trace<'a> {
                 self.push(Edge::Object(object))?;
             }
         }
-        for bc_frame in &iso.bytecode_frames {
+        for transfer in transfers {
+            use crate::vm_dispatch::Transfer;
+            match transfer {
+                Transfer::Throw(id) => self.push(Edge::Object(*id))?,
+                Transfer::Return(Some(value)) => self.values([value])?,
+                _ => {}
+            }
+        }
+        self.slots(windows.iter())?;
+        for bc_frame in registers {
             self.charge()?;
             self.values(&bc_frame.locals)?;
-            self.values(&bc_frame.stack)?;
         }
+        for native in natives {
+            self.values(&native.ctx.args)?;
+            self.values(&native.ctx.scratch)?;
+            self.values(native.ctx.named_args.values())?;
+            self.values(native.ctx.ref_writebacks.values())?;
+            self.values([&native.request.callable])?;
+            for arg in native
+                .ctx
+                .argument_paths
+                .iter()
+                .chain(&native.request.paths)
+            {
+                if let Some(path) = &arg.path {
+                    self.path_root(&path.base)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn roots(&mut self, iso: &'a RequestIsolate) -> Budget {
+        self.execution(
+            &iso.frames,
+            &iso.unwinds,
+            &iso.parked_registers,
+            &iso.bytecode_frames,
+            &iso.native_frames,
+        )?;
         self.values(iso.superglobals.values())?;
         self.values(iso.constants.values())?;
         self.values(&iso.autoloaders)?;
         self.values(&iso.error_handlers)?;
         self.values(&iso.exception_handlers)?;
         self.reference_ids(iso.static_vars.values().copied())?;
-        self.reference_ids(iso.static_refs.values().copied())?;
         self.reference_ids(iso.global_refs.values().copied())?;
         self.reference_ids(iso.returned_reference)?;
         for resource in iso.resources.values() {
             self.charge()?;
-            self.values(resource.php_values())?;
+            if let Some(f) = resource.as_any().downcast_ref::<crate::fiber::FiberState>() {
+                if let Some(id) = f.running() {
+                    self.object(id)?;
+                }
+            } else if let Some(g) = resource
+                .as_any()
+                .downcast_ref::<crate::language::GeneratorState>()
+            {
+                if let Some(id) = g.running() {
+                    self.object(id)?;
+                }
+            } else {
+                self.values(resource.php_values())?;
+            }
         }
         for (callable, args) in &iso.shutdown_functions {
             self.push(Edge::Value(callable))?;
             self.values(args)?;
         }
-        for values in iso.static_props.values() {
-            self.values(values.values())?;
+        for values in iso.native_static_slots.values() {
+            self.slots(values.values())?;
         }
-        for class in iso.classes.values().chain(&iso.declared_classes) {
+        for class in iso.classes.values() {
             self.charge()?;
             self.values(class.static_properties.values())?;
+            self.slots(class.static_slots.values())?;
             self.values(class.constants.values())?;
             if let Some(defaults) = &class.resolved_defaults {
-                self.values(defaults.values())?;
-            }
-        }
-        if let Some(items) = &iso.generator_items {
-            for (key, value) in items {
-                self.values([key, value])?;
+                self.slots(
+                    defaults
+                        .iter()
+                        .filter_map(crate::arena::PropertyValue::present),
+                )?;
             }
         }
         if let Some(object) = iso.active_fiber {
@@ -472,7 +635,7 @@ impl<'a> Trace<'a> {
         Ok(())
     }
 
-    fn path_root(&mut self, base: &LBase) -> Budget {
+    pub(crate) fn path_root(&mut self, base: &LBase) -> Budget {
         match base {
             LBase::Prop(id, _) => self.push(Edge::Object(*id)),
             LBase::Reference(id) => self.push(Edge::Reference(*id)),
@@ -482,12 +645,6 @@ impl<'a> Trace<'a> {
 
     fn walk(&mut self, iso: &'a RequestIsolate) -> Budget {
         self.roots(iso)?;
-        let mut property_refs: HashMap<ObjectId, Vec<RefId>> = HashMap::new();
-        for ((owner, _), reference) in &iso.property_refs {
-            self.charge()?;
-            property_refs.entry(*owner).or_default().push(*reference);
-        }
-
         loop {
             while let Some(edge) = self.pending.pop() {
                 match edge {
@@ -496,25 +653,33 @@ impl<'a> Trace<'a> {
                         if let Some(object) = iso.arena.get(id)
                             && self.objects.insert(id)
                         {
-                            if object.class_name.eq_ignore_ascii_case("WeakReference") {
-                                for (name, val) in &object.properties {
-                                    if name != WEAK_TARGET_PROP {
-                                        self.push(Edge::Value(val))?;
-                                    }
+                            if let Some(rid) = object.native_resource() {
+                                if let Some(f) =
+                                    iso.resources.get_downcast::<crate::fiber::FiberState>(rid)
+                                {
+                                    f.trace(self)?;
                                 }
-                            } else if object.class_name.eq_ignore_ascii_case("WeakMap") {
-                                self.weak_maps.push(id);
-                                for (name, val) in &object.properties {
-                                    if name != WEAK_KEYS_PROP && name != WEAK_VALUES_PROP {
-                                        self.push(Edge::Value(val))?;
-                                    }
-                                }
-                            } else {
-                                self.values(object.properties.values())?;
-                                if let Some(references) = property_refs.get(&id) {
-                                    self.reference_ids(references.iter().copied())?;
+                                if let Some(g) = iso
+                                    .resources
+                                    .get_downcast::<crate::language::GeneratorState>(rid)
+                                {
+                                    g.trace(self)?;
                                 }
                             }
+                            let weak = object.class_name.eq_ignore_ascii_case("WeakReference");
+                            let map = object.class_name.eq_ignore_ascii_case("WeakMap");
+                            if map {
+                                self.weak_maps.push(id);
+                            }
+                            self.slots(object.slots().filter_map(|(k, slot)| {
+                                if weak && k == WEAK_TARGET_PROP
+                                    || map && (k == WEAK_KEYS_PROP || k == WEAK_VALUES_PROP)
+                                {
+                                    None
+                                } else {
+                                    Some(slot)
+                                }
+                            }))?;
                         }
                     }
                     Edge::Reference(id) => {
@@ -522,12 +687,7 @@ impl<'a> Trace<'a> {
                             && self.references.insert(id)
                         {
                             self.push(Edge::Value(value))?;
-                            if let Some(constraints) = iso.reference_constraints.get(&id) {
-                                for base in constraints {
-                                    self.charge()?;
-                                    self.path_root(base)?;
-                                }
-                            }
+                            // Type constraints do not keep the owning object alive.
                         }
                     }
                     Edge::Value(PhpValue::Array(array))
@@ -558,10 +718,10 @@ impl<'a> Trace<'a> {
                 let Some(wm) = iso.arena.get(wm_id) else {
                     continue;
                 };
-                let Some(PhpValue::Array(keys_arr)) = wm.properties.get(WEAK_KEYS_PROP) else {
+                let Some(PhpValue::Array(keys_arr)) = wm.value(WEAK_KEYS_PROP) else {
                     continue;
                 };
-                let values_arr = match wm.properties.get(WEAK_VALUES_PROP) {
+                let values_arr = match wm.value(WEAK_VALUES_PROP) {
                     Some(PhpValue::Array(a)) => Some(a),
                     _ => None,
                 };
@@ -574,10 +734,10 @@ impl<'a> Trace<'a> {
                     if key_alive && self.traced_weak_entries.insert((wm_id, array_key.clone())) {
                         progressed = true;
                         if let Some(vals) = values_arr {
-                            if let Some(val) = vals.get(array_key) {
+                            if let Some(val) = vals.get(&array_key) {
                                 self.push(Edge::Value(val))?;
                             }
-                            if let Some(ref_id) = vals.reference(array_key) {
+                            if let Some(ref_id) = vals.reference(&array_key) {
                                 self.push(Edge::Reference(ref_id))?;
                             }
                         }
@@ -616,6 +776,48 @@ mod tests {
         assert_eq!(outcome.exit_code, 0, "{outcome:?}");
         assert_eq!(isolate.take_output(), b"kept");
         assert_eq!(isolate.arena.len(), 1202);
+    }
+
+    #[test]
+    fn dynamic_arrow_uses_snapshot_of_named_variable() {
+        let mut iso =
+            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
+        let result = iso.execute_source(
+            "<?php $x=42; $name='x'; $f=fn()=>$$name; $x=1; echo $f();",
+            None,
+        );
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(iso.take_output(), b"42");
+    }
+
+    #[test]
+    fn arrow_leaves_unrelated_array_unique() {
+        let mut iso =
+            RequestIsolate::new(Arc::new(crate::core_registry()), crate::ScriptCache::new());
+        let outcome = iso.execute_source(
+            "<?php
+            $large = [];
+            for ($i=0; $i<4096; $i+=1) { $large[] = $i; }
+            $f = fn($x) => $x+1;
+            $g = fn() => fn($large) => $large;
+            ",
+            None,
+        );
+        assert_eq!(outcome.exit_code, 0, "{outcome:?}");
+        let Some(VarSlot::Value(PhpValue::Array(a))) = iso.frame().vars.get("large") else {
+            panic!()
+        };
+        assert_eq!(Arc::strong_count(a), 1);
+        let before = Arc::as_ptr(a);
+        assert_eq!(
+            iso.execute_source("<?php $large[0] = 42;", None).exit_code,
+            0
+        );
+        let Some(VarSlot::Value(PhpValue::Array(a))) = iso.frame().vars.get("large") else {
+            panic!()
+        };
+        assert_eq!(before, Arc::as_ptr(a));
+        assert!(iso.closures.values().all(|c| c.captured.is_empty()));
     }
 
     #[test]

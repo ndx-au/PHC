@@ -157,7 +157,7 @@ pub enum ImportKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stmt {
-    InlineHtml(String),
+    InlineHtml(phc_value::PhpString),
     Echo(Vec<Expr>),
     Expr {
         expr: Expr,
@@ -277,6 +277,9 @@ pub struct CallArg {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArrayElement {
+    /// An empty position in a short destructuring pattern, distinct from literal null.
+    #[serde(default)]
+    pub omitted: bool,
     pub key: Option<Expr>,
     pub value: Expr,
     pub unpack: bool,
@@ -376,7 +379,7 @@ pub enum Expr {
     Int(i64),
     /// Stored as string bits or exact float string for Eq derive
     Float(Arc<str>),
-    String(Arc<str>),
+    String(phc_value::PhpString),
     InterpolatedString(Vec<Expr>),
     MagicConst(MagicConst),
     Constant(String),

@@ -1122,7 +1122,10 @@ fn php_debug_export(v: &PhpValue) -> String {
             }
         }
         PhpValue::String(s) => {
-            format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+            format!(
+                "'{}'",
+                s.to_utf8_lossy().replace('\\', "\\\\").replace('\'', "\\'")
+            )
         }
         PhpValue::Array(a) if a.is_empty() => "[]".into(),
         PhpValue::Array(_) => "Array".into(),
@@ -1265,7 +1268,7 @@ fn closure_reflect(
     if let Some(target) = &c.target {
         match target {
             PhpValue::String(s) => {
-                if let Some((class, method)) = s.split_once("::") {
+                if let Some((class, method)) = s.as_str().and_then(|s| s.split_once("::")) {
                     return (
                         method.to_string(),
                         None,

@@ -77,22 +77,19 @@ def exercise(binary, root, group):
     (public / 'shadow.php').write_text("<?php echo 'hijacked';")
     (public / 'asset').write_text('static')
     (public / 'dir').mkdir()
-    (root / 'boot.php').write_text("""<?php
-if (phc_ndx_peer() !== null) { throw new Exception('bootstrap authority'); }
-file_put_contents(__DIR__.'/booted','null');
-""")
+    (root / 'boot.php').write_text("<?php file_put_contents(__DIR__.'/booted','yes');")
     tcp, fcgi = port(), port()
     path = root / 'in.sock'
     config = root / 'phc.toml'
-    text = f"""[server]
+    text = f"""[http]
 document_root="public"
-mode="worker"
-workers=1
 listen="127.0.0.1:{tcp}"
 fastcgi_listen="127.0.0.1:{fcgi}"
+[runtime]
+workers=1
 {group.config if group else ''}
-[worker]
-bootstrap="boot.php"
+[code]
+preload=["boot.php"]
 [ndx.ingress]
 enabled=true
 socket="{path}"
@@ -131,7 +128,7 @@ handler="index.php"
     config.write_text(text)
     with running([binary, 'serve', config], root) as process:
         wait(process, lambda: request(tcp, '/_phc/health')[0] == 200)
-        assert (root / 'booted').read_text() == 'null'
+        assert not (root / 'booted').exists()
         conn = http.client.HTTPConnection('127.0.0.1', tcp, timeout=5)
         conn.request('GET', '/index.php', headers={'X-Ndx-Device-Id': 'fake', 'PHC_NDX_DEVICE_ID': 'fake'})
         assert json.loads(conn.getresponse().read()) == [None, False, False]
@@ -139,7 +136,7 @@ handler="index.php"
         data = mode0['fastcgi_get'](fcgi, b'/index.php', (
             (b'HTTP_X_NDX_DEVICE_ID', b'fake'), (b'PHC_NDX_DEVICE_ID', b'fake')))
         assert data.endswith(b'[null,false,false]'), data
-        print('PASS HTTP/FastCGI spoofing, bootstrap and invalid handlers')
+        print('PASS HTTP/FastCGI spoofing, preload and invalid handlers')
 
         def check(uri, vector='c1'):
             with send(path, frame(uri, vector)) as sock:

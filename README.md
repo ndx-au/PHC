@@ -12,7 +12,7 @@ PHC has passed documented application acceptance workloads for stock Drupal 11 (
 
 **Pre-release.** Suitable for evaluation, compatibility testing, and contributions. Production qualification is ongoing.
 
-[User Manual](docs/manual/README.md) · [Compatibility](docs/compatibility.md) · [PHP-to-PHP NDX Demo](examples/ndx-php-to-php/README.md) · [Security Model](SECURITY.md) · [Roadmap](ROADMAP.md)
+[User Manual](docs/manual/README.md) · [Compatibility](docs/compatibility.md) · [Extension matrix](docs/compatibility/extension-matrix.md) · [PHP-to-PHP NDX Demo](examples/ndx-php-to-php/README.md) · [Security Model](SECURITY.md) · [Roadmap](ROADMAP.md)
 
 ---
 
@@ -131,6 +131,7 @@ Full contributor gates are in [CONTRIBUTING.md](CONTRIBUTING.md).
 phc -r 'echo PHP_SAPI, "\n";'        # php-compatible CLI flags (-r, -f, -d, -l, -m, -v, --ini, -S)
 phc run script.php [args...]
 phc serve .                          # document root, or ./phc.toml
+phc check --config phc.toml
 phc serve phc.toml --listen 127.0.0.1:8080
 phc check src --exclude vendor
 phc compat-test tests/compat         # diff *.php against sibling *.expected
@@ -146,17 +147,24 @@ phc compat-test tests/phpt --phpt    # run upstream .phpt conformance tests
 `phc serve` looks for `phc.toml` in the given directory (or loads that file if you pass it). Relative paths in the file are resolved against the directory that contains it.
 
 ```toml
-[server]
+[http]
 listen = "127.0.0.1:8080"
 document_root = "public"
 front_controller = "index.php"
-# isolate (default) or worker
-mode = "isolate"
+
+max_in_flight = "auto"
+max_connections = "auto"
+[runtime]
+backend = "threads"
 workers = 8
-request_timeout_secs = 30
+queue = "auto"
+[code]
+validation = "checked"
+preload = []
 
 [limits]
-memory_mb = 128
+request_timeout_secs = 30
+request_memory_mb = 128
 max_ticks = 200000000
 max_call_depth = 8192
 
@@ -166,12 +174,12 @@ allow_network = false
 # Host env vars visible to getenv(); default is deny-all.
 # env_allowlist = ["APP_*", "PATH"]
 
-[session]
+[php.session]
 name = "PHPSESSID"
 cookie_httponly = true
 cookie_samesite = "Lax"
 
-[ini]
+[php.ini]
 display_errors = "0"
 ```
 
