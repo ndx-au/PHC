@@ -39,7 +39,7 @@ sha1 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 argon2 = "0.5"
