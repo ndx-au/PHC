@@ -365,6 +365,8 @@ pub fn resolve_real_path(path: &Path) -> PathBuf {
 
 #[derive(Debug, Clone)]
 pub struct ResourceLimits {
+    /// Shared with the HTTP disconnect guard. Hard cancellation remains independent.
+    pub ignore_user_abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub max_ticks: u64,
     pub current_ticks: u64,
@@ -386,6 +388,7 @@ impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
             max_ticks: 5_000_000,
+            ignore_user_abort: Default::default(),
             cancelled: Default::default(),
             current_ticks: 0,
             max_call_depth: 256,

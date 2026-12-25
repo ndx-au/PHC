@@ -42,6 +42,7 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("extension_loaded", extension_loaded),
         ("get_loaded_extensions", get_loaded_extensions),
         ("setlocale", setlocale),
+        ("ignore_user_abort", ignore_user_abort),
         ("connection_aborted", connection_state),
         ("connection_status", connection_state),
         ("gc_collect_cycles", gc_collect_cycles),
@@ -65,6 +66,16 @@ pub fn register(reg: &mut ExtensionRegistry) {
     for (name, f) in fns {
         reg.register_function(name, *f);
     }
+}
+
+fn ignore_user_abort(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    use std::sync::atomic::Ordering;
+    let flag = &iso.limits.ignore_user_abort;
+    let previous = match ctx.arg(0).filter(|v| !v.is_null()) {
+        Some(value) => flag.swap(value.to_bool(), Ordering::AcqRel),
+        None => flag.load(Ordering::Acquire),
+    };
+    Ok(PhpValue::Int(i64::from(previous)))
 }
 
 fn connection_state(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {

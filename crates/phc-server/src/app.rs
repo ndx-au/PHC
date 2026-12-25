@@ -190,14 +190,19 @@ impl AsRef<[u8]> for LeasedBody {
     }
 }
 struct CancelOnDrop {
+    ignore_user_abort: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "ndx")]
     wake: Arc<tokio::sync::Notify>,
     flag: Arc<std::sync::atomic::AtomicBool>,
     metrics: Arc<Metrics>,
     completed: bool,
+    timed_out: bool,
 }
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
+        if !self.completed && !self.timed_out && self.ignore_user_abort.load(Ordering::Acquire) {
+            return;
+        }
         self.flag.store(true, Ordering::Relaxed);
         #[cfg(feature = "ndx")]
         self.wake.notify_one();
@@ -609,11 +614,13 @@ impl App {
         let received_at = SystemTime::now();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut cancel = CancelOnDrop {
+            ignore_user_abort: Default::default(),
             #[cfg(feature = "ndx")]
             wake: Default::default(),
             flag: Arc::clone(&cancelled),
             metrics: Arc::clone(&self.metrics),
             completed: false,
+            timed_out: false,
         };
         let upload_dir = self.cfg.upload_dir();
         let body_timer = self.metrics.timer(0);
@@ -659,6 +666,7 @@ impl App {
             _ => Default::default(),
         };
         let job = PhpJob {
+            ignore_user_abort: Arc::clone(&cancel.ignore_user_abort),
             #[cfg(feature = "ndx")]
             wake: cancel.wake.clone(),
             script,
@@ -691,7 +699,11 @@ impl App {
         .await
         {
             Ok(r) => r.map_err(ExecutionError::Thread).and_then(|result| result),
-            Err(_) => return Response::text(504, "Gateway Timeout\n"),
+            Err(_) => {
+                // A server deadline must always cancel the worker.
+                cancel.timed_out = true;
+                return Response::text(504, "Gateway Timeout\n");
+            }
         };
         cancel.completed = true;
         match result {
@@ -779,5 +791,26 @@ mod admission_tests {
         assert_eq!(held[2].charge((32 << 20) + 1), Err(413));
         drop(held);
         assert_eq!(buffers.load(Ordering::Relaxed), 64 << 20);
+    }
+}
+
+#[test]
+fn client_disconnect_policy_cannot_suppress_server_deadlines() {
+    for (ignore, timed_out, expected) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(CancelOnDrop {
+            #[cfg(feature = "ndx")]
+            wake: Default::default(),
+            ignore_user_abort: Arc::new(std::sync::atomic::AtomicBool::new(ignore)),
+            flag: flag.clone(),
+            metrics: Default::default(),
+            completed: false,
+            timed_out,
+        });
+        assert_eq!(flag.load(Ordering::Relaxed), expected);
     }
 }

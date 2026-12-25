@@ -836,6 +836,7 @@ impl JobMeta {
             request_id: self.request_id,
             received_at: self.received_at,
             deadline: frame_started + Duration::from_millis(self.remaining_ms.min(1_800_000)),
+            ignore_user_abort: Default::default(),
             cancelled: Default::default(),
         })
     }

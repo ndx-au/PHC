@@ -148,6 +148,8 @@ pub struct RequestEnvelope {
     pub request_id: String,
     pub received_at: SystemTime,
     pub deadline: Instant,
+    /// Shared with the HTTP disconnect guard. Hard cancellation remains independent.
+    pub ignore_user_abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
