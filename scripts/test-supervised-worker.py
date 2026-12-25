@@ -188,6 +188,12 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
             assert all(int((leaf / "memory.max").read_text()) == 64 * 1024 * 1024 for leaf in leaves)
             assert metrics("memory_limit_bytes") == [64 * 1024 * 1024] * workers
             assert metrics("replacements_total") == [0] * workers
+            for name in ("executions", "compiles", "ipc_bytes", "ipc_transfer_nanoseconds",
+                         "ipc_roundtrip_nanoseconds"):
+                values = metrics(name + "_total")
+                assert len(values) == workers and sum(values) > 0, (name, values)
+            if not immutable:
+                assert sum(metrics("source_stats_total")) > 0
 
             def live_pids():
                 return group.pids(server.pid)
@@ -259,6 +265,7 @@ allow_proc_open = {str(PROCESS_GROUPS).lower()}
             replacement = replace(starting_pids)
             assert absent(worker), "deadline worker still present"
             assert sum(metrics("replacements_total")) == 1
+            assert sum(metrics("reaps_total")) == 1
             assert not list((root / "uploads").glob("*/*"))
             assert request(base + "/session.php", headers=session_headers) == (200, b"stored")
             print("Timeout returned 504, worker reaped, upload cleaned, and session recovered.")

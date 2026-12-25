@@ -95,6 +95,7 @@ impl Execution {
                 job,
                 runtime.cache.get_or_insert_with(|| engine.cache.clone()),
                 &generation,
+                None,
             )),
             #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
             Self::Supervised {
@@ -695,7 +696,7 @@ impl App {
                 Response {
                     status: r.status,
                     headers: r.headers,
-                    body: Bytes::from(r.body),
+                    body: r.body,
                 }
             }
             Err(ExecutionError::Thread(PoolError::Busy)) => {

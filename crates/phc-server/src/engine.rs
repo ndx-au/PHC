@@ -118,7 +118,7 @@ pub struct PhpResult {
     pub execution_us: u64,
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: bytes::Bytes,
     pub diagnostics: Vec<String>,
     pub failed: bool,
 }
@@ -433,13 +433,14 @@ impl Engine {
     /// Runs one request to completion. Never panics on PHP errors; the caller still wraps it
     /// in `catch_unwind` so an engine bug only fails this request.
     pub fn execute(&self, job: PhpJob) -> PhpResult {
-        self.execute_cached(job, &self.cache, &self.generation())
+        self.execute_cached(job, &self.cache, &self.generation(), None)
     }
     pub(crate) fn execute_cached(
         &self,
         job: PhpJob,
         cache: &ScriptCache,
         generation: &ApplicationGeneration,
+        recycle: Option<&mut Vec<u8>>,
     ) -> PhpResult {
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return PhpResult {
@@ -546,6 +547,12 @@ impl Engine {
         let outcome = iso.execute_main(&job.script);
         let failed = outcome.fatal.is_some() || outcome.uncaught.is_some() || iso.request_failed;
         let body = iso.take_output();
+        // Only take the allocation once all PHP stream users have released it.
+        if let Some(dest) = recycle
+            && let Ok(raw) = Arc::try_unwrap(std::mem::take(&mut iso.raw_body))
+        {
+            *dest = raw;
+        }
         let mut headers = std::mem::take(&mut iso.response.headers);
         if !headers
             .iter()
@@ -568,7 +575,7 @@ impl Engine {
             execution_us: run.elapsed().as_micros() as u64,
             status,
             headers,
-            body,
+            body: body.into(),
             diagnostics: std::mem::take(&mut iso.diagnostics),
             failed,
         }

@@ -527,6 +527,7 @@ impl FileStamp {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         crate::telemetry::Counter::Stat.increment();
+        crate::telemetry::Counter::SourceStat.increment();
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > phc_syntax::MAX_SOURCE_BYTES as u64 {
             return Err(std::io::Error::other(

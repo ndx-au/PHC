@@ -14,9 +14,10 @@ pub enum Counter {
     CacheWaitNs,
     RootsWaitNs,
     Unit,
+    SourceStat,
 }
-pub type Counts = [u64; 10];
-static COUNTERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub type Counts = [u64; 11];
+static COUNTERS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 impl Counter {
     pub(crate) fn increment(self) {

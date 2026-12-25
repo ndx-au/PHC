@@ -26,12 +26,21 @@ pub(crate) struct Supervisor {
     generation: Arc<ApplicationGeneration>,
     pub(crate) metrics: Arc<WorkerMetrics>,
     worker: Option<Worker>,
+    scratch: Scratch,
+    responses: Arc<std::sync::Mutex<Vec<u8>>>,
     retry_at: Instant,
 }
 
 pub(crate) struct WorkerMetrics {
     isolation: platform::Isolation,
     replacements: AtomicU64,
+    ipc_transfer_nanoseconds: AtomicU64,
+    ipc_roundtrip_nanoseconds: AtomicU64,
+    ipc_bytes: AtomicU64,
+    executions: AtomicU64,
+    source_stats: AtomicU64,
+    compiles: AtomicU64,
+    reaps: AtomicU64,
 }
 
 pub(crate) fn render_worker_metrics(output: &mut String, slots: &[Arc<WorkerMetrics>]) {
@@ -52,6 +61,35 @@ type WorkerMetric = (
 );
 
 const WORKER_METRICS: &[WorkerMetric] = &[
+    (
+        "phc_supervised_worker_ipc_transfer_nanoseconds_total",
+        "counter",
+        |slot| Ok(slot.ipc_transfer_nanoseconds.load(Ordering::Relaxed)),
+    ),
+    (
+        "phc_supervised_worker_ipc_roundtrip_nanoseconds_total",
+        "counter",
+        |slot| Ok(slot.ipc_roundtrip_nanoseconds.load(Ordering::Relaxed)),
+    ),
+    ("phc_supervised_worker_ipc_bytes_total", "counter", |slot| {
+        Ok(slot.ipc_bytes.load(Ordering::Relaxed))
+    }),
+    (
+        "phc_supervised_worker_executions_total",
+        "counter",
+        |slot| Ok(slot.executions.load(Ordering::Relaxed)),
+    ),
+    (
+        "phc_supervised_worker_source_stats_total",
+        "counter",
+        |slot| Ok(slot.source_stats.load(Ordering::Relaxed)),
+    ),
+    ("phc_supervised_worker_compiles_total", "counter", |slot| {
+        Ok(slot.compiles.load(Ordering::Relaxed))
+    }),
+    ("phc_supervised_worker_reaps_total", "counter", |slot| {
+        Ok(slot.reaps.load(Ordering::Relaxed))
+    }),
     #[cfg(target_os = "linux")]
     ("phc_supervised_worker_memory_bytes", "gauge", |slot| {
         slot.isolation.read_number("memory.current")
@@ -347,8 +385,17 @@ impl Supervisor {
             metrics: Arc::new(WorkerMetrics {
                 isolation,
                 replacements: AtomicU64::new(0),
+                ipc_transfer_nanoseconds: AtomicU64::new(0),
+                ipc_roundtrip_nanoseconds: AtomicU64::new(0),
+                ipc_bytes: AtomicU64::new(0),
+                executions: AtomicU64::new(0),
+                source_stats: AtomicU64::new(0),
+                compiles: AtomicU64::new(0),
+                reaps: AtomicU64::new(0),
             }),
             worker: None,
+            scratch: Scratch::default(),
+            responses: Default::default(),
             retry_at: Instant::now(),
         };
         supervisor.start(Instant::now() + Duration::from_secs(30), &[], false)?;
@@ -399,6 +446,7 @@ impl Supervisor {
             }
             let mut ipc = Transfer {
                 stream: &mut worker.stream,
+                bytes: 0,
                 deadline,
                 cancel,
             };
@@ -473,6 +521,7 @@ impl Supervisor {
         let response = (|| {
             let mut ipc = Transfer {
                 stream: &mut worker.stream,
+                bytes: 0,
                 deadline,
                 cancel: &cancel,
             };
@@ -481,19 +530,44 @@ impl Supervisor {
                 .as_millis()
                 .max(1) as u64;
             let (meta, body) = JobMeta::from_job(job, remaining);
-            send_json(&mut ipc, &meta, METADATA_LIMIT)?;
+            let started = Instant::now();
+            self.scratch.send(&mut ipc, &meta, METADATA_LIMIT)?;
             for frame in body {
                 send_frame(&mut ipc, &frame)?;
             }
             drop(meta);
-            let meta: ResultMeta = recv_json(&mut ipc, METADATA_LIMIT)?;
+            let sent = started.elapsed();
+            // Exclude the wait for PHP from transfer time. The round trip includes it.
+            let len = read_length(&mut ipc, METADATA_LIMIT)?;
+            let receiving = Instant::now();
+            let meta: ResultMeta = self.scratch.decode(&mut ipc, len)?;
             meta.validate()?;
-            phc_vm::telemetry::merge_worker(meta.counters);
+
             #[cfg(feature = "ndx")]
             if let Some(policy) = self.cfg.outbound() {
                 policy.metrics().merge(meta.ndx, policy);
             }
-            let body = recv_frame(&mut ipc, self.cfg.limits.request_memory_mb * MIB)?;
+            let size = read_length(&mut ipc, self.cfg.limits.request_memory_mb * MIB)?;
+            let body = ResponseBuffer::receive(&self.responses, &mut ipc, size)?;
+            use phc_vm::telemetry::Counter;
+            let metrics = &self.metrics;
+            metrics.ipc_bytes.fetch_add(ipc.bytes, Ordering::Relaxed);
+            metrics.ipc_transfer_nanoseconds.fetch_add(
+                (sent + receiving.elapsed()).as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            metrics
+                .ipc_roundtrip_nanoseconds
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            metrics.executions.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .compiles
+                .fetch_add(meta.counters[Counter::Unit as usize], Ordering::Relaxed);
+            metrics.source_stats.fetch_add(
+                meta.counters[Counter::SourceStat as usize],
+                Ordering::Relaxed,
+            );
+            phc_vm::telemetry::merge_worker(meta.counters);
             if stopped(deadline, &cancel) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "worker deadline"));
             }
@@ -538,6 +612,9 @@ impl Supervisor {
                 monitor.stop();
             }
             self.metrics.isolation.terminate(&mut worker.child);
+            if matches!(worker.child.try_wait(), Ok(Some(_))) {
+                self.metrics.reaps.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -554,6 +631,7 @@ fn stopped(deadline: Instant, cancel: &[&AtomicBool]) -> bool {
 
 struct Transfer<'a> {
     stream: &'a mut UnixStream,
+    bytes: u64,
     deadline: Instant,
     cancel: &'a [&'a AtomicBool],
 }
@@ -581,13 +659,17 @@ impl Transfer<'_> {
 
 impl Read for Transfer<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.io(|stream| stream.read(buf))
+        let n = self.io(|stream| stream.read(buf))?;
+        self.bytes += n as u64;
+        Ok(n)
     }
 }
 
 impl Write for Transfer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.io(|stream| stream.write(buf))
+        let n = self.io(|stream| stream.write(buf))?;
+        self.bytes += n as u64;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -635,14 +717,27 @@ impl BodyMeta {
     fn read(
         self,
         input: &mut impl Read,
+        raw: &mut Vec<u8>,
         mut remaining: usize,
         max_vars: usize,
         max_files: usize,
     ) -> io::Result<RequestBody> {
         Ok(match self {
             Self::Empty => RequestBody::Empty,
-            Self::Raw => RequestBody::Raw(recv_frame(input, remaining)?.into()),
-            Self::UrlEncoded => RequestBody::UrlEncoded(recv_frame(input, remaining)?.into()),
+            Self::Raw | Self::UrlEncoded => {
+                let size = read_length(input, remaining)?;
+                // Avoid charging an earlier large allocation to a smaller request.
+                if raw.len() != size {
+                    *raw = Vec::new();
+                }
+                fill(input, raw, size)?;
+                let bytes = std::mem::take(raw).into();
+                if matches!(self, Self::Raw) {
+                    RequestBody::Raw(bytes)
+                } else {
+                    RequestBody::UrlEncoded(bytes)
+                }
+            }
             Self::Multipart {
                 count,
                 files,
@@ -712,6 +807,7 @@ impl JobMeta {
         self,
         input: &mut impl Read,
         cfg: &AppConfig,
+        raw: &mut Vec<u8>,
         frame_started: Instant,
     ) -> io::Result<PhpJob> {
         #[cfg(feature = "ndx-ingress")]
@@ -731,6 +827,7 @@ impl JobMeta {
             head: self.head,
             body: self.body.read(
                 input,
+                raw,
                 cfg.http.max_body_mb as usize * MIB,
                 cfg.http.max_input_vars,
                 cfg.http.max_file_uploads,
@@ -773,9 +870,87 @@ impl ResultMeta {
     }
 }
 
-struct BoundedBuffer(Vec<u8>, usize);
+const RETAIN: usize = 2 * MIB;
 
-impl Write for BoundedBuffer {
+// Retain initialized bytes between reads. Only the exact, fully read prefix
+// is exposed to a decoder. Discard oversized allocations even on errors.
+#[derive(Default)]
+struct Scratch(Vec<u8>);
+
+impl Scratch {
+    fn bounded<T>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> io::Result<T>) -> io::Result<T> {
+        let result = f(&mut self.0);
+        if self.0.capacity() > RETAIN {
+            self.0 = Vec::new();
+        }
+        result
+    }
+    fn send(&mut self, io: &mut impl Write, value: &impl Serialize, max: usize) -> io::Result<()> {
+        self.bounded(|buf| {
+            buf.clear();
+            serde_json::to_writer(BoundedBuffer(buf, max), value).map_err(io::Error::other)?;
+            send_frame(io, buf)
+        })
+    }
+    fn decode<T: DeserializeOwned>(&mut self, io: &mut impl Read, size: usize) -> io::Result<T> {
+        self.bounded(|buf| {
+            fill(io, buf, size)?;
+            serde_json::from_slice(buf).map_err(io::Error::other)
+        })
+    }
+}
+
+fn fill(io: &mut impl Read, buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    buf.resize(size, 0);
+    io.read_exact(buf)
+}
+
+// HTTP can retain a response after its worker has accepted another job.
+// Return at most one allocation per slot on final Bytes release.
+struct ResponseBuffer {
+    data: Vec<u8>,
+    slot: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl ResponseBuffer {
+    fn receive(
+        slot: &Arc<std::sync::Mutex<Vec<u8>>>,
+        io: &mut impl Read,
+        size: usize,
+    ) -> io::Result<bytes::Bytes> {
+        if !(64 * 1024..=RETAIN).contains(&size) {
+            let mut data = vec![0; size];
+            io.read_exact(&mut data)?;
+            return Ok(data.into());
+        }
+        let mut data = std::mem::take(&mut *slot.lock().unwrap());
+        fill(io, &mut data, size)?;
+        Ok(bytes::Bytes::from_owner(Self {
+            data,
+            slot: Arc::clone(slot),
+        }))
+    }
+}
+
+impl AsRef<[u8]> for ResponseBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for ResponseBuffer {
+    fn drop(&mut self) {
+        if self.data.capacity() <= RETAIN
+            && let Ok(mut slot) = self.slot.lock()
+        {
+            *slot = std::mem::take(&mut self.data);
+        }
+    }
+}
+
+struct BoundedBuffer<'a>(&'a mut Vec<u8>, usize);
+
+impl Write for BoundedBuffer<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.1 - self.0.len() {
             return Err(io::Error::other("worker metadata exceeds frame limit"));
@@ -790,9 +965,7 @@ impl Write for BoundedBuffer {
 }
 
 fn send_json(io: &mut impl Write, value: &impl Serialize, max: usize) -> io::Result<()> {
-    let mut buffer = BoundedBuffer(Vec::new(), max);
-    serde_json::to_writer(&mut buffer, value).map_err(io::Error::other)?;
-    send_frame(io, &buffer.0)
+    Scratch::default().send(io, value, max)
 }
 
 fn recv_json<T: DeserializeOwned>(io: &mut impl Read, max: usize) -> io::Result<T> {
@@ -852,6 +1025,8 @@ fn worker_loop(cfg: AppConfig, count: usize) -> io::Result<()> {
     }
     let engine = Engine::boot(Arc::new(cfg), true, Some(files)).map_err(io::Error::other)?;
     let mut output = io::BufWriter::new(io::stdout().lock());
+    let mut metadata = Scratch::default();
+    let mut raw = Vec::new();
     output.write_all(&READY)?;
     output.flush()?;
     loop {
@@ -861,8 +1036,9 @@ fn worker_loop(cfg: AppConfig, count: usize) -> io::Result<()> {
         }
         let frame_started = Instant::now();
         let input = &mut first.as_slice().chain(&mut input);
-        let meta: JobMeta = recv_json(input, METADATA_LIMIT)?;
-        let job = meta.into_job(input, &engine.cfg, frame_started)?;
+        let size = read_length(input, METADATA_LIMIT)?;
+        let meta: JobMeta = metadata.decode(input, size)?;
+        let job = meta.into_job(input, &engine.cfg, &mut raw, frame_started)?;
         #[cfg(feature = "ndx-ingress")]
         if let crate::request::RequestOrigin::Ndx { verified } = &job.head.origin {
             let (script, name) =
@@ -883,7 +1059,11 @@ fn worker_loop(cfg: AppConfig, count: usize) -> io::Result<()> {
                 return Err(io::Error::other("invalid ingress script or body"));
             }
         }
-        let result = engine.execute(job);
+        let result =
+            engine.execute_cached(job, &engine.cache, &engine.generation(), Some(&mut raw));
+        if raw.capacity() > RETAIN {
+            raw = Vec::new();
+        }
         let meta = ResultMeta {
             materialize_us: result.materialize_us,
             execution_us: result.execution_us,
@@ -899,7 +1079,7 @@ fn worker_loop(cfg: AppConfig, count: usize) -> io::Result<()> {
             diagnostics: result.diagnostics,
             failed: result.failed,
         };
-        send_json(&mut output, &meta, METADATA_LIMIT)?;
+        metadata.send(&mut output, &meta, METADATA_LIMIT)?;
         send_frame(&mut output, &result.body)?;
         output.flush()?;
     }
@@ -927,7 +1107,30 @@ mod frame_tests {
         for frame in frames {
             send_frame(&mut wire, &frame).unwrap();
         }
-        assert!(meta.read(&mut wire.as_slice(), 1 << 20, 1, 0).is_err());
+        assert!(
+            meta.read(&mut wire.as_slice(), &mut vec![], 1 << 20, 1, 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn response_ownership_and_retention() {
+        let slot = Default::default();
+        let a = ResponseBuffer::receive(&slot, &mut io::repeat(1), MIB).unwrap();
+        let b = ResponseBuffer::receive(&slot, &mut io::repeat(2), MIB).unwrap();
+        assert_eq!((a[0], b[0]), (1, 2));
+        let ptr = a.as_ptr();
+        drop(a);
+        let c = ResponseBuffer::receive(&slot, &mut io::repeat(3), MIB).unwrap();
+        assert_eq!(ptr, c.as_ptr());
+        assert_eq!((b[0], c[0]), (2, 3));
+        let mut scratch = Scratch::default();
+        assert!(
+            scratch
+                .decode::<String>(&mut io::empty(), RETAIN + 1)
+                .is_err()
+        );
+        assert!(scratch.0.capacity() <= RETAIN);
     }
 
     #[test]
