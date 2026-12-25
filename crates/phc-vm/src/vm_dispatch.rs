@@ -1561,7 +1561,17 @@ impl RequestIsolate {
                     )?;
                 }
                 Op::Access(path, action) => {
-                    let value = self.access_registers(chunk, path, action, &mut locals[dst..])?;
+                    let mut argument = None;
+                    let value = self.access_registers(
+                        chunk,
+                        path,
+                        action,
+                        &mut locals[dst..],
+                        &mut argument,
+                    )?;
+                    if let Some(path) = argument {
+                        state.arguments.push((dst, path));
+                    }
                     self.reload_bindings(chunk, locals, bindings);
                     locals[dst] = value;
                 }

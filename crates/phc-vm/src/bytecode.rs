@@ -61,6 +61,7 @@ impl PathSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     Read,
+    Argument,
     Quiet,
     Write,
     Remove,
@@ -1849,6 +1850,10 @@ impl Compiler {
     }
     fn argument(&mut self, value: &Expr) -> Result<(), CompileError> {
         match value {
+            Expr::StaticProperty { .. } => {
+                let path = self.path(value)?;
+                self.emit(Op::Access(path, Access::Argument))?;
+            }
             Expr::PropertyFetch {
                 target,
                 property,
@@ -1878,7 +1883,9 @@ impl Compiler {
                 index: Some(index),
             } if matches!(
                 target.as_ref(),
-                Expr::PropertyFetch { .. } | Expr::ArrayDimFetch { .. }
+                Expr::PropertyFetch { .. }
+                    | Expr::StaticProperty { .. }
+                    | Expr::ArrayDimFetch { .. }
             ) =>
             {
                 // Preserve the receiver and each evaluated key for a possible
@@ -2960,7 +2967,9 @@ impl Compiler {
                             && let Some(callee) = name_const
                             && matches!(
                                 arg.value,
-                                Expr::ArrayDimFetch { .. } | Expr::PropertyFetch { .. }
+                                Expr::ArrayDimFetch { .. }
+                                    | Expr::PropertyFetch { .. }
+                                    | Expr::StaticProperty { .. }
                             )
                         {
                             self.emit(Op::BindArgument {
