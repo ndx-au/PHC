@@ -61,3 +61,15 @@ $bag = new Bag;
 loadBag($bag);
 $bag->add();
 echo $_SESSION['attributes']['batches'][0], "\n";
+
+// A by-reference method call can switch a register-only caller to live locals.
+class Validator {
+    function check(&$value) { ++$value; }
+    function run($value) {
+        $validator = new Validator;
+        $validator->check($value);
+        $validator->check($value);
+        echo $value, "\n";
+    }
+}
+(new Validator)->run(40);

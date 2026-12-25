@@ -280,6 +280,15 @@ impl RequestIsolate {
         }
     }
 
+    fn frame_is_live(&self, code: &VerifiedChunk) -> bool {
+        code.live
+            || self
+                .frame()
+                .vars
+                .values()
+                .any(|slot| matches!(slot, VarSlot::Ref(_)))
+    }
+
     fn reload_bindings(&self, chunk: &Chunk, locals: &mut [PhpValue], bindings: &mut [Binding]) {
         for (i, binding) in bindings.iter_mut().enumerate() {
             if chunk.local_names[i].starts_with('\0') {
@@ -631,26 +640,31 @@ impl RequestIsolate {
                 Ok(Step::Native(..)) => unreachable!(),
                 Ok(Step::Call(inv, args, mut named, resume, dst)) => {
                     let mut inv = *inv;
-                    // The caller may have register-only locals. Publish their
-                    // current values before binding a parameter to a cell.
+                    // Binding the first reference switches the entire caller to
+                    // frame-backed reads on resume, including unrelated locals.
                     if active.is_empty()
-                        && !code.live
+                        && !self.frame_is_live(code)
                         && inv.params.iter().any(|p| p.by_ref)
-                        && let Some(paths) = self.argument_paths.take()
+                        && self.argument_paths.as_ref().is_some_and(|paths| {
+                            paths.iter().any(|arg| {
+                                matches!(
+                                    &arg.path,
+                                    Some(crate::eval::LPath {
+                                        base: crate::eval::LBase::Var(_),
+                                        ..
+                                    })
+                                )
+                            })
+                        })
                     {
-                        for arg in &paths {
-                            if let Some(crate::eval::LPath {
-                                base: crate::eval::LBase::Var(name),
-                                ..
-                            }) = &arg.path
-                                && !matches!(self.frame().vars.get(name), Some(VarSlot::Ref(_)))
-                                && let Some(index) =
-                                    code.chunk().local_names.iter().position(|n| n == name)
+                        for (name, value) in code.chunk().local_names.iter().zip(locals.iter()) {
+                            if !name.starts_with('\0')
+                                && name != "this"
+                                && !crate::eval::is_superglobal_name(name)
                             {
-                                self.set_var(name, locals[index].clone());
+                                self.set_var(name, value.clone());
                             }
                         }
-                        self.argument_paths = Some(paths);
                     }
                     let base = self.parked_registers.len();
                     self.parked_registers
@@ -1075,12 +1089,7 @@ impl RequestIsolate {
 
         let unit_id = self.current_ctx().unit.id;
         let specialize = !self.disable_specialization;
-        let live = verified.live
-            || self
-                .frame()
-                .vars
-                .values()
-                .any(|slot| matches!(slot, VarSlot::Ref(_)));
+        let live = self.frame_is_live(verified);
 
         while pc < code.len() {
             state.fault_pc = pc;
