@@ -71,7 +71,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 saphyr = { version = "=0.3.1", default-features = false }
 saphyr-parser = "=0.3.1"
 xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
-aes = "0.8"
+aes = "0.9"
 cbc = { version = "0.1", features = ["alloc"] }
 ctr = "0.9"
 aes-gcm = "0.10"
