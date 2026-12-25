@@ -25,8 +25,8 @@ the global total in each build. Drivers share the PDO entry point.
 | random | partial | 7 | `random_bytes` | Bytes, integers and random helpers. No PHP seed control or sequence parity. |
 | filter | partial | 7 | `filter_var` | Selected validation and sanitization filters and input helpers. |
 | ctype | partial | 8 | `ctype_digit` | ASCII predicates only. |
-| mbstring | partial | 15 | `mb_strlen` | UTF-8 strings. Width approximations, fixed internal encoding and limited conversion. |
-| iconv | partial | 1 | `iconv` | UTF-8, ASCII and ISO-8859-1. No transliteration. |
+| mbstring | partial | 15 | `mb_strlen` | UTF-8 strings. Width approximations, fixed internal encoding and limited conversion including Windows-1252. |
+| iconv | partial | 1 | `iconv` | UTF-8, ASCII, ISO-8859-1 and Windows-1252. No transliteration. |
 | session | partial | 22 | `session_start` | Locked local files, cookies, regeneration and selected custom handlers. No distributed storage driver. |
 | PDO | partial | 1 | `pdo_drivers` | Native prepared statements and buffered results. Fetch styles and attributes are selective. |
 | pdo_sqlite | partial | 0 | `class Pdo\Sqlite` | In-memory and authorized files, selected SQLite callbacks. |

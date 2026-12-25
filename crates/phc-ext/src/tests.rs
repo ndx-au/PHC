@@ -1685,6 +1685,11 @@ fn compat_custom_session_handler() {
 }
 
 #[test]
+fn compat_windows_1252() {
+    compat("windows_1252");
+}
+
+#[test]
 fn compat_live_parameters() {
     for disabled in [false, true] {
         compat_with("live_parameters", |iso| {
