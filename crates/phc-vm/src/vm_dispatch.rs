@@ -1846,7 +1846,7 @@ impl RequestIsolate {
                         value => value.to_int() as usize,
                     };
                     let src = &chunk.local_names[usize::from(source)];
-                    if by_ref && index == 0 && src.starts_with('\0') {
+                    if by_ref && index == 0 && src.starts_with("\0iter") {
                         if let Some(reference) = self.returned_reference.take() {
                             self.bind_ref(src, reference);
                         } else {

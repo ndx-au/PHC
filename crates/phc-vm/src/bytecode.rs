@@ -1418,8 +1418,34 @@ impl Compiler {
                     None => None,
                     Some(_) => Some(self.allocate_slot(&format!("\0key{}", self.code.len()))?),
                 };
+                let mut root = iterable;
+                while let Expr::ArrayDimFetch { target, .. } = root {
+                    root = target;
+                }
+                let bind_source = *by_ref
+                    && !matches!(iterable, Expr::Variable(_))
+                    && matches!(
+                        root,
+                        Expr::Variable(_)
+                            | Expr::VariableVariable(_)
+                            | Expr::StaticProperty { .. }
+                            | Expr::PropertyFetch {
+                                nullsafe: false,
+                                ..
+                            }
+                    );
                 let source = if *by_ref && let Expr::Variable(name) = iterable {
                     self.intern_local(name)?
+                } else if bind_source {
+                    // Hold the original container across iterations. Evaluate a
+                    // dynamic receiver and dimension expressions exactly once.
+                    let name = format!("\0bound_iter{}", self.code.len());
+                    let temp = self.allocate_slot(&name)?;
+                    let path = self.path(iterable)?;
+                    let dest = self.path(&Expr::Variable(name))?;
+                    self.emit(Op::Access(path, Access::Bind(dest)))?;
+                    self.emit(Op::Pop)?;
+                    temp
                 } else {
                     let temp = self.allocate_slot(&format!("\0iter{}", self.code.len()))?;
                     self.compile_expr(iterable)?;
@@ -1459,7 +1485,9 @@ impl Compiler {
                 for jump in ctx.break_patches {
                     self.patch_jump(jump, self.code.len())?;
                 }
-                if !by_ref {
+                if bind_source {
+                    self.emit(Op::Unset(source))?;
+                } else if !by_ref {
                     self.emit(Op::PushNull)?;
                     self.emit(Op::StoreLocalPop(source))?;
                 }
