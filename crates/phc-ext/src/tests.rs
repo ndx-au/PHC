@@ -1671,6 +1671,15 @@ fn compat_custom_session_handler() {
 }
 
 #[test]
+fn compat_live_parameters() {
+    for disabled in [false, true] {
+        compat_with("live_parameters", |iso| {
+            iso.disable_specialization = disabled
+        });
+    }
+}
+
+#[test]
 fn compat_array_cursor() {
     compat("array_cursor");
 }

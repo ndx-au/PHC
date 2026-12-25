@@ -2428,17 +2428,21 @@ impl RequestIsolate {
                         continue;
                     }
                     let mut paths = state.paths(chunk, start, argc, None);
-                    // A nested backtrace can inspect the caller's current parameters.
-                    for (name, value) in chunk
-                        .local_names
-                        .iter()
-                        .zip(locals.iter())
-                        .take(usize::from(chunk.param_count))
-                    {
-                        if let Some(crate::arena::VarSlot::Value(slot)) =
-                            self.frame_mut().vars.get_mut(name)
+                    // Live frames already hold current parameters. Publishing stale
+                    // registers here would undo path writes and native out arguments.
+                    if !live {
+                        // A nested backtrace can inspect the caller's current parameters.
+                        for (name, value) in chunk
+                            .local_names
+                            .iter()
+                            .zip(locals.iter())
+                            .take(usize::from(chunk.param_count))
                         {
-                            *slot = value.clone();
+                            if let Some(crate::arena::VarSlot::Value(slot)) =
+                                self.frame_mut().vars.get_mut(name)
+                            {
+                                *slot = value.clone();
+                            }
                         }
                     }
                     let call_args: Vec<PhpValue> =
