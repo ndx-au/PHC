@@ -54,7 +54,7 @@ tokio-postgres-rustls = "0.13"
 crc32fast = "1.4"
 url = "2.5"
 urlencoding = "2.1"
-rusqlite = { version = "=0.41.0", default-features = false, features = ["cache", "bundled", "column_decltype", "hooks", "functions", "collation"] }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["cache", "bundled", "column_decltype", "hooks", "functions", "collation"] }
 postgres = "0.19"
 tokio = { version = "1.43", features = ["full"] }
 hyper = { version = "1.6", features = ["full"] }
