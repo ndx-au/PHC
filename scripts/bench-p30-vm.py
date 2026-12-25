@@ -10,17 +10,9 @@ import tempfile
 import time
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("before", type=Path)
-    parser.add_argument("after", type=Path)
-    parser.add_argument("--pairs", type=int, default=11)
-    args = parser.parse_args()
-    binaries = [args.before.resolve(), args.after.resolve()]
-    scripts = Path(__file__).parent
-    fixtures = runpy.run_path(str(scripts / "bench-p27-sso.py"))
+def cases(scripts, fixtures):
     cyclic = runpy.run_path(str(scripts / "bench-p28-layouts.py"))["CASES"]["a3_cyclic_gc"][0]
-    workloads = {
+    return {
         "a1_typed_oop": """
 class Counter {
     private int $n=1;
@@ -44,6 +36,18 @@ $s=0;for($i=0;$i<200000;$i++) $s=($s+($i*3))^($i>>1);echo $s;
         "c1_json": fixtures["WORKLOADS"]["c1_json"],
         "b1_autoload": fixtures["AUTOLOAD"],
     }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
+    parser.add_argument("--pairs", type=int, default=11)
+    args = parser.parse_args()
+    binaries = [args.before.resolve(), args.after.resolve()]
+    scripts = Path(__file__).parent
+    fixtures = runpy.run_path(str(scripts / "bench-p27-sso.py"))
+    workloads = cases(scripts, fixtures)
     env = dict(os.environ)
     env.pop("PHC_DISABLE_SPECIALIZATION", None)
     with tempfile.TemporaryDirectory() as tmp:

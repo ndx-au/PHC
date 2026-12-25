@@ -2106,6 +2106,7 @@ impl Parser {
                 // Sparse destructuring `[ , $b ] = $arr`
                 self.advance();
                 elements.push(ArrayElement {
+                    omitted: true,
                     key: None,
                     value: Expr::Null,
                     unpack: false,
@@ -2120,6 +2121,7 @@ impl Parser {
                 by_ref = self.eat(&TokenKind::Ampersand);
                 let value = self.parse_expr()?;
                 elements.push(ArrayElement {
+                    omitted: false,
                     key: Some(first),
                     value,
                     unpack: false,
@@ -2127,6 +2129,7 @@ impl Parser {
                 });
             } else {
                 elements.push(ArrayElement {
+                    omitted: false,
                     key: None,
                     value: first,
                     unpack,

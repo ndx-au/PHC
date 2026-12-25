@@ -1944,6 +1944,10 @@ impl Compiler {
         match target {
             Expr::ArrayLiteral(items) => {
                 for (i, item) in items.iter().enumerate() {
+                    if item.omitted {
+                        // enumerate still advances the positional key without fetching it.
+                        continue;
+                    }
                     if item.unpack {
                         return Err(CompileError::Unsupported("spread in assignment target"));
                     }
@@ -2516,6 +2520,9 @@ impl Compiler {
             Expr::ArrayLiteral(items) => {
                 self.emit(Op::ArrayNew)?;
                 for item in items {
+                    if item.omitted {
+                        return Err(CompileError::Unsupported("empty array element"));
+                    }
                     if let Some(key) = &item.key {
                         self.compile_expr(key)?;
                     }
@@ -3101,6 +3108,23 @@ pub fn compile_stmt(stmt: &Stmt) -> Result<VerifiedChunk, CompileError> {
 mod tests {
     use super::*;
     use phc_syntax::parse_php_source;
+
+    #[test]
+    fn omitted_positions_are_only_valid_in_patterns() {
+        for (source, valid) in [
+            ("<?php [, $value] = $pair;", true),
+            ("<?php [null, $value] = $pair;", false),
+            ("<?php $pair = [, $value];", false),
+            ("<?php $pair = [null, $value];", true),
+        ] {
+            let program = parse_php_source(source, None).unwrap();
+            assert_eq!(
+                compile_entry(&program.statements).is_ok(),
+                valid,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn compiles_and_verifies_hot_for_loop() {

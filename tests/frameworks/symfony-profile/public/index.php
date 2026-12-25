@@ -23,4 +23,5 @@ $write->execute([$id, $request->request->get('value')]);
 $read = $db->prepare('SELECT value FROM items WHERE id = ?');
 $read->execute([$id]);
 $response = new JsonResponse(['id' => $id, 'value' => $read->fetchColumn()], 201);
-$response->send();
+// Compare complete buffered responses on both servers. PHC has no SAPI flush.
+$response->send(false);

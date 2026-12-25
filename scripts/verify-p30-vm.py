@@ -6,6 +6,11 @@ import subprocess
 
 
 CASES = {
+    "sparse positional destructuring": r'''
+[, $type] = explode('/', 'text/plain', 2);
+foreach ([[1 => [1 => 'nested']]] as [, [, $value]]) echo $type, $value;
+$pair = [1 => 'old']; [, &$alias] = $pair; $alias = 'new'; echo $pair[1];
+''',
     "reference destructuring": r'''
 $a=[1];[&$x]=$a;$x=2;echo $a[0];
 ''',

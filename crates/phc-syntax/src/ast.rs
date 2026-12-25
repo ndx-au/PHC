@@ -277,6 +277,9 @@ pub struct CallArg {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArrayElement {
+    /// An empty position in a short destructuring pattern, distinct from literal null.
+    #[serde(default)]
+    pub omitted: bool,
     pub key: Option<Expr>,
     pub value: Expr,
     pub unpack: bool,
