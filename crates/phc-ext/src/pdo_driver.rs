@@ -843,6 +843,8 @@ impl rustls::client::danger::ServerCertVerifier for ChainOnly {
 }
 
 fn tls_config(p: &PgParams) -> Result<rustls::ClientConfig, DbError> {
+    // Keep ring for pure-Rust/OpenBSD portability instead of pulling aws-lc-rs C/CMake toolchains.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

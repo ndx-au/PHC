@@ -46,7 +46,7 @@ argon2 = "0.5"
 bcrypt = "0.16"
 time = { version = "=0.3.55", features = ["large-dates"] }
 tz-rs = { version = "0.7.3", default-features = false, features = ["alloc"] }
-tzdb_data = "=0.2.2"
+tzdb_data = "=0.2.7"
 ureq = "2.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
