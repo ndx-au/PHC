@@ -8,6 +8,7 @@
 
 use crate::bytecode::{Chunk, Op, VerifiedChunk, verify_chunk};
 use crate::eval::{RequestIsolate, VmError, VmSignal};
+use crate::language::{FiberIteration, Suspended};
 use crate::specialization::{FunctionTarget, Site, integer_binary};
 use crate::{
     VarSlot,
@@ -22,6 +23,7 @@ use std::sync::Arc;
 // Receiver, scope and file context live in the matching CallFrame and
 // Invocation. The suspended caller occupies parked_registers[base..].
 struct VmFrame {
+    iteration: Option<Box<(FiberIteration, Box<Suspended>)>>,
     code: Arc<VerifiedChunk>,
     inv: Invocation,
     base: usize,
@@ -39,6 +41,7 @@ pub(crate) enum Transfer {
 }
 
 struct Control {
+    item_ready: bool,
     arguments: Vec<(usize, crate::eval::LPath)>,
     local_args: Vec<(usize, u16)>,
     silence: u32,
@@ -164,6 +167,7 @@ impl FiberRun {
 }
 
 enum Step {
+    Advance(FiberIteration),
     Switch((phc_value::ObjectId, crate::fiber::Action), usize, usize),
     Suspend(PhpValue, usize, usize),
     Native(
@@ -440,6 +444,7 @@ impl RequestIsolate {
         let mut stack = Vec::<VmFrame>::new();
         let mut pc = 0;
         let mut state = Control {
+            item_ready: false,
             arguments: vec![],
             local_args: vec![],
             silence: self.silence_depth,
@@ -615,6 +620,52 @@ impl RequestIsolate {
             }
             let mut branch = None;
             let mut result = match step {
+                Ok(Step::Advance(mut iteration)) => {
+                    let base = self.parked_registers.len();
+                    self.parked_registers
+                        .extend(locals.drain(..).map(VarSlot::Value));
+                    match iteration.enter(self) {
+                        Ok(Some((mut saved, error))) => {
+                            let inv = saved.inv.clone();
+                            let code = inv.bytecode.clone().expect("verified generator");
+                            *locals = std::mem::take(&mut saved.registers);
+                            locals.resize(code.frame_slots, PhpValue::Null);
+                            pc = saved.pc;
+                            let boundary = self.unwinds.len();
+                            self.unwinds.append(&mut saved.pending);
+                            stack.push(VmFrame {
+                                iteration: Some(Box::new((iteration, saved))),
+                                code,
+                                inv,
+                                base,
+                                return_slot: 0,
+                                resume: state.fault_pc,
+                                direct: false,
+                                caller: state,
+                            });
+                            state = Control {
+                                item_ready: false,
+                                arguments: vec![],
+                                local_args: vec![],
+                                silence: self.silence_depth,
+                                boundary,
+                                fault_pc: pc.saturating_sub(1),
+                            };
+                            injected = error;
+                            continue;
+                        }
+                        Ok(None) => {
+                            self.restore_window(locals, base);
+                            state.item_ready = true;
+                            pc = state.fault_pc;
+                            continue;
+                        }
+                        Err(error) => {
+                            self.restore_window(locals, base);
+                            Err(error)
+                        }
+                    }
+                }
                 Ok(Step::Switch(command, resume, dst)) => {
                     if let Some(run) = fiber.as_mut()
                         && !run.closing
@@ -689,6 +740,7 @@ impl RequestIsolate {
                                 );
                                 locals.resize(code.frame_slots, PhpValue::Null);
                                 stack.push(VmFrame {
+                                    iteration: None,
                                     code,
                                     inv,
                                     base,
@@ -698,6 +750,7 @@ impl RequestIsolate {
                                     caller: state,
                                 });
                                 state = Control {
+                                    item_ready: false,
                                     arguments: vec![],
                                     local_args: vec![],
                                     silence: self.silence_depth,
@@ -729,6 +782,24 @@ impl RequestIsolate {
                     }
                 }
                 Ok(Step::Yield(key, value, from, resume, dst)) => {
+                    if stack.last().is_some_and(|frame| frame.iteration.is_some()) {
+                        let frame = stack.pop().expect("generator frame");
+                        let (mut iteration, mut saved) = *frame.iteration.expect("generator frame");
+                        saved.pc = resume;
+                        saved.dst = dst;
+                        saved.pending = self.unwinds.split_off(state.boundary);
+                        saved.registers = std::mem::take(locals);
+                        let result = iteration.pause(self, saved, key, value, from);
+                        self.restore_window(locals, frame.base);
+                        state = frame.caller;
+                        pc = frame.resume;
+                        if result {
+                            state.item_ready = true;
+                        } else {
+                            queued = Some(Step::Advance(iteration));
+                        }
+                        continue;
+                    }
                     if let Some(saved) = generator.as_mut()
                         && stack.is_empty()
                     {
@@ -794,6 +865,20 @@ impl RequestIsolate {
                     return result;
                 };
                 let closing = fiber.as_ref().is_some_and(|run| run.closing);
+                if let Some(iteration) = frame.iteration {
+                    let (mut iteration, _) = *iteration;
+                    self.ctx_stack.pop();
+                    self.frames.pop();
+                    self.restore_window(locals, frame.base);
+                    state = frame.caller;
+                    pc = frame.resume;
+                    match iteration.finish(self, result.map(Option::unwrap_or_default)) {
+                        Ok(true) => state.item_ready = true,
+                        Ok(false) => queued = Some(Step::Advance(iteration)),
+                        Err(e) => injected = Some(e),
+                    }
+                    continue 'dispatch;
+                }
                 let value = result.and_then(|v| {
                     if closing {
                         Ok(PhpValue::Null)
@@ -1832,12 +1917,19 @@ impl RequestIsolate {
                         PhpValue::Object(id)
                             if self.instance_of(&self.object_class_lower(id), "iterator") =>
                         {
+                            let resumable =
+                                fiber_dispatch && self.object_class_lower(id) == "generator";
+                            if resumable && !std::mem::take(&mut state.item_ready) {
+                                return Ok(Step::Advance(FiberIteration::new(id, index == 0)));
+                            }
                             self.with_rooted_frame(locals, |iso| -> Result<_, VmSignal> {
-                                iso.call_method(
-                                    id,
-                                    if index == 0 { "rewind" } else { "next" },
-                                    vec![],
-                                )?;
+                                if !resumable {
+                                    iso.call_method(
+                                        id,
+                                        if index == 0 { "rewind" } else { "next" },
+                                        vec![],
+                                    )?;
+                                }
                                 if iso.call_method(id, "valid", vec![])?.is_truthy() {
                                     let v = iso.call_method(id, "current", vec![])?;
                                     Ok(Some((iso.call_method(id, "key", vec![])?, v)))

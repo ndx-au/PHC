@@ -562,18 +562,25 @@ impl RequestIsolate {
     }
 
     fn materialize_generator(&mut self, id: ObjectId) -> Result<(), VmSignal> {
+        if let Some(saved) = self.begin_generator(id)? {
+            self.drive_generator(id, saved, None)?;
+        }
+        Ok(())
+    }
+
+    fn begin_generator(&mut self, id: ObjectId) -> Result<Option<Suspended>, VmSignal> {
         let pending = {
             let Some(state) = self.generator_state_mut(id) else {
-                return Ok(());
+                return Ok(None);
             };
             if state.executed {
-                return Ok(());
+                return Ok(None);
             }
             state.executed = true;
             state.pending.take()
         };
         let Some((mut inv, positional, named)) = pending else {
-            return Ok(());
+            return Ok(None);
         };
         inv.is_generator_body = true;
         if inv.bytecode.is_some() {
@@ -599,8 +606,7 @@ impl RequestIsolate {
                     next_key: 0,
                     delegate: None,
                 };
-                self.drive_generator(id, suspended, None)?;
-                return Ok(());
+                return Ok(Some(suspended));
             }
             self.frames.pop();
             self.ctx_stack.pop();
@@ -802,4 +808,191 @@ pub fn register_language_classes(reg: &mut crate::registry::ExtensionRegistry) {
         iso.generator_return(id)
     });
     reg.register_class(generator);
+}
+
+// A foreach inside a fiber must run generator bytecode in the fiber's dispatch
+// loop. Keep yield-from parents in their normal generator resources so the GC
+// can trace them while the leaf executes or the entire fiber is suspended.
+pub(crate) struct FiberIteration {
+    id: ObjectId,
+    parents: Vec<ObjectId>,
+    first: bool,
+    result: Option<Result<PhpValue, VmSignal>>,
+}
+
+type GeneratorEntry = (Box<Suspended>, Option<VmSignal>);
+
+impl FiberIteration {
+    pub fn new(id: ObjectId, first: bool) -> Self {
+        Self {
+            id,
+            first,
+            parents: vec![],
+            result: None,
+        }
+    }
+
+    fn descend(&mut self, id: ObjectId, first: bool) {
+        self.parents.push(self.id);
+        self.id = id;
+        self.first = first;
+    }
+
+    pub fn finish(
+        &mut self,
+        iso: &mut RequestIsolate,
+        result: Result<PhpValue, VmSignal>,
+    ) -> Result<bool, VmSignal> {
+        if let Some(state) = iso.generator_state_mut(self.id) {
+            state.finished = true;
+            state.items.clear();
+            state.index = -1;
+            state.return_value = result.clone().unwrap_or_default();
+        }
+        if let Some(parent) = self.parents.pop() {
+            self.id = parent;
+            self.result = Some(result);
+            Ok(false)
+        } else {
+            result.map(|_| true)
+        }
+    }
+
+    fn publish(&self, iso: &mut RequestIsolate, pair: (PhpValue, PhpValue)) {
+        for &id in self.parents.iter().chain([&self.id]) {
+            if let Some(state) = iso.generator_state_mut(id) {
+                state.items = vec![pair.clone()];
+                state.index = 0;
+            }
+        }
+    }
+
+    pub fn enter(&mut self, iso: &mut RequestIsolate) -> Result<Option<GeneratorEntry>, VmSignal> {
+        loop {
+            iso.check_control_budget()?;
+            if let Some(saved) = iso.begin_generator(self.id)? {
+                return Ok(Some((Box::new(saved), None)));
+            }
+            let Some(state) = iso.generator_state_mut(self.id) else {
+                return Err(iso.fatal("Missing generator"));
+            };
+            if self.result.is_none() {
+                if state.finished {
+                    let value = state.return_value.clone();
+                    if self.finish(iso, Ok(value))? {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if self.first {
+                    if self.parents.is_empty() && state.advanced {
+                        return Err(iso.throw_error(
+                            "Exception",
+                            "Cannot rewind a generator that was already run",
+                        ));
+                    }
+                    if let Some(pair) = state.items.first().cloned() {
+                        self.publish(iso, pair);
+                        return Ok(None);
+                    }
+                } else {
+                    state.advanced = true;
+                }
+            }
+            let Some(saved) = state.suspended.as_mut() else {
+                return Err(iso.throw_error("Error", "Cannot resume an already running generator"));
+            };
+            if self.result.is_none() {
+                match &mut saved.delegate {
+                    Some(Delegate::Generator(child)) => {
+                        if self.parents.contains(child) || *child == self.id {
+                            return Err(iso.throw_error(
+                                "Error",
+                                "Cannot yield from an already running generator",
+                            ));
+                        }
+                        self.descend(*child, false);
+                        continue;
+                    }
+                    Some(Delegate::Items(items)) => {
+                        if let Some(pair) = items.next() {
+                            self.publish(iso, pair);
+                            return Ok(None);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let mut saved = state.suspended.take().expect("checked above");
+            saved.delegate = None;
+            let error = match self.result.take().unwrap_or(Ok(PhpValue::Null)) {
+                Ok(value) => {
+                    saved.registers[saved.dst] = value;
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            iso.check_user_depth()?;
+            iso.frames.push(
+                saved
+                    .frame
+                    .take()
+                    .ok_or_else(|| iso.fatal("Missing generator frame"))?,
+            );
+            iso.ctx_stack.push(saved.inv.ctx.clone());
+            return Ok(Some((saved, error)));
+        }
+    }
+
+    pub fn pause(
+        &mut self,
+        iso: &mut RequestIsolate,
+        mut saved: Box<Suspended>,
+        key: Option<PhpValue>,
+        value: PhpValue,
+        from: bool,
+    ) -> bool {
+        let mut child = None;
+        let pair = if !from {
+            let key = key.unwrap_or(PhpValue::Int(saved.next_key));
+            if let PhpValue::Int(k) = key {
+                saved.next_key = saved.next_key.max(k.saturating_add(1));
+            }
+            Some((key, value))
+        } else if let PhpValue::Object(id) = value
+            && iso.generator_state(id).is_some()
+        {
+            saved.delegate = Some(Delegate::Generator(id));
+            child = Some(id);
+            None
+        } else {
+            match iso.iterate_to_vec(value) {
+                Ok(items) => {
+                    let mut items = items.into_iter();
+                    let pair = items.next();
+                    saved.delegate = Some(Delegate::Items(items));
+                    pair
+                }
+                Err(error) => {
+                    self.result = Some(Err(error));
+                    None
+                }
+            }
+        };
+        iso.ctx_stack.pop();
+        saved.frame = iso.frames.pop();
+        let state = iso.generator_state_mut(self.id).expect("running generator");
+        state.suspended = Some(saved);
+        state.items.clear();
+        if let Some(pair) = pair {
+            self.publish(iso, pair);
+            return true;
+        }
+        if let Some(id) = child {
+            self.descend(id, true);
+        } else if self.result.is_none() {
+            self.result = Some(Ok(PhpValue::Null));
+        }
+        false
+    }
 }
