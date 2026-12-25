@@ -1,7 +1,7 @@
 # PHC extension matrix
 
-The default registry exposes **677 global functions**. The minimal build exposes
-675. Adding `ndx` to the default build gives 679 and `ndx-ingress` gives 680.
+The default registry exposes **678 global functions**. The minimal build exposes
+676. Adding `ndx` to the default build gives 680 and `ndx-ingress` gives 681.
 Each name counts once, including aliases. Methods, classes, interfaces, constants,
 syntax and VM instructions are excluded. A zero can therefore represent a
 class-only API. Counts use the PHP 8.4 extension owning the corresponding global
@@ -18,7 +18,7 @@ the global total in each build. Drivers share the PDO entry point.
 | Core | partial | 48 | `function_exists` | Runtime introspection, types, errors and handlers. INI behavior is selective. |
 | standard | partial | 375 | `strlen` | Arrays, byte strings, formatting, math, packing, serialization, environment, filesystem, streams, HTTP headers, cookies, URLs, process and TCP APIs. Sandbox grants still apply. `flush()` commits web headers and preserves user buffers. Transport delivery waits for request completion. Header callbacks are unavailable. |
 | calendar | partial | 1 | `cal_days_in_month` | Gregorian months only. |
-| date | partial | 19 | `date` | DateTime classes, time zones, parsing and formatting. Incomplete relative grammar and parse diagnostics. |
+| date | partial | 20 | `date` | DateTime classes, time zones, parsing and formatting. Incomplete relative grammar and parse diagnostics. |
 | pcre | partial | 10 | `preg_match` | Rust regex engines with translated patterns. Some PCRE syntax and binary cases differ. |
 | json | partial | 5 | `json_encode` | Encode, decode, validate and error reporting. Flag and object edge cases differ. |
 | hash | partial | 7 | `hash` | One-shot and file digests, HMAC and comparison. No incremental context API. |

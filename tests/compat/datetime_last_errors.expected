@@ -1,0 +1,9 @@
+bool(false)
+2023-03-01
+{"warning_count":1,"warnings":{"10":"The parsed date was invalid"},"error_count":0,"errors":[]}
+{"warning_count":1,"warnings":{"10":"The parsed date was invalid"},"error_count":0,"errors":[]}
+bool(false)
+{"warning_count":0,"warnings":[],"error_count":1,"errors":{"10":"Trailing data"}}
+{"warning_count":1,"warnings":{"11":"The parsed date was invalid"},"error_count":0,"errors":[]}
+{"warning_count":0,"warnings":[],"error_count":1,"errors":["The timezone could not be found in the database"]}
+bool(false)
