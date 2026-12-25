@@ -31,3 +31,17 @@ class Database {
 }
 Database::connect(Driver::class, 'a', 'b');
 echo "\n";
+class Settings {
+    static function put(&$ref, $data) {
+        if (is_array($data)) {
+            foreach ($data as $k => $v) self::put($ref[$k], $v);
+        } else {
+            $ref = $data;
+        }
+    }
+    static function save() {
+        self::put($GLOBALS['db'], ['key' => ['driver' => 'sqlite']]);
+    }
+}
+Settings::save();
+echo $db['key']['driver'], "\n";

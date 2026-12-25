@@ -85,7 +85,7 @@ pub enum Op {
     Swap,
     PropertyArgument(u32),
     LocalArgument(u16),
-    DimArgument(u16),
+    DimArgument(u16, Option<u16>),
     ExtendDimArgument,
     ReturnedArgument,
     BindArgument {
@@ -547,7 +547,7 @@ fn verify_body(
             }
             Op::ReturnedArgument => (1, 1, true, None),
             Op::ExtendDimArgument => (2, 1, true, None),
-            Op::LocalArgument(slot) | Op::DimArgument(slot) => {
+            Op::LocalArgument(slot) | Op::DimArgument(slot, _) => {
                 if slot as usize >= local_count {
                     return Err(VerifyError::LocalOutOfBounds {
                         pc,
@@ -556,7 +556,7 @@ fn verify_body(
                     });
                 }
                 (
-                    if matches!(op, Op::DimArgument(_)) {
+                    if matches!(op, Op::DimArgument(..)) {
                         2
                     } else {
                         1
@@ -1848,7 +1848,7 @@ impl Compiler {
         }
         Ok(labels)
     }
-    fn argument(&mut self, value: &Expr) -> Result<(), CompileError> {
+    fn argument(&mut self, value: &Expr, invoke_position: Option<u16>) -> Result<(), CompileError> {
         match value {
             Expr::StaticProperty { .. } => {
                 let path = self.path(value)?;
@@ -1876,7 +1876,7 @@ impl Compiler {
                 let slot = self.allocate_slot(var)?;
                 self.compile_expr(target)?;
                 self.compile_expr(index)?;
-                self.emit(Op::DimArgument(slot))?;
+                self.emit(Op::DimArgument(slot, invoke_position))?;
             }
             Expr::ArrayDimFetch {
                 target,
@@ -1890,7 +1890,7 @@ impl Compiler {
             {
                 // Preserve the receiver and each evaluated key for a possible
                 // by-reference parameter, even when dispatch is dynamic.
-                self.argument(target)?;
+                self.argument(target, None)?;
                 self.compile_expr(index)?;
                 self.emit(Op::ExtendDimArgument)?;
             }
@@ -1913,10 +1913,12 @@ impl Compiler {
         kind: InvokeKind,
         line: u32,
     ) -> Result<(), CompileError> {
-        for arg in args {
-            self.argument(&arg.value)?;
-        }
         let argc = u16::try_from(args.len()).map_err(|_| CompileError::ChunkTooLarge)?;
+        let mut positional = true;
+        for (position, arg) in args.iter().enumerate() {
+            positional &= arg.name.is_none() && !arg.unpack;
+            self.argument(&arg.value, positional.then_some(position as u16))?;
+        }
         self.current_line = line;
         let labels = self.labels_for(args)?;
         self.emit(Op::Invoke { kind, argc, labels })?;
@@ -2663,7 +2665,7 @@ impl Compiler {
                     if arg.name.is_some() || arg.unpack {
                         return Err(CompileError::Unsupported("complex method argument"));
                     }
-                    self.argument(&arg.value)?;
+                    self.argument(&arg.value, None)?;
                 }
                 let argc = u16::try_from(args.len())
                     .map_err(|_| CompileError::Unsupported("argument count"))?;
@@ -2962,7 +2964,7 @@ impl Compiler {
                             position: position as u16,
                         })?;
                     } else {
-                        self.argument(&arg.value)?;
+                        self.argument(&arg.value, None)?;
                         if !complex
                             && let Some(callee) = name_const
                             && matches!(

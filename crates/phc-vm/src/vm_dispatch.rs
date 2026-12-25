@@ -1266,21 +1266,52 @@ impl RequestIsolate {
                     }
                 }
                 Op::LocalArgument(slot) => state.local_args.push((dst, slot)),
-                Op::DimArgument(slot) => {
+                Op::DimArgument(slot, invoke_position) => {
+                    use crate::eval::{LBase, LPath};
                     let key = std::mem::take(&mut locals[b]);
                     let target = std::mem::take(&mut locals[a]);
-                    if matches!(target, PhpValue::Array(_)) {
-                        state.arguments.push((
-                            dst,
-                            crate::eval::LPath {
-                                base: crate::eval::LBase::Var(
-                                    chunk.local_names[slot as usize].clone(),
-                                ),
-                                dims: vec![Some(self.array_key(&key)?)],
-                            },
-                        ));
+                    let mut quiet = false;
+                    if matches!(target, PhpValue::Array(_) | PhpValue::Null) {
+                        let name = &chunk.local_names[slot as usize];
+                        let k = self.array_key(&key)?;
+                        // Invoke places the receiver and method immediately before
+                        // its arguments. A missing cell passed by reference is a
+                        // write context, whereas an ordinary read must still warn.
+                        if let Some(pos) = invoke_position
+                            && !matches!(&target, PhpValue::Array(arr) if arr.get(&k).is_some())
+                            && let Some(start) = a.checked_sub(usize::from(pos) + 2)
+                        {
+                            let class = match &locals[start] {
+                                PhpValue::Object(id) => self.object_class_lower(*id),
+                                value => value.to_php_string().to_ascii_lowercase(),
+                            };
+                            quiet = self
+                                .method_parameters(&class, &locals[start + 1].to_php_string())
+                                .is_some_and(|params| {
+                                    params
+                                        .get(usize::from(pos))
+                                        .or_else(|| params.last().filter(|p| p.variadic))
+                                        .is_some_and(|p| p.by_ref)
+                                });
+                        }
+                        let path = if name == "GLOBALS" {
+                            LPath {
+                                base: LBase::Var(format!("\0g:{k}")),
+                                dims: vec![],
+                            }
+                        } else {
+                            LPath {
+                                base: LBase::Var(name.clone()),
+                                dims: vec![Some(k)],
+                            }
+                        };
+                        state.arguments.push((dst, path));
                     }
-                    locals[dst] = self.read_dim(&target, &key)?;
+                    locals[dst] = if quiet {
+                        PhpValue::Null
+                    } else {
+                        self.read_dim(&target, &key)?
+                    };
                 }
                 Op::ExtendDimArgument => {
                     let key = std::mem::take(&mut locals[b]);
