@@ -43,7 +43,7 @@ base64 = "0.23"
 rand = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 argon2 = "0.5"
-bcrypt = "0.16"
+bcrypt = "0.19"
 time = { version = "=0.3.55", features = ["large-dates"] }
 tz-rs = { version = "0.7.3", default-features = false, features = ["alloc"] }
 tzdb_data = "=0.2.7"
