@@ -253,7 +253,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
     parser.is_final = true;
     parser.add_constant("DEFAULT_MAX_NESTING_LEVEL", PhpValue::Int(128));
     parser.add_constant("DEFAULT_MAX_ALIASES_FOR_COLLECTIONS", PhpValue::Int(128));
-    parser.add_native_method("__construct", |_, _, _| Ok(PhpValue::Null));
     parser.add_native_method("parse", parser_parse);
     parser.add_native_method("parseFile", parser_parse_file);
     reg.register_class(parser);

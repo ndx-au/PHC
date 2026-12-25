@@ -55,8 +55,13 @@ enum Cmd {
     Serve {
         /// `phc.toml`, or a document root directory (default: ./phc.toml, else .).
         path: Option<PathBuf>,
+        /// Load a 1.0 phc.toml file instead of searching the working directory.
+        #[arg(long, conflicts_with = "path")]
+        config: Option<PathBuf>,
+        /// Override http.listen when HTTP is enabled.
         #[arg(long)]
         listen: Option<String>,
+        /// Set http.fastcgi_listen and enable FastCGI.
         #[arg(long)]
         fastcgi: Option<String>,
         /// Override runtime.workers (auto or 1..128).
@@ -171,11 +176,12 @@ fn main() -> ExitCode {
         }),
         Cmd::Serve {
             path,
+            config,
             listen,
             fastcgi,
             workers,
             front,
-        } => serve(path, listen, fastcgi, workers, front),
+        } => serve(config.or(path), listen, fastcgi, workers, front),
         #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
         Cmd::SupervisedWorker => match phc_server::run_supervised_worker() {
             Ok(()) => ExitCode::SUCCESS,
@@ -195,7 +201,7 @@ fn main() -> ExitCode {
                     Ok(cfg) => {
                         println!(
                             "{}",
-                            serde_json::json!({"capacity":cfg.capacity(),"backend":cfg.runtime.backend})
+                            serde_json::json!({"capacity":cfg.capacity(),"backend":cfg.runtime.backend,"supervision":cfg.guarantee()})
                         );
                         ExitCode::SUCCESS
                     }

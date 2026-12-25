@@ -329,7 +329,13 @@ pub fn register(reg: &mut ExtensionRegistry) {
             Ok(PhpValue::Null)
         }
     });
-    f("ob_start", |iso, _| {
+    f("ob_start", |iso, ctx| {
+        if ctx.arg(0).is_some_and(|v| !v.is_null())
+            || ctx.arg(1).is_some_and(|v| v.to_int() != 0)
+            || ctx.arg(2).is_some_and(|v| v.to_int() != 112)
+        {
+            return Ok(PhpValue::Bool(false));
+        }
         iso.output.ob_start();
         Ok(PhpValue::Bool(true))
     });
@@ -406,8 +412,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
                 .collect(),
         )))
     });
-    f("ob_implicit_flush", |_, _| Ok(PhpValue::Null));
-    f("flush", |_, _| Ok(PhpValue::Null));
 }
 
 fn current_call_args(iso: &mut RequestIsolate, name: &str) -> Result<Vec<PhpValue>, VmSignal> {

@@ -3,6 +3,8 @@
 The reference lane uses PHP 8.4. Passing the checked-in fixtures establishes behavior
 for those cases only. PHC executes a PHP subset and does not provide the Zend ABI.
 
+See the [extension matrix](compatibility/extension-matrix.md) for registered functions, optional features and unsupported operations.
+
 | Area | Implemented and tested | Limits |
 |---|---|---|
 | Values and operators | CoW arrays with internal cursors, ordered strict comparison, integer-string comparisons, concatenation precedence | Floating point and coercion edge cases need more differential coverage |

@@ -10,6 +10,18 @@ use std::process::{Child, Command, Stdio};
 
 const PROC_DENIED: &str = "process execution is disabled by the PHC sandbox";
 
+#[derive(Default)]
+struct Pipes(std::collections::HashMap<phc_value::ResourceId, Child>);
+
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        for child in self.0.values_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 struct ProcHandle {
     command: String,
     child: Child,
@@ -85,25 +97,52 @@ fn popen(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
                 let rid = iso
                     .resources
                     .insert(pipe_to_stream(stdin, "pipe://stdin", &mode));
+                iso.ext_state.get_mut::<Pipes>().0.insert(rid, child);
                 return Ok(PhpValue::Resource(rid));
             }
         } else if let Some(stdout) = child.stdout.take() {
             let rid = iso
                 .resources
                 .insert(pipe_to_stream(stdout, "pipe://stdout", &mode));
+            iso.ext_state.get_mut::<Pipes>().0.insert(rid, child);
             return Ok(PhpValue::Resource(rid));
         }
     }
     let _ = child.kill();
+    let _ = child.wait();
     Ok(PhpValue::Bool(false))
 }
 
 fn pclose(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    if let Some(PhpValue::Resource(rid)) = ctx.arg(0).cloned() {
-        iso.resources.remove(rid);
-        return Ok(PhpValue::Int(0));
+    let Some(PhpValue::Resource(rid)) = ctx.arg(0).cloned() else {
+        return Ok(PhpValue::Int(-1));
+    };
+    let Some(mut child) = iso.ext_state.get_mut::<Pipes>().0.remove(&rid) else {
+        return Ok(PhpValue::Int(-1));
+    };
+    iso.resources.remove(rid);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(PhpValue::Int(i64::from(status.code().unwrap_or(-1)))),
+            Ok(None)
+                if !iso
+                    .limits
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    && iso
+                        .limits
+                        .deadline
+                        .is_none_or(|d| std::time::Instant::now() < d) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(PhpValue::Int(-1));
+            }
+        }
     }
-    Ok(PhpValue::Int(-1))
 }
 
 fn proc_open(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {

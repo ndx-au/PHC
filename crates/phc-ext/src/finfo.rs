@@ -196,8 +196,9 @@ fn finfo_buffer(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult
     Ok(str_val(format_result(mime, enc, flags)))
 }
 
-fn finfo_close(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
+fn finfo_close(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    // PHP 8 finfo objects own their state until destruction.
+    Ok(PhpValue::Bool(get_finfo_flags(iso, ctx.arg(0)).is_some()))
 }
 
 fn finfo_method_file(

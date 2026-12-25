@@ -7,6 +7,8 @@ pub mod config;
 pub mod engine;
 pub mod fastcgi;
 mod generation;
+mod guarantee;
+pub use guarantee::SupervisionGuarantee;
 pub mod http;
 #[cfg(feature = "ndx-ingress")]
 pub mod ingress;
@@ -54,12 +56,16 @@ pub async fn run(cfg: AppConfig) -> Result<(), String> {
     #[cfg(feature = "ndx-ingress")]
     let ingress = ingress::bind(&cfg)?;
     let app = App::new(cfg)?;
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"phc.runtime","supervision":app.cfg.guarantee(),"workers":app.pool.size()})
+    );
     let listener = if app.cfg.http.enabled {
         let listener = tokio::net::TcpListener::bind(&app.cfg.http.listen)
             .await
             .map_err(|e| format!("cannot listen on {}: {e}", app.cfg.http.listen))?;
         eprintln!(
-            "phc: serving {} on http://{} ({} PHP threads)",
+            "phc: serving {} on http://{} ({} PHP workers)",
             app.cfg.http.document_root.display(),
             listener
                 .local_addr()

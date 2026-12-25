@@ -41,7 +41,6 @@ struct XmlParserState {
     skip_tagstart: i64,
     skip_white: bool,
     /// Accepted for API compatibility; hard budgets still apply.
-    parse_huge: bool,
     error_code: i64,
     line: i64,
     column: i64,
@@ -64,7 +63,6 @@ impl Default for XmlParserState {
             case_folding: true,
             skip_tagstart: 0,
             skip_white: false,
-            parse_huge: false,
             error_code: XML_ERROR_NONE,
             line: 1,
             column: 1,
@@ -118,11 +116,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
             xml_set_processing_instruction_handler,
         ),
         ("xml_set_default_handler", xml_set_default_handler),
-        ("xml_set_unparsed_entity_decl_handler", xml_set_noop_handler),
-        ("xml_set_notation_decl_handler", xml_set_noop_handler),
-        ("xml_set_external_entity_ref_handler", xml_set_noop_handler),
-        ("xml_set_start_namespace_decl_handler", xml_set_noop_handler),
-        ("xml_set_end_namespace_decl_handler", xml_set_noop_handler),
         ("xml_parse", xml_parse),
         ("xml_parse_into_struct", xml_parse_into_struct),
         ("xml_get_error_code", xml_get_error_code),
@@ -202,6 +195,9 @@ fn create_parser(
     encoding: String,
     ns_sep: Option<String>,
 ) -> NativeResult {
+    if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("UTF-8") {
+        return Err(iso.throw_error("ValueError", "Only UTF-8 SAX output is supported"));
+    }
     iso.reserve_native(256)?;
     let id = iso.create_object("xmlparser")?;
     let rid = iso.resources.insert(XmlParserState {
@@ -263,10 +259,14 @@ fn xml_parser_set_option(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nat
     };
     match opt {
         XML_OPTION_CASE_FOLDING => st.case_folding = value.is_truthy(),
-        XML_OPTION_TARGET_ENCODING => st.encoding = value.to_php_string(),
+        XML_OPTION_TARGET_ENCODING => {
+            return Ok(PhpValue::Bool(
+                value.to_php_string().eq_ignore_ascii_case("UTF-8"),
+            ));
+        }
         XML_OPTION_SKIP_TAGSTART => st.skip_tagstart = value.to_int().max(0),
         XML_OPTION_SKIP_WHITE => st.skip_white = value.is_truthy(),
-        XML_OPTION_PARSE_HUGE => st.parse_huge = value.is_truthy(),
+        XML_OPTION_PARSE_HUGE => return Ok(PhpValue::Bool(!value.is_truthy())),
         _ => return Ok(PhpValue::Bool(false)),
     }
     Ok(PhpValue::Bool(true))
@@ -285,7 +285,7 @@ fn xml_parser_get_option(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nat
         XML_OPTION_TARGET_ENCODING => str_val(&st.encoding),
         XML_OPTION_SKIP_TAGSTART => PhpValue::Int(st.skip_tagstart),
         XML_OPTION_SKIP_WHITE => PhpValue::Bool(st.skip_white),
-        XML_OPTION_PARSE_HUGE => PhpValue::Bool(st.parse_huge),
+        XML_OPTION_PARSE_HUGE => PhpValue::Bool(false),
         _ => PhpValue::Bool(false),
     })
 }
@@ -352,13 +352,6 @@ fn xml_set_processing_instruction_handler(
 
 fn xml_set_default_handler(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     store_handler(iso, ctx, |st| &mut st.default_handler)
-}
-
-fn xml_set_noop_handler(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let Some(_) = parser_id(iso, ctx) else {
-        return Ok(PhpValue::Bool(false));
-    };
-    Ok(PhpValue::Bool(true))
 }
 
 fn fold_name(name: &str, case_folding: bool) -> String {

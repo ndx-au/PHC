@@ -55,9 +55,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("libxml_clear_errors", libxml_clear_errors),
         ("libxml_get_errors", libxml_get_errors),
         ("libxml_get_last_error", libxml_get_last_error),
-        ("libxml_disable_entity_loader", |_, _| {
-            Ok(PhpValue::Bool(true))
-        }),
     ];
     for (n, f) in fns {
         reg.register_function(n, *f);
@@ -120,7 +117,23 @@ pub fn register(reg: &mut ExtensionRegistry) {
     doc.add_native_method("importNode", import_node);
     doc.add_native_method("getElementsByTagName", get_elements);
     doc.add_native_method("getElementsByTagNameNS", get_elements_ns);
-    doc.add_native_method("getElementById", |_, _, _| Ok(PhpValue::Null));
+    doc.add_native_method("getElementById", |iso, this, ctx| {
+        let target = arg_str(iso, ctx, 0)?;
+        let mut nodes = PhpArray::new();
+        collect_php_tag(iso, this, "*", &mut nodes, true)?;
+        for value in nodes.values() {
+            if let PhpValue::Object(id) = value
+                && let Some(resource) = resource_mut(iso, *id)
+                && resource
+                    .id_attributes
+                    .iter()
+                    .any(|key| resource.node.attributes.get(key) == Some(&target))
+            {
+                return Ok(value.clone());
+            }
+        }
+        Ok(PhpValue::Null)
+    });
     reg.register_class(doc);
 
     let mut node = ClassDef::new("DOMNode");
@@ -207,7 +220,22 @@ pub fn register(reg: &mut ExtensionRegistry) {
             node_of(iso, this).is_some_and(|n| n.attributes.contains_key(&name)),
         ))
     });
-    el.add_native_method("setIdAttribute", |_, _, _| Ok(PhpValue::Null));
+    el.add_native_method("setIdAttribute", |iso, this, ctx| {
+        let name = arg_str(iso, ctx, 0)?;
+        let enable = crate::arg_bool(ctx, 1, false);
+        let Some(resource) = this.and_then(|id| resource_mut(iso, id)) else {
+            return Err(iso.throw_error("Error", "Invalid DOM element"));
+        };
+        if !resource.node.attributes.contains_key(&name) {
+            return Err(iso.throw_error("Error", "Attribute does not exist"));
+        }
+        if enable {
+            resource.id_attributes.insert(name);
+        } else {
+            resource.id_attributes.remove(&name);
+        }
+        Ok(PhpValue::Null)
+    });
     el.add_native_method("getElementsByTagName", get_descendant_elements);
     el.add_native_method("getElementsByTagNameNS", get_descendant_elements_ns);
     el.add_native_method("textContent", |iso, this, _| {
@@ -564,6 +592,7 @@ struct XPathTree {
 
 struct XmlResource {
     node: XmlNode,
+    id_attributes: std::collections::HashSet<String>,
     size: std::cell::OnceCell<usize>,
     xpath: Option<XPathTree>,
     // Weak handles for XPath hits before a full child list is requested.
@@ -573,6 +602,11 @@ struct XmlResource {
 impl PhpResource for XmlResource {
     fn estimated_bytes(&self) -> usize {
         *self.size.get_or_init(|| self.node.estimated_bytes())
+            + self
+                .id_attributes
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
             + self.xpath.as_ref().map_or(0, |tree| tree.bytes)
     }
     fn resource_type(&self) -> &'static str {
@@ -589,6 +623,7 @@ impl PhpResource for XmlResource {
 fn attach_node(iso: &mut RequestIsolate, id: ObjectId, node: XmlNode) {
     let rid = iso.resources.insert(XmlResource {
         node,
+        id_attributes: Default::default(),
         size: Default::default(),
         xpath: None,
         hits: IndexMap::new(),
@@ -2626,7 +2661,10 @@ fn node_c14n(
     this: Option<ObjectId>,
     ctx: &mut CallContext,
 ) -> NativeResult {
-    let _exclusive = ctx.arg(0).is_some_and(|v| v.is_truthy());
+    if ctx.arg(0).is_some_and(PhpValue::is_truthy) || ctx.args.iter().skip(2).any(|v| !v.is_null())
+    {
+        return Ok(PhpValue::Bool(false));
+    }
     let with_comments = ctx.arg(1).is_some_and(|v| v.is_truthy());
     let Some(node) = this.and_then(|id| materialize_live_xml_node(iso, id, 0)) else {
         return Ok(PhpValue::Bool(false));

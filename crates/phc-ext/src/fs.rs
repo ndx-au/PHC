@@ -150,22 +150,14 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("getenv", getenv),
         ("putenv", putenv),
         ("error_log", error_log),
-        ("disk_free_space", disk_free_space),
         ("get_resource_type", get_resource_type),
         ("get_resource_id", get_resource_id),
         ("stream_context_create", stream_context_create),
-        ("stream_context_set_option", stream_context_set_option),
-        ("stream_set_blocking", stream_true),
-        ("stream_set_timeout", stream_true),
-        ("clearstatcache", stream_null),
+        ("clearstatcache", clearstatcache),
         ("stream_wrapper_register", stream_wrapper_register),
         ("stream_wrapper_unregister", stream_wrapper_unregister),
-        ("stream_wrapper_restore", stream_wrapper_restore),
         ("stream_get_wrappers", stream_get_wrappers),
         ("stream_is_local", stream_is_local),
-        ("set_include_path", |_, _| Ok(str_val("."))),
-        ("get_include_path", |_, _| Ok(str_val("."))),
-        ("restore_include_path", |_, _| Ok(PhpValue::Null)),
     ];
     for (name, f) in fns {
         reg.register_function(name, *f);
@@ -865,6 +857,11 @@ fn stream_wrapper_register(iso: &mut RequestIsolate, ctx: &mut CallContext) -> N
     let class = arg_str(iso, ctx, 1)?;
     let flags = arg_int(ctx, 2, 0);
     let wrappers = iso.ext_state.get_mut::<StreamWrappers>();
+    if matches!(scheme.as_str(), "file" | "php" | "http" | "https")
+        || wrappers.map.contains_key(&scheme)
+    {
+        return Ok(PhpValue::Bool(false));
+    }
     wrappers.map.insert(scheme.clone(), class);
     wrappers.flags.insert(scheme, flags);
     Ok(PhpValue::Bool(true))
@@ -900,18 +897,9 @@ fn stream_is_local(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeRes
 
 fn stream_wrapper_unregister(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     let scheme = arg_str(iso, ctx, 0)?;
-    iso.ext_state
-        .get_mut::<StreamWrappers>()
-        .map
-        .remove(&scheme);
-    Ok(PhpValue::Bool(true))
-}
-
-fn stream_wrapper_restore(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let scheme = arg_str(iso, ctx, 0)?;
-    // no-op restore; keep registered
-    let _ = scheme;
-    Ok(PhpValue::Bool(true))
+    let wrappers = iso.ext_state.get_mut::<StreamWrappers>();
+    wrappers.flags.remove(&scheme);
+    Ok(PhpValue::Bool(wrappers.map.remove(&scheme).is_some()))
 }
 
 fn stream_get_wrappers(iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
@@ -1271,8 +1259,17 @@ fn feof(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     }))
 }
 
-fn fflush(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
+fn fflush(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    let success = match res_id(ctx, 0)
+        .and_then(|id| stream_mut(iso, id))
+        .map(|s| &mut s.kind)
+    {
+        Some(StreamKind::File(f)) => f.get_mut().flush().is_ok(),
+        Some(StreamKind::Tcp(t)) => t.get_mut().flush().is_ok(),
+        Some(StreamKind::Memory { .. }) => true,
+        _ => false,
+    };
+    Ok(PhpValue::Bool(success))
 }
 
 fn ftell(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -1336,13 +1333,15 @@ fn rewind(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         s.eof = false;
         match &mut s.kind {
             StreamKind::File(f) => {
-                let _ = f.seek(SeekFrom::Start(0));
+                return Ok(PhpValue::Bool(f.rewind().is_ok()));
             }
             StreamKind::Memory { pos, .. }
             | StreamKind::Input { pos }
             | StreamKind::Dir { pos, .. } => *pos = 0,
-            _ => {}
+            _ => return Ok(PhpValue::Bool(false)),
         }
+    } else {
+        return Ok(PhpValue::Bool(false));
     }
     Ok(PhpValue::Bool(true))
 }
@@ -1478,8 +1477,48 @@ fn fpassthru(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     Ok(PhpValue::Int(data.len() as i64))
 }
 
-fn flock(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
+fn flock(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    let (ok, blocked) = lock_stream(iso, ctx.arg_or_null(0), arg_int(ctx, 1, 0));
+    ctx.set_out_arg(2, PhpValue::Int(i64::from(blocked)));
+    Ok(PhpValue::Bool(ok))
+}
+
+/// Poll even for blocking locks so a PHP request cannot outlive its deadline.
+pub(crate) fn lock_stream(iso: &RequestIsolate, handle: PhpValue, flags: i64) -> (bool, bool) {
+    use rustix::fs::FlockOperation;
+    let PhpValue::Resource(id) = handle else {
+        return (false, false);
+    };
+    let Some(StreamKind::File(file)) = iso.resources.get_downcast::<Stream>(id).map(|s| &s.kind)
+    else {
+        return (false, false);
+    };
+    let operation = match flags & !4 {
+        1 => FlockOperation::NonBlockingLockShared,
+        2 => FlockOperation::NonBlockingLockExclusive,
+        3 => FlockOperation::Unlock,
+        _ => return (false, false),
+    };
+    loop {
+        match rustix::fs::flock(file.get_ref(), operation) {
+            Ok(()) => return (true, false),
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Err(_) => return (false, false),
+        }
+        if flags & 4 != 0
+            || iso
+                .limits
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || iso
+                .limits
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return (false, true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 // ----- CSV -----
@@ -2348,7 +2387,7 @@ fn error_log(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
                 crate::date::Zone::parse("UTC").unwrap_or(crate::date::Zone::Fixed(0))
             )
         );
-        let _ = iso
+        let result = iso
             .sandbox
             .fs_open(
                 &p,
@@ -2358,14 +2397,10 @@ fn error_log(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
                     .append(true),
             )
             .and_then(|mut f| f.write_all(line.as_bytes()));
-        return Ok(PhpValue::Bool(true));
+        return Ok(PhpValue::Bool(result.is_ok()));
     }
     iso.record_diagnostic(format!("error_log: {msg}"));
     Ok(PhpValue::Bool(true))
-}
-
-fn disk_free_space(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Float(0.0))
 }
 
 fn get_resource_type(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -2397,14 +2432,7 @@ fn stream_context_create(iso: &mut RequestIsolate, ctx: &mut CallContext) -> Nat
     })))
 }
 
-fn stream_context_set_option(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
-}
-
-fn stream_true(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
-}
-
-fn stream_null(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
+// File metadata is always fetched on demand. PHC has no PHP stat cache.
+fn clearstatcache(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
     Ok(PhpValue::Null)
 }

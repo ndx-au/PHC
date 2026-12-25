@@ -22,16 +22,22 @@ rate_limit_clients = 10000
 # Optional FastCGI listener for nginx or Caddy:
 # fastcgi_listen = "127.0.0.1:9000"
 
+max_body_mb = 32
+max_upload_mb = 16
+buffer_budget_mb = 64
 max_in_flight = "auto"
 max_connections = "auto"
+
 [runtime]
 backend = "threads"
 workers = 8
 php_stack_mb = 4 # default
 queue = "auto"
+
 [code]
 validation = "checked"
 revalidate_ms = 0
+cache_mb = 128
 preload = ["src/autoload.php"]
 
 [limits]
@@ -107,6 +113,10 @@ example.com {
 
 <!-- ndx-ste-mode: description -->
 ## Supervised workers
+
+Use `phc check --config phc.toml` to see the resolved capacities and configured
+OS enforcement before starting. See the [supervision guarantees](../decisions/p33-config-ipc-capabilities.md)
+for the startup fields and per-slot metrics.
 
 PHC uses dedicated PHP threads by default. Supervision runs each slot in a
 separate process with its own PHP thread. Both backends support checked and

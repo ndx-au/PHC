@@ -34,8 +34,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("rand", rand_fn),
         ("mt_rand", rand_fn),
         ("random_int", random_int),
-        ("mt_srand", noop),
-        ("srand", noop),
         ("mt_getrandmax", getrandmax),
         ("getrandmax", getrandmax),
         ("base_convert", base_convert),
@@ -236,10 +234,6 @@ fn random_int(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
         ));
     }
     Ok(PhpValue::Int(OsRng.gen_range(lo..=hi)))
-}
-
-fn noop(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Null)
 }
 
 fn getrandmax(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {

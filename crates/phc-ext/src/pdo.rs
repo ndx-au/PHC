@@ -1,7 +1,6 @@
 //! `PDO`, `PDOStatement`, `PDOException` over the drivers in [`crate::pdo_driver`].
 //!
-//! Prepares are always native (server-side for PostgreSQL); `ATTR_EMULATE_PREPARES` is
-//! accepted and ignored. Result sets are buffered and bounded by the isolate memory limit.
+//! Prepares are native. Result sets are buffered and bounded by the isolate memory limit.
 //! Connections are pooled per host and returned with `ROLLBACK` (and `DISCARD ALL` when the
 //! script changed session state) when the request ends.
 
@@ -594,11 +593,8 @@ fn apply_attr(handle: &mut PdoHandle, k: i64, v: &PhpValue) -> bool {
         ATTR_DEFAULT_FETCH_MODE => handle.default_fetch = v.to_int(),
         ATTR_STRINGIFY_FETCHES => handle.stringify = v.to_bool(),
         ATTR_CASE => handle.case = v.to_int(),
-        ATTR_EMULATE_PREPARES
-        | ATTR_PERSISTENT
-        | ATTR_TIMEOUT
-        | ATTR_ORACLE_NULLS
-        | ATTR_AUTOCOMMIT => {}
+        ATTR_EMULATE_PREPARES | ATTR_PERSISTENT => return !v.to_bool(),
+        ATTR_AUTOCOMMIT => return v.to_bool() && !handle.in_tx,
         _ => return false,
     }
     true

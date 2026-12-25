@@ -502,7 +502,8 @@ impl App {
                 {
                     return Response::text(404, "Not Found\n");
                 }
-                let text = self.metrics.render(&self.snapshot());
+                let mut text = self.metrics.render(&self.snapshot());
+                self.cfg.guarantee().render(&mut text);
                 #[cfg(feature = "ndx")]
                 let text = {
                     let mut text = text;

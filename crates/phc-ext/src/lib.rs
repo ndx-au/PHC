@@ -88,6 +88,7 @@ pub fn default_registry() -> ExtensionRegistry {
         ("str_replace", &[3][..]),
         ("str_ireplace", &[3][..]),
         ("parse_str", &[1][..]),
+        ("flock", &[2][..]),
         ("headers_sent", &[0, 1][..]),
         ("headers_sent_info", &[0, 1][..]),
         ("similar_text", &[2][..]),

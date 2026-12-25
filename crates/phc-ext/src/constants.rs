@@ -3,6 +3,15 @@
 use phc_value::PhpValue;
 use phc_vm::ExtensionRegistry;
 
+pub(crate) fn os_name() -> &'static str {
+    match std::env::consts::OS {
+        "linux" => "Linux",
+        "openbsd" => "OpenBSD",
+        "macos" => "Darwin",
+        other => other,
+    }
+}
+
 pub const PHP_VERSION: &str = "8.4.0";
 pub const PHC_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -390,8 +399,15 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("PHP_EOL", "\n"),
         ("PHP_VERSION", PHP_VERSION),
         ("PHC_VERSION", PHC_VERSION),
-        ("PHP_OS", "Linux"),
-        ("PHP_OS_FAMILY", "Linux"),
+        ("PHP_OS", os_name()),
+        (
+            "PHP_OS_FAMILY",
+            if cfg!(target_os = "openbsd") {
+                "BSD"
+            } else {
+                os_name()
+            },
+        ),
         ("DIRECTORY_SEPARATOR", "/"),
         ("PATH_SEPARATOR", ":"),
         ("PHP_SAPI", "phc"),

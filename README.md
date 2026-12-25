@@ -12,7 +12,7 @@ PHC has passed documented application acceptance workloads for stock Drupal 11 (
 
 **Pre-release.** Suitable for evaluation, compatibility testing, and contributions. Production qualification is ongoing.
 
-[User Manual](docs/manual/README.md) · [Compatibility](docs/compatibility.md) · [PHP-to-PHP NDX Demo](examples/ndx-php-to-php/README.md) · [Security Model](SECURITY.md) · [Roadmap](ROADMAP.md)
+[User Manual](docs/manual/README.md) · [Compatibility](docs/compatibility.md) · [Extension matrix](docs/compatibility/extension-matrix.md) · [PHP-to-PHP NDX Demo](examples/ndx-php-to-php/README.md) · [Security Model](SECURITY.md) · [Roadmap](ROADMAP.md)
 
 ---
 
@@ -131,6 +131,7 @@ Full contributor gates are in [CONTRIBUTING.md](CONTRIBUTING.md).
 phc -r 'echo PHP_SAPI, "\n";'        # php-compatible CLI flags (-r, -f, -d, -l, -m, -v, --ini, -S)
 phc run script.php [args...]
 phc serve .                          # document root, or ./phc.toml
+phc check --config phc.toml
 phc serve phc.toml --listen 127.0.0.1:8080
 phc check src --exclude vendor
 phc compat-test tests/compat         # diff *.php against sibling *.expected

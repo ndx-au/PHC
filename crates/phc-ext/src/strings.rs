@@ -75,7 +75,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("strtr", strtr),
         ("similar_text", similar_text),
         ("levenshtein", levenshtein),
-        ("nl_langinfo", nl_langinfo),
         ("lcg_value", lcg_value),
         ("mb_strlen", mb_strlen),
         ("mb_substr", mb_substr),
@@ -92,8 +91,8 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("mb_strimwidth", mb_strimwidth),
         ("mb_convert_encoding", mb_convert_encoding),
         ("mb_substr_count", substr_count),
-        ("utf8_encode", identity),
-        ("utf8_decode", identity),
+        ("utf8_encode", utf8_encode),
+        ("utf8_decode", utf8_decode),
         ("iconv", iconv),
         ("ctype_digit", ctype_digit),
         ("ctype_alpha", ctype_alpha),
@@ -127,7 +126,6 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("strspn", strspn),
         ("strcspn", strcspn),
         ("count_chars", count_chars),
-        ("money_format", number_format),
     ];
     for (name, f) in fns {
         reg.register_function(name, *f);
@@ -1879,10 +1877,6 @@ fn levenshtein(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult 
     Ok(PhpValue::Int(prev[c.len()] as i64))
 }
 
-fn nl_langinfo(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
-    Ok(PhpValue::Bool(false))
-}
-
 fn lcg_value(_iso: &mut RequestIsolate, _ctx: &mut CallContext) -> NativeResult {
     Ok(PhpValue::Float(rand::random::<f64>()))
 }
@@ -2038,17 +2032,28 @@ fn mb_str_pad(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     Ok(str_val(format!("{}{}{}", mk(l), s, mk(r))))
 }
 
-fn mb_internal_encoding(_iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    Ok(if ctx.is_empty() {
-        str_val("UTF-8")
-    } else {
-        PhpValue::Bool(true)
-    })
+fn mb_internal_encoding(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    if ctx.arg(0).is_none_or(PhpValue::is_null) {
+        return Ok(str_val("UTF-8"));
+    }
+    Ok(PhpValue::Bool(
+        encoding(&arg_str(iso, ctx, 0)?) == Some(Encoding::Utf8),
+    ))
 }
 
 fn mb_check_encoding(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    let enc = if ctx.arg(1).is_none_or(PhpValue::is_null) {
+        Some(Encoding::Utf8)
+    } else {
+        encoding(&arg_str(iso, ctx, 1)?)
+    };
     let bytes = b(iso, ctx, 0)?;
-    Ok(PhpValue::Bool(std::str::from_utf8(&bytes).is_ok()))
+    Ok(PhpValue::Bool(match enc {
+        Some(Encoding::Utf8) => std::str::from_utf8(&bytes).is_ok(),
+        Some(Encoding::Latin1) => true,
+        Some(Encoding::Ascii) => bytes.is_ascii(),
+        None => false,
+    }))
 }
 
 fn mb_convert_case(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
@@ -2090,18 +2095,72 @@ fn mb_strimwidth(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResul
     ))
 }
 
+#[derive(PartialEq)]
+enum Encoding {
+    Utf8,
+    Latin1,
+    Ascii,
+}
+
+fn encoding(name: &str) -> Option<Encoding> {
+    match name.to_ascii_uppercase().as_str() {
+        "UTF8" | "UTF-8" => Some(Encoding::Utf8),
+        "ISO-8859-1" | "LATIN1" => Some(Encoding::Latin1),
+        "ASCII" | "US-ASCII" => Some(Encoding::Ascii),
+        _ => None,
+    }
+}
+
+fn convert(bytes: &[u8], from: &str, to: &str) -> PhpValue {
+    let text = match encoding(from) {
+        Some(Encoding::Latin1) => bytes.iter().copied().map(char::from).collect::<String>(),
+        Some(Encoding::Ascii) if !bytes.is_ascii() => return PhpValue::Bool(false),
+        Some(_) => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => return PhpValue::Bool(false),
+        },
+        None => return PhpValue::Bool(false),
+    };
+    match encoding(to) {
+        Some(Encoding::Utf8) => str_val(text),
+        Some(Encoding::Ascii) if text.is_ascii() => str_val(text),
+        Some(Encoding::Latin1) => text
+            .chars()
+            .map(|c| u8::try_from(c as u32))
+            .collect::<Result<Vec<_>, _>>()
+            .map(owned_bytes)
+            .unwrap_or(PhpValue::Bool(false)),
+        _ => PhpValue::Bool(false),
+    }
+}
+
 fn mb_convert_encoding(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let bytes = b(iso, ctx, 0)?;
-    Ok(str_val(String::from_utf8_lossy(&bytes)))
+    let to = arg_str(iso, ctx, 1)?;
+    let from = if ctx.arg(2).is_none_or(PhpValue::is_null) {
+        "UTF-8".into()
+    } else {
+        arg_str(iso, ctx, 2)?
+    };
+    Ok(convert(&b(iso, ctx, 0)?, &from, &to))
 }
 
 fn iconv(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    let bytes = b(iso, ctx, 2)?;
-    Ok(str_val(String::from_utf8_lossy(&bytes)))
+    let from = arg_str(iso, ctx, 0)?;
+    let to = arg_str(iso, ctx, 1)?;
+    Ok(convert(&b(iso, ctx, 2)?, &from, &to))
 }
 
-fn identity(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
-    Ok(str_val(arg_str(iso, ctx, 0)?))
+fn utf8_encode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    Ok(convert(&b(iso, ctx, 0)?, "Latin1", "UTF-8"))
+}
+
+fn utf8_decode(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
+    Ok(owned_bytes(
+        String::from_utf8_lossy(&b(iso, ctx, 0)?)
+            .chars()
+            .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+            .collect(),
+    ))
 }
 
 // ----- ctype -----

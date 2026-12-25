@@ -118,6 +118,9 @@ at the outer trust boundary, not accepted verbatim from clients.
 
 ## Lifecycle and observability
 
+[Supervision guarantees and per-slot IPC metric definitions](decisions/p33-config-ipc-capabilities.md)
+explain the memory gauge and timing counters for each backend.
+
 `/_phc/health` exposes public liveness JSON and busy/queued counts. It does not
 reserve PHP capacity or validate external dependencies.
 `/_phc/metrics` reports request/status and

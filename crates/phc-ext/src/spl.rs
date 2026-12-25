@@ -220,7 +220,12 @@ pub fn register(reg: &mut ExtensionRegistry) {
         |iso, this, _| Ok(iso.get_prop(this.unwrap(), "line")),
     );
     fo.add_native_method("next", fileobj_fgets);
-    fo.add_native_method("flock", |_, _, _| Ok(PhpValue::Bool(true)));
+    fo.add_native_method("flock", |iso, this, ctx| {
+        let (ok, blocked) =
+            crate::fs::lock_stream(iso, fileobj_handle(iso, this), ctx.arg_or_null(0).to_int());
+        ctx.set_out_arg(1, PhpValue::Int(i64::from(blocked)));
+        Ok(PhpValue::Bool(ok))
+    });
     reg.register_class(fo);
 
     let mut fs = ClassDef::new("FilesystemIterator")
@@ -1956,7 +1961,6 @@ fn attach_heap_methods(def: &mut ClassDef, with_priority: bool) {
     def.add_native_method("current", heap_current);
     def.add_native_method("key", heap_key);
     def.add_native_method("next", heap_next);
-    def.add_native_method("recoverFromCorruption", |_, _, _| Ok(PhpValue::Bool(true)));
 }
 
 fn heap_kind_for(class: &str) -> HeapKind {

@@ -31,7 +31,14 @@ pub fn register(reg: &mut ExtensionRegistry) {
         ("hash_hmac_file", hash_hmac_file),
         ("hash_equals", hash_equals),
         ("hash_algos", hash_algos),
-        ("hash_hmac_algos", hash_algos),
+        ("hash_hmac_algos", |_, _| {
+            Ok(arr_val(PhpArray::from_vec(
+                ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"]
+                    .into_iter()
+                    .map(str_val)
+                    .collect(),
+            )))
+        }),
         ("base64_encode", base64_encode),
         ("base64_decode", base64_decode),
         ("uniqid", uniqid),

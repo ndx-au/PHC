@@ -288,6 +288,12 @@ fn routing_superglobals_and_security_defaults() {
     let m = get(srv.addr, "/_phc/metrics");
     assert_eq!(m.status, 200);
     assert!(m.body.contains("phc_php_executions_total"), "{}", m.body);
+    assert!(m.body.contains(&format!(
+        "phc_supervision_info{{backend=\"threads\",platform=\"{}\",enforcement=\"none\"}} 1",
+        std::env::consts::OS
+    )));
+    assert!(m.body.contains("phc_supervision_memory_limit_bytes 0\n"));
+    assert!(m.body.contains("phc_runtime_php_stack_bytes 4194304\n"));
 }
 
 #[test]
