@@ -1,6 +1,7 @@
 use super::{ArrayKey, PhpValue, RefId, merge_sort_by};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::{cmp::Ordering, sync::Arc};
 
 /// Only mixed arrays pay for the ordered map header.
@@ -32,6 +33,9 @@ pub struct PhpArray {
     meta: Option<Box<Metadata>>,
     #[serde(skip)]
     owner: crate::quota::Quota,
+    // A shared array cannot acquire new reference slots without a CoW write.
+    #[serde(skip)]
+    reference_free: AtomicBool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -57,6 +61,7 @@ impl Clone for PhpArray {
             next_int_key: self.next_int_key,
             meta: self.meta.clone(),
             owner: crate::quota::Quota::current(),
+            reference_free: AtomicBool::new(false),
         }
         .charge()
     }
@@ -106,6 +111,7 @@ impl PhpArray {
             entries: ArrayStorage::Packed(values),
             meta: None,
             owner: crate::quota::Quota::current(),
+            reference_free: AtomicBool::new(false),
         }
         .charge()
     }
@@ -175,6 +181,29 @@ impl PhpArray {
     pub fn insert(&mut self, key: impl Into<ArrayKey>, value: PhpValue) {
         *self.get_or_insert_null(key.into()) = value;
     }
+    /// Cache only proven absence. Mutable access invalidates the proof before
+    /// exposing a child, and deep trees fall back to the bounded snapshot walk.
+    pub fn is_reference_free(&self) -> bool {
+        fn check(array: &PhpArray, remaining: usize) -> bool {
+            if array.reference_free.load(AtomicOrdering::Relaxed) {
+                return true;
+            }
+            if remaining == 0 || array.refs().is_some() {
+                return false;
+            }
+            for value in array.values() {
+                if let PhpValue::Array(child) = value
+                    && !check(child, remaining - 1)
+                {
+                    return false;
+                }
+            }
+            array.reference_free.store(true, AtomicOrdering::Relaxed);
+            true
+        }
+        check(self, 64)
+    }
+
     pub fn reference(&self, key: &ArrayKey) -> Option<RefId> {
         self.refs()?.get(key).copied()
     }
@@ -191,6 +220,7 @@ impl PhpArray {
         }
     }
     pub fn bind_reference(&mut self, key: ArrayKey, id: RefId) {
+        *self.reference_free.get_mut() = false;
         let old = self.capacity_bytes();
         self.meta
             .get_or_insert_with(Default::default)
@@ -211,6 +241,7 @@ impl PhpArray {
         }
     }
     pub fn get_mut(&mut self, key: &ArrayKey) -> Option<&mut PhpValue> {
+        *self.reference_free.get_mut() = false;
         match (&mut self.entries, key) {
             (ArrayStorage::Packed(v), ArrayKey::Int(i)) => v.get_mut(usize::try_from(*i).ok()?),
             (ArrayStorage::Packed(_), _) => None,
@@ -244,6 +275,7 @@ impl PhpArray {
         }
     }
     pub fn get_or_insert_null(&mut self, key: ArrayKey) -> &mut PhpValue {
+        *self.reference_free.get_mut() = false;
         let len = self.len();
         let index = if let ArrayKey::Int(i) = key {
             if i >= self.next_int_key {
@@ -447,6 +479,24 @@ impl PhpArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mutable_access_invalidates_nested_reference_checks() {
+        let mut parent = PhpArray::from_vec(vec![PhpValue::empty_array()]);
+        assert!(parent.is_reference_free());
+        let copy = parent.clone();
+        let child = parent.get_mut(&0.into()).unwrap().as_array_mut().unwrap();
+        child.push(PhpValue::Int(1));
+        assert!(child.is_reference_free());
+        child.bind_reference(0.into(), RefId::default());
+        assert!(!parent.is_reference_free());
+        assert!(copy.is_reference_free());
+
+        let mut mixed = PhpArray::new();
+        assert!(mixed.is_reference_free());
+        mixed.insert("key", PhpValue::from_array(parent));
+        assert!(!mixed.is_reference_free());
+    }
+
     #[test]
     fn packed_until_a_hole_and_lazy_metadata() {
         let mut a = PhpArray::new();
