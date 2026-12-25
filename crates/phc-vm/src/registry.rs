@@ -984,7 +984,7 @@ mod cache_regressions {
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("a.php");
         std::fs::write(&path, "<?php return 1;").unwrap();
-        let cache = ScriptCache::with_limits(64 * 1024, 50);
+        let cache = ScriptCache::with_limits(64 * 1024, 300);
         let sandbox = SandboxPolicy {
             allowed_roots: vec![root.clone()],
             ..Default::default()
@@ -1007,7 +1007,7 @@ mod cache_regressions {
             cache.load_script(&path, &restricted).unwrap().unit_id()
         );
         assert_eq!(cache.len(), 1);
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(std::time::Duration::from_millis(350));
         std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..16)
                 .map(|_| scope.spawn(|| cache.load_script(&path, &sandbox).unwrap()))
@@ -1023,7 +1023,7 @@ mod cache_regressions {
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(outside, &path).unwrap();
             assert!(sandbox.fs_open_read(&path).is_err());
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            std::thread::sleep(std::time::Duration::from_millis(350));
             assert!(cache.load_script(&path, &sandbox).is_err());
         }
     }

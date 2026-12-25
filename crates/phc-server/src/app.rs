@@ -149,11 +149,19 @@ impl Admission {
         let mut held = self.buffer.lock().unwrap();
         let extra = bytes.saturating_sub(*held);
         if extra > 0 {
-            self.buffers
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
-                    free.checked_sub(extra)
-                })
-                .map_err(|_| 503u16)?;
+            let mut free = self.buffers.load(Ordering::Relaxed);
+            loop {
+                let remaining = free.checked_sub(extra).ok_or(503u16)?;
+                match self.buffers.compare_exchange_weak(
+                    free,
+                    remaining,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => free = actual,
+                }
+            }
             *held = bytes;
         }
         Ok(())

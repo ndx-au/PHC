@@ -14,10 +14,21 @@ macro_rules! identity {
         impl $name {
             pub(crate) fn fresh() -> Self {
                 static NEXT: $atomic = <$atomic>::new(0);
-                Self(
-                    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-                        .expect("declaration identity space exhausted"),
-                )
+                let mut current = NEXT.load(Ordering::Relaxed);
+                loop {
+                    let next = current
+                        .checked_add(1)
+                        .expect("declaration identity space exhausted");
+                    match NEXT.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(id) => return Self(id),
+                        Err(actual) => current = actual,
+                    }
+                }
             }
         }
     };

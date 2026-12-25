@@ -51,18 +51,38 @@ impl Dispatch {
         self.wake(true);
     }
     fn submit(&self, job: Job) -> Result<(), PoolError> {
-        self.state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
-                (s < CLOSED).then_some(s + 1)
-            })
-            .map_err(|_| PoolError::ShutDown)?;
-        let reserved = !self.direct
-            || self
-                .outstanding
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < self.jobs.capacity()).then_some(n + 1)
-                })
-                .is_ok();
+        let mut state = self.state.load(Ordering::SeqCst);
+        loop {
+            if state >= CLOSED {
+                return Err(PoolError::ShutDown);
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => state = actual,
+            }
+        }
+        let reserved = !self.direct || {
+            let mut count = self.outstanding.load(Ordering::Acquire);
+            loop {
+                if count >= self.jobs.capacity() {
+                    break false;
+                }
+                match self.outstanding.compare_exchange_weak(
+                    count,
+                    count + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => count = actual,
+                }
+            }
+        };
         let accepted = reserved && self.jobs.push(job).is_ok();
         if self.direct && reserved && !accepted {
             self.outstanding.fetch_sub(1, Ordering::Release);

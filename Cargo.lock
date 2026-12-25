@@ -2727,7 +2727,6 @@ dependencies = [
  "tzdb_data",
  "ureq",
  "url",
- "urlencoding",
  "webpki-roots 0.26.11",
  "x509-parser",
  "xee-interpreter",
