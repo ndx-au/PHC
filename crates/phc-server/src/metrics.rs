@@ -17,6 +17,8 @@ pub struct Metrics {
     #[cfg(feature = "ndx-ingress")]
     pub ingress_rejections: AtomicU64,
     #[cfg(feature = "ndx-ingress")]
+    pub ingress_admission_ns: AtomicU64,
+    #[cfg(feature = "ndx-ingress")]
     pub ingress_disconnects: AtomicU64,
     pub cancelled: AtomicU64,
     stages_us: [AtomicU64; 4],
@@ -40,6 +42,8 @@ impl Default for Metrics {
             in_flight: AtomicU64::new(0),
             #[cfg(feature = "ndx-ingress")]
             ingress_rejections: AtomicU64::new(0),
+            #[cfg(feature = "ndx-ingress")]
+            ingress_admission_ns: AtomicU64::new(0),
             #[cfg(feature = "ndx-ingress")]
             ingress_disconnects: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
@@ -190,6 +194,12 @@ impl Metrics {
                 "phc_ndx_ingress_rejections_total",
                 "counter",
                 g(&self.ingress_rejections),
+            ),
+            #[cfg(feature = "ndx-ingress")]
+            (
+                "phc_ndx_ingress_admission_nanoseconds_total",
+                "counter",
+                g(&self.ingress_admission_ns),
             ),
             #[cfg(feature = "ndx-ingress")]
             (

@@ -162,6 +162,7 @@ pub(crate) async fn serve(
             Some(result) = tasks.join_next(), if !tasks.is_empty() => result?,
             accepted = listener.socket.accept() => {
                 let (stream, _) = accepted?;
+                let admitting = Instant::now();
                 if !stream.peer_cred().is_ok_and(|cred| cred.uid() == listener.uid) {
                     reject(&app);
                     continue;
@@ -174,6 +175,9 @@ pub(crate) async fn serve(
                     reject(&app);
                     continue;
                 };
+                app.metrics.ingress_admission_ns.fetch_add(
+                    admitting.elapsed().as_nanos() as u64, Ordering::Relaxed,
+                );
                 let app = Arc::clone(&app);
                 let start = Instant::now();
                 tasks.spawn(async move {
@@ -400,12 +404,17 @@ handler="index.php"
                 let mut body = [0; 2];
                 client.read_exact(&mut body).await.unwrap();
                 assert_eq!(&body, b"ok");
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
             }
         })
         .await
         .unwrap();
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
+        assert_eq!(app.metrics.ingress_rejections.load(Ordering::Relaxed), 0);
+        let returned: Vec<_> = (0..8).map(|_| app.reserve_ingress().unwrap()).collect();
+        assert!(app.reserve_ingress().is_none());
+        drop(returned);
     }
 
     #[tokio::test]
