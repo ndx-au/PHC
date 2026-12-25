@@ -22,55 +22,104 @@ pub enum Validation {
     Immutable,
 }
 
-fn legacy_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    match String::deserialize(d)?.as_str() {
-        "isolate" => Ok(()),
-        _ => Err(serde::de::Error::custom(
-            "worker mode was removed. Use [code] preload and validation = \"immutable\"",
-        )),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    #[default]
+    Threads,
+    Supervised,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub enum AutoOrUsize {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(untagged)]
+    Fixed(usize),
+}
+
+impl AutoOrUsize {
+    fn resolve(self, default: usize) -> usize {
+        match self {
+            Self::Auto => default,
+            Self::Fixed(n) => n,
+        }
+    }
+}
+
+impl From<usize> for AutoOrUsize {
+    fn from(n: usize) -> Self {
+        Self::Fixed(n)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Capacity {
+    pub workers: usize,
+    pub queue: usize,
+    pub max_in_flight: usize,
+    pub max_connections: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeSection {
+    pub backend: Backend,
+    pub workers: AutoOrUsize,
+    pub queue: AutoOrUsize,
+    pub php_stack_mb: usize,
+}
+
+impl Default for RuntimeSection {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Threads,
+            workers: AutoOrUsize::Auto,
+            queue: AutoOrUsize::Auto,
+            php_stack_mb: 4,
+        }
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ServerSection {
-    pub http_enabled: bool,
+pub struct SupervisionSection {
+    pub cgroup: Option<PathBuf>,
+    pub memory_mb: usize,
+}
+impl Default for SupervisionSection {
+    fn default() -> Self {
+        Self {
+            cgroup: None,
+            memory_mb: 256,
+        }
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpSection {
+    pub enabled: bool,
     pub listen: String,
     pub fastcgi_listen: Option<String>,
     pub document_root: PathBuf,
     /// Script that handles paths that are not files (`public/index.php` style routing).
     pub front_controller: Option<String>,
     pub index: Vec<String>,
-    #[serde(rename = "mode", skip_serializing, deserialize_with = "legacy_mode")]
-    pub legacy_mode: (),
-    /// Concurrent PHP executions (dedicated threads).
-    pub workers: usize,
-    /// Requests allowed to wait for a PHP thread before the server answers 503.
-    pub queue: usize,
-    pub php_stack_mb: usize,
-    /// Source bytes charged in MiB. Zero disables caching.
-    pub script_cache_mb: usize,
-    /// Maximum code staleness in milliseconds. Zero checks every access.
-    pub script_revalidate_ms: u64,
-    /// Enable process groups on OpenBSD or macOS. Darwin monitors RSS without a hard cap.
-    pub supervised: bool,
-    /// Absolute path to a delegated Linux cgroup v2 parent with memory enabled.
-    pub supervised_cgroup: Option<PathBuf>,
-    pub supervised_memory_mb: usize,
     pub max_body_mb: u64,
-    pub max_in_flight: usize,
+    pub max_in_flight: AutoOrUsize,
     /// Per-client token bucket; zero disables rate limiting.
     pub requests_per_second: u32,
     pub request_burst: u32,
     pub rate_limit_clients: usize,
-    pub max_connections: usize,
-    pub max_buffered_body_mb: u32,
+    pub max_connections: AutoOrUsize,
+    pub buffer_budget_mb: u32,
     pub max_static_mb: usize,
     pub max_upload_mb: u64,
     pub max_file_uploads: usize,
     pub max_input_vars: usize,
     pub upload_tmp_dir: Option<PathBuf>,
-    pub request_timeout_secs: u64,
+
     /// Combined budget for listener drain and PHP thread joins.
     pub shutdown_grace_secs: u64,
     pub trusted_proxies: Vec<String>,
@@ -82,45 +131,28 @@ pub struct ServerSection {
     pub request_log: bool,
 }
 
-impl ServerSection {
-    pub(crate) fn is_supervised(&self) -> bool {
-        self.supervised || self.supervised_cgroup.is_some()
-    }
-}
-
-impl Default for ServerSection {
+impl Default for HttpSection {
     fn default() -> Self {
         Self {
-            http_enabled: true,
+            enabled: true,
             listen: "127.0.0.1:8080".into(),
             fastcgi_listen: None,
             document_root: PathBuf::from("."),
             front_controller: None,
             index: vec!["index.php".into(), "index.html".into()],
-            legacy_mode: (),
-            workers: std::thread::available_parallelism()
-                .map(|n| (n.get() * 2).min(32))
-                .unwrap_or(8),
-            queue: 256,
-            php_stack_mb: 4,
-            script_cache_mb: 64,
-            script_revalidate_ms: 0,
-            supervised: false,
-            supervised_cgroup: None,
-            supervised_memory_mb: 256,
             max_body_mb: 32,
-            max_in_flight: 16,
+            max_in_flight: AutoOrUsize::Auto,
             requests_per_second: 0,
             request_burst: 20,
             rate_limit_clients: 10000,
-            max_connections: 128,
-            max_buffered_body_mb: 64,
+            max_connections: AutoOrUsize::Auto,
+            buffer_budget_mb: 64,
             max_static_mb: 8,
             max_upload_mb: 16,
             max_file_uploads: 20,
             max_input_vars: 1000,
             upload_tmp_dir: None,
-            request_timeout_secs: 30,
+
             shutdown_grace_secs: 5,
             trusted_proxies: vec!["127.0.0.1".into(), "::1".into()],
             ops_allow: vec!["127.0.0.1".into(), "::1".into()],
@@ -131,18 +163,37 @@ impl Default for ServerSection {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodeSection {
     pub validation: Validation,
-    pub revalidate_ms: Option<u64>,
+    pub revalidate_ms: u64,
+    pub cache_mb: usize,
     pub preload: Vec<PathBuf>,
+}
+impl Default for CodeSection {
+    fn default() -> Self {
+        Self {
+            validation: Validation::Checked,
+            revalidate_ms: 0,
+            cache_mb: 128,
+            preload: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhpSection {
+    pub session: SessionSection,
+    pub ini: indexmap::IndexMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LimitsSection {
-    pub memory_mb: usize,
+    pub request_memory_mb: usize,
+    pub request_timeout_secs: u64,
     pub max_ticks: u64,
     pub max_call_depth: usize,
 }
@@ -150,7 +201,8 @@ pub struct LimitsSection {
 impl Default for LimitsSection {
     fn default() -> Self {
         Self {
-            memory_mb: 128,
+            request_memory_mb: 128,
+            request_timeout_secs: 30,
             max_ticks: 200_000_000,
             // PHP itself has no fixed nesting cap (Xdebug's 512 is optional). Drupal
             // form processing for content-type add exceeds 512; keep stack_budget as
@@ -224,20 +276,20 @@ pub struct AppConfig {
     #[cfg(not(feature = "ndx"))]
     #[serde(skip_serializing, deserialize_with = "reject_ndx")]
     pub ndx: (),
-    pub server: ServerSection,
+    pub http: HttpSection,
+    pub runtime: RuntimeSection,
+    pub supervision: SupervisionSection,
     pub code: CodeSection,
     pub limits: LimitsSection,
     pub sandbox: SandboxSection,
-    pub session: SessionSection,
-    /// php.ini-style overrides (`display_errors`, `date.timezone`, `error_log`, ...).
-    pub ini: indexmap::IndexMap<String, String>,
+    pub php: PhpSection,
     #[serde(skip)]
     pub base_dir: PathBuf,
 }
 
 #[cfg(feature = "ndx")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "NdxSettings")]
+#[serde(deny_unknown_fields, try_from = "NdxSettings")]
 pub struct NdxSection {
     #[serde(flatten)]
     outbound: Option<std::sync::Arc<phc_ext::ndx::NdxPolicy>>,
@@ -246,38 +298,38 @@ pub struct NdxSection {
     ingress: Option<crate::ingress::Ingress>,
 }
 
-// Keep the strict outbound policy parser even in an ingress-only binary.
-// A flattened Option would silently ignore malformed outbound fields.
+// Separate ingress before invoking the strict NdxPolicy parser. Flattening
+// an optional policy would silently discard malformed or unknown settings.
 #[cfg(feature = "ndx")]
-#[derive(Deserialize)]
-struct NdxSettings {
-    #[cfg(feature = "ndx-ingress")]
-    ingress: Option<crate::ingress::Ingress>,
-    #[serde(flatten)]
-    outbound: serde_json::Map<String, serde_json::Value>,
-}
+type NdxSettings = serde_json::Map<String, serde_json::Value>;
 
 #[cfg(feature = "ndx")]
 impl TryFrom<NdxSettings> for NdxSection {
     type Error = String;
-    fn try_from(raw: NdxSettings) -> Result<Self, String> {
+    fn try_from(mut settings: NdxSettings) -> Result<Self, String> {
+        let raw = settings.remove("ingress");
         #[cfg(not(feature = "ndx-ingress"))]
-        if raw.outbound.contains_key("ingress") {
+        if raw.is_some() {
             return Err("[ndx.ingress] requires --features ndx-ingress".into());
         }
         #[cfg(feature = "ndx-ingress")]
-        if raw.ingress.is_some() && raw.outbound.is_empty() {
+        let ingress = raw
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        #[cfg(feature = "ndx-ingress")]
+        if ingress.is_some() && settings.is_empty() {
             return Ok(Self {
                 outbound: None,
-                ingress: raw.ingress,
+                ingress,
             });
         }
-        let policy = serde_json::from_value(serde_json::Value::Object(raw.outbound))
+        let policy = serde_json::from_value(serde_json::Value::Object(settings))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             outbound: Some(policy),
             #[cfg(feature = "ndx-ingress")]
-            ingress: raw.ingress,
+            ingress,
         })
     }
 }
@@ -296,17 +348,24 @@ impl AppConfig {
         if self.ingress().is_some() {
             return Ok(());
         }
-        if !self.server.http_enabled && self.server.fastcgi_listen.is_none() {
+        if !self.http.enabled && self.http.fastcgi_listen.is_none() {
             return Err("all listeners disabled; enable HTTP, FastCGI or NDX ingress".into());
         }
         Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_with(path, |_| Ok(()))
+    }
+    pub fn load_with(
+        path: &Path,
+        overrides: impl FnOnce(&mut Self) -> Result<(), ConfigError>,
+    ) -> Result<Self, ConfigError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_path_buf(), e))?;
         let mut cfg: AppConfig =
             toml::from_str(&text).map_err(|e| ConfigError::Parse(path.to_path_buf(), e))?;
+        overrides(&mut cfg)?;
         let base = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -323,7 +382,7 @@ impl AppConfig {
         let mut cfg = AppConfig {
             base_dir: std::env::current_dir()
                 .map_err(|e| ConfigError::Read(PathBuf::from("."), e))?,
-            server: ServerSection {
+            http: HttpSection {
                 document_root: root.to_path_buf(),
                 ..Default::default()
             },
@@ -338,16 +397,16 @@ impl AppConfig {
     }
 
     fn resolve(&mut self) -> Result<(), ConfigError> {
-        let root = self.abs(&self.server.document_root.clone());
-        self.server.document_root = root
+        let root = self.abs(&self.http.document_root.clone());
+        self.http.document_root = root
             .canonicalize()
             .map_err(|e| ConfigError::Invalid(format!("document_root {}: {e}", root.display())))?;
         if self.sandbox.allowed_roots.is_empty() {
             let app = self
-                .server
+                .http
                 .document_root
                 .parent()
-                .unwrap_or(&self.server.document_root)
+                .unwrap_or(&self.http.document_root)
                 .to_path_buf();
             self.sandbox.allowed_roots.push(app);
         } else {
@@ -367,11 +426,11 @@ impl AppConfig {
                     .map_err(|e| ConfigError::Invalid(format!("allowed root: {e}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(p) = self.server.upload_tmp_dir.clone() {
-            self.server.upload_tmp_dir = Some(self.abs(&p));
+        if let Some(p) = self.http.upload_tmp_dir.clone() {
+            self.http.upload_tmp_dir = Some(self.abs(&p));
         }
-        if let Some(p) = self.session.save_path.clone() {
-            self.session.save_path = Some(self.abs(&p));
+        if let Some(p) = self.php.session.save_path.clone() {
+            self.php.session.save_path = Some(self.abs(&p));
         }
         self.code.preload = self.code.preload.iter().map(|p| self.abs(p)).collect();
         if let Some(p) = self.sandbox.env_file.clone() {
@@ -382,12 +441,7 @@ impl AppConfig {
             }
         }
         self.validate_limits()?;
-        if self.server.workers == 0 {
-            return Err(ConfigError::Invalid(
-                "server.workers must be at least 1".into(),
-            ));
-        }
-        for list in [&self.server.trusted_proxies, &self.server.ops_allow] {
+        for list in [&self.http.trusted_proxies, &self.http.ops_allow] {
             for entry in list {
                 if Cidr::parse(entry).is_none() {
                     return Err(ConfigError::Invalid(format!(
@@ -399,51 +453,117 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn is_supervised(&self) -> bool {
+        self.runtime.backend == Backend::Supervised
+    }
+
+    pub fn capacity(&self) -> Capacity {
+        self.capacity_for(std::thread::available_parallelism().map_or(1, usize::from))
+    }
+
+    fn capacity_for(&self, cpus: usize) -> Capacity {
+        let workers = self
+            .runtime
+            .workers
+            .resolve(cpus.saturating_mul(2).clamp(2, 32));
+        let queue = self
+            .runtime
+            .queue
+            .resolve(workers.saturating_mul(4).max(64));
+        let max_in_flight = self
+            .http
+            .max_in_flight
+            .resolve(workers.saturating_mul(2).max(16));
+        let max_connections = self
+            .http
+            .max_connections
+            .resolve(max_in_flight.saturating_mul(4).max(128));
+        Capacity {
+            workers,
+            queue,
+            max_in_flight,
+            max_connections,
+        }
+    }
+
     pub fn validate_limits(&self) -> Result<(), ConfigError> {
-        let s = &self.server;
-        if let Some(path) = &s.supervised_cgroup
+        self.validate_capacity(self.capacity())
+    }
+    pub(crate) fn validate_capacity(&self, c: Capacity) -> Result<(), ConfigError> {
+        self.validate_listeners().map_err(ConfigError::Invalid)?;
+        if c.max_in_flight < c.workers {
+            return Err(ConfigError::Invalid(format!(
+                "http.max_in_flight must be >= runtime.workers ({})",
+                c.workers
+            )));
+        }
+        if c.max_connections < c.max_in_flight {
+            return Err(ConfigError::Invalid(format!(
+                "http.max_connections must be >= http.max_in_flight ({})",
+                c.max_in_flight
+            )));
+        }
+        if !self.is_supervised() && self.supervision.cgroup.is_some() {
+            return Err(ConfigError::Invalid(
+                "supervision.cgroup requires runtime.backend = 'supervised'".into(),
+            ));
+        }
+        if self.code.validation == Validation::Immutable && self.code.revalidate_ms != 0 {
+            return Err(ConfigError::Invalid(
+                "immutable code requires code.revalidate_ms = 0".into(),
+            ));
+        }
+
+        let s = &self.http;
+        if let Some(path) = &self.supervision.cgroup
             && (!cfg!(target_os = "linux") || !path.is_absolute())
         {
             return Err(ConfigError::Invalid(
-                "supervised_cgroup requires Linux and an absolute cgroup v2 path".into(),
+                "supervision.cgroup requires Linux and an absolute cgroup v2 path".into(),
             ));
         }
-        if s.supervised
+        if self.is_supervised()
             && !cfg!(any(target_os = "openbsd", target_os = "macos"))
-            && s.supervised_cgroup.is_none()
+            && self.supervision.cgroup.is_none()
         {
             return Err(ConfigError::Invalid(
-                "supervised = true requires OpenBSD, macOS or a supervised_cgroup on Linux".into(),
+                "supervised backend requires OpenBSD, macOS or supervision.cgroup on Linux".into(),
             ));
         }
-        if s.is_supervised() && !(32..=4096).contains(&s.supervised_memory_mb) {
+        if self.is_supervised() && !(32..=4096).contains(&self.supervision.memory_mb) {
             return Err(ConfigError::Invalid(
-                "supervised_memory_mb must be 32–4096 MiB per worker".into(),
+                "supervision.memory_mb must be 32–4096 MiB per worker".into(),
             ));
         }
         // OpenBSD charges anonymous thread stacks against RLIMIT_DATA.
         // Leave room for the runtime, request buffers and allocator overhead.
         #[cfg(target_os = "openbsd")]
-        if s.is_supervised() && s.supervised_memory_mb.saturating_sub(s.php_stack_mb) < 48 {
-            return Err(ConfigError::Invalid("OpenBSD supervised_memory_mb must exceed php_stack_mb by at least 48 MiB; lower php_stack_mb or raise the worker limit".into()));
+        if self.is_supervised()
+            && self
+                .supervision
+                .memory_mb
+                .saturating_sub(self.runtime.php_stack_mb)
+                < 48
+        {
+            return Err(ConfigError::Invalid("OpenBSD supervision.memory_mb must exceed php_stack_mb by at least 48 MiB; lower php_stack_mb or raise the worker limit".into()));
         }
 
-        if !(1..=128).contains(&s.workers)
+        if !(1..=128).contains(&c.workers)
             || s.requests_per_second > 100000
             || !(1..=100000).contains(&s.request_burst)
             || !(1..=100000).contains(&s.rate_limit_clients)
-            || s.queue > 4096
-            || !(2..=256).contains(&s.php_stack_mb)
+            || !(1..=4096).contains(&c.queue)
+            || !(2..=256).contains(&self.runtime.php_stack_mb)
             || !(1..=256).contains(&s.max_body_mb)
             || s.max_upload_mb > s.max_body_mb
-            || !(1..=256).contains(&s.max_in_flight)
-            || !(1..=4096).contains(&s.max_connections)
+            || !(1..=256).contains(&c.max_in_flight)
+            || !(1..=4096).contains(&c.max_connections)
             || !(1..=64).contains(&s.max_static_mb)
-            || !(1..=1800).contains(&s.request_timeout_secs)
+            || !(1..=1800).contains(&self.limits.request_timeout_secs)
             || !(1..=1800).contains(&s.shutdown_grace_secs)
-            || s.max_buffered_body_mb < (s.max_body_mb as u32).max(s.max_static_mb as u32)
-            || s.max_buffered_body_mb > 4096
-            || !(1..=4096).contains(&self.limits.memory_mb)
+            || s.buffer_budget_mb < (s.max_body_mb as u32).max(s.max_static_mb as u32)
+            || s.buffer_budget_mb > 4096
+            || !(1..=4096).contains(&self.limits.request_memory_mb)
         {
             return Err(ConfigError::Invalid(
                 "server resource limits are outside supported bounds".into(),
@@ -453,17 +573,17 @@ impl AppConfig {
     }
 
     pub fn upload_dir(&self) -> PathBuf {
-        self.server
+        self.http
             .upload_tmp_dir
             .clone()
             .unwrap_or_else(std::env::temp_dir)
     }
 
     pub fn session_dir(&self) -> PathBuf {
-        self.session.save_path.clone().unwrap_or_else(|| {
+        self.php.session.save_path.clone().unwrap_or_else(|| {
             use sha2::Digest;
             let identity = hex::encode(sha2::Sha256::digest(
-                self.server.document_root.as_os_str().as_encoded_bytes(),
+                self.http.document_root.as_os_str().as_encoded_bytes(),
             ));
             std::env::temp_dir()
                 .join(format!("phc-state-{}", rustix::process::geteuid().as_raw()))
@@ -758,13 +878,12 @@ max_bytes=4
 #[test]
 fn listener_set_after_overrides() {
     let mut cfg = AppConfig::default();
-    assert!(cfg.server.http_enabled && cfg.validate_listeners().is_ok());
-    cfg.server.http_enabled = false;
+    assert!(cfg.http.enabled && cfg.validate_listeners().is_ok());
+    cfg.http.enabled = false;
     assert!(cfg.validate_listeners().is_err());
-    cfg.server.fastcgi_listen = Some("127.0.0.1:0".into());
+    cfg.http.fastcgi_listen = Some("127.0.0.1:0".into());
     assert!(cfg.validate_listeners().is_ok());
-    let parsed =
-        toml::from_str::<AppConfig>("[server]\nhttp_enabled=false\n[ndx.ingress]\nenabled=false");
+    let parsed = toml::from_str::<AppConfig>("[http]\nenabled=false\n[ndx.ingress]\nenabled=false");
     #[cfg(not(feature = "ndx-ingress"))]
     assert!(parsed.unwrap_err().to_string().contains("--features ndx"));
     #[cfg(feature = "ndx-ingress")]
@@ -774,37 +893,129 @@ fn listener_set_after_overrides() {
 #[test]
 fn supervision_requires_native_isolation() {
     let mut cfg = AppConfig::default();
-    assert_eq!(cfg.server.php_stack_mb, 4);
-    assert!(!cfg.server.is_supervised());
-    cfg.server.supervised = true;
+    assert_eq!(cfg.runtime.php_stack_mb, 4);
+    assert!(!cfg.is_supervised());
+    cfg.runtime.backend = Backend::Supervised;
     assert_eq!(
         cfg.validate_limits().is_ok(),
         cfg!(any(target_os = "openbsd", target_os = "macos"))
     );
-    cfg.server.supervised_cgroup = Some("relative".into());
+    cfg.supervision.cgroup = Some("relative".into());
     assert!(cfg.validate_limits().is_err());
-    cfg.server.supervised_cgroup = Some("/sys/fs/cgroup/delegated".into());
+    cfg.supervision.cgroup = Some("/sys/fs/cgroup/delegated".into());
     assert_eq!(cfg.validate_limits().is_ok(), cfg!(target_os = "linux"));
-    cfg.server.supervised = false;
-    assert!(cfg.server.is_supervised());
-    assert_eq!(cfg.validate_limits().is_ok(), cfg!(target_os = "linux"));
+    cfg.runtime.backend = Backend::Threads;
+    assert!(cfg.validate_limits().is_err());
+    cfg.runtime.backend = Backend::Supervised;
     if cfg!(target_os = "openbsd") {
-        cfg.server.supervised_cgroup = None;
-        cfg.server.supervised = true;
-        cfg.server.supervised_memory_mb = 51;
+        cfg.supervision.cgroup = None;
+        cfg.runtime.backend = Backend::Supervised;
+        cfg.supervision.memory_mb = 51;
         assert!(cfg.validate_limits().is_err());
-        cfg.server.supervised_memory_mb = 52;
+        cfg.supervision.memory_mb = 52;
         assert!(cfg.validate_limits().is_ok());
         for cap in [64, 96] {
-            cfg.server.supervised_memory_mb = cap;
-            cfg.server.php_stack_mb = 64;
+            cfg.supervision.memory_mb = cap;
+            cfg.runtime.php_stack_mb = 64;
             assert!(cfg.validate_limits().is_err());
-            cfg.server.php_stack_mb = 8;
+            cfg.runtime.php_stack_mb = 8;
             assert!(cfg.validate_limits().is_ok());
         }
     }
     for limit in [0, 31, 4097] {
-        cfg.server.supervised_memory_mb = limit;
+        cfg.supervision.memory_mb = limit;
         assert!(cfg.validate_limits().is_err());
+    }
+}
+
+#[test]
+fn capacity_defaults_follow_upstream_overrides() {
+    let mut cfg:AppConfig=toml::from_str("[runtime]\nworkers='auto'\nqueue='auto'\n[http]\nmax_in_flight='auto'\nmax_connections='auto'").unwrap();
+    for (cpus, workers, queue, max_in_flight, max_connections) in [
+        (1, 2, 64, 16, 128),
+        (10, 20, 80, 40, 160),
+        (usize::MAX, 32, 128, 64, 256),
+    ] {
+        let capacity = cfg.capacity_for(cpus);
+        assert_eq!(
+            capacity,
+            Capacity {
+                workers,
+                queue,
+                max_in_flight,
+                max_connections
+            }
+        );
+        cfg.validate_capacity(capacity).unwrap();
+    }
+    cfg.runtime.workers = 128.into();
+    assert_eq!(
+        cfg.capacity_for(1),
+        Capacity {
+            workers: 128,
+            queue: 512,
+            max_in_flight: 256,
+            max_connections: 1024
+        }
+    );
+    cfg.runtime.workers = 1.into();
+    cfg.http.max_in_flight = 100.into();
+    assert_eq!(cfg.capacity().max_connections, 400);
+    let copy: AppConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    assert_eq!(copy.capacity(), cfg.capacity());
+}
+
+#[test]
+fn strict_schema_and_invalid_combinations() {
+    for section in [
+        "",
+        "[server]",
+        "[runtime]",
+        "[http]",
+        "[limits]",
+        "[supervision]",
+        "[code]",
+        "[sandbox]",
+        "[php]",
+        "[php.session]",
+        "[ndx]",
+        "[ndx.ingress]",
+    ] {
+        assert!(
+            toml::from_str::<AppConfig>(&format!("{section}\nunknown=true")).is_err(),
+            "{section}"
+        );
+    }
+    for invalid in [
+        "[server]",
+        "[runtime]\nworkers='2'",
+        "[http]\nmax_connections=-1",
+        "[runtime]\nqueue='Auto'",
+        "[limits]\nmemory_mb=128",
+    ] {
+        assert!(toml::from_str::<AppConfig>(invalid).is_err(), "{invalid}");
+    }
+    for (invalid, msg) in [
+        (
+            "[runtime]\nworkers=4\n[http]\nmax_in_flight=3",
+            "http.max_in_flight",
+        ),
+        ("[http]\nmax_connections=1", "http.max_connections"),
+        ("[http]\nenabled=false", "listeners"),
+        ("[supervision]\ncgroup='/sys/fs/cgroup'", "runtime.backend"),
+        (
+            "[code]\nvalidation='immutable'\nrevalidate_ms=1",
+            "code.revalidate_ms",
+        ),
+        ("[runtime]\nqueue=0", "limits"),
+        ("[runtime]\nworkers=0", "limits"),
+        #[cfg(target_os = "linux")]
+        ("[runtime]\nbackend='supervised'", "supervision.cgroup"),
+    ] {
+        let cfg: AppConfig = toml::from_str(invalid).unwrap();
+        assert!(
+            matches!(cfg.validate_limits(),Err(ConfigError::Invalid(reason)) if reason.contains(msg)),
+            "{invalid}"
+        );
     }
 }

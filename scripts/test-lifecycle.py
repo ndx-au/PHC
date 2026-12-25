@@ -48,13 +48,14 @@ def exercise(command, fault):
             port = http.getsockname()[1]
             fast = fcgi.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
-        (root / "phc.toml").write_text(f'''[server]
+        (root / "phc.toml").write_text(f'''[http]
 listen = "127.0.0.1:{port}"
 fastcgi_listen = "127.0.0.1:{fast}"
 document_root = "public"
 shutdown_grace_secs = {GRACE}
+[runtime]
 workers = 2
-[session]
+[php.session]
 save_path = "sessions"
 ''')
         for name in ("http", "fcgi"):

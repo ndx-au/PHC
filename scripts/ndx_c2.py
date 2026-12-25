@@ -87,16 +87,18 @@ def server(binary, root, sock, workers=6, group=None, timeout=3500, php=PHP):
     target = json.loads((root / 'provider.json').read_text())['DeviceID']
     config = app / 'phc.toml'
     config.write_text(f"""
-[server]
-workers={workers}
+[http]
 max_body_mb=1
 max_static_mb=1
 max_upload_mb=1
 max_in_flight=64
 listen="127.0.0.1:{tcp}"
 document_root="public"
-request_timeout_secs=25
 request_log=false
+[limits]
+request_timeout_secs=25
+[runtime]
+workers={workers}
 {group.config if group else ''}
 [sandbox]
 allow_network=false

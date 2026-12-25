@@ -1,5 +1,9 @@
 # Bounded request execution and application compatibility
 
+
+The 1.0 [configuration contract](operations.md) selects `runtime.backend` and
+separates HTTP admission, VM limits, code validation and OS supervision.
+
 **Status:** Proposal, 2026-11-19.
 
 PHC should offer a production deployment profile for a specific application release. An operator should be able to tell which PHP capabilities the release needs, what resource limits the server enforces when native code stalls, and which user workflows were verified under those limits. The proposed design combines a supervised pool of warm PHC workers, a request-local heap traversal shared by metering and collection, and a compatibility report that ties the evidence to a deployable build.

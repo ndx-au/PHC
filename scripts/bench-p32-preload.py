@@ -34,11 +34,12 @@ def run(binary, root, policy, ttl, preload, count):
         port = listener.getsockname()[1]
     files = [f"public/Example/Item{i}.php" for i in range(200)] if preload else []
     config = root / "phc.toml"
-    config.write_text(f"""[server]
+    config.write_text(f"""[http]
 listen="127.0.0.1:{port}"
 document_root="public"
-workers=1
 request_log=false
+[runtime]
+workers=1
 [code]
 validation="{policy}"
 revalidate_ms={ttl}

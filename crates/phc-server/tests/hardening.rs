@@ -26,16 +26,16 @@ fn app() -> (tempfile::TempDir, Arc<App>) {
     std::fs::write(root.join("asset.txt"), "asset").unwrap();
     std::fs::write(root.join("upload.php"),"<?php $file=$_FILES['doc']['tmp_name']; file_put_contents(__DIR__.'/../started',$file); usleep(400000); file_put_contents(__DIR__.'/../finished','unexpected');").unwrap();
     let mut cfg = AppConfig::for_document_root(&root).unwrap();
-    cfg.server.workers = 1;
-    cfg.server.queue = 4;
-    cfg.server.max_body_mb = 1;
-    cfg.server.max_upload_mb = 1;
-    cfg.server.max_static_mb = 1;
-    cfg.server.max_buffered_body_mb = 1;
-    cfg.server.max_in_flight = 1;
-    cfg.server.request_timeout_secs = 2;
-    cfg.server.upload_tmp_dir = Some(dir.path().join("uploads"));
-    cfg.session.save_path = Some(dir.path().join("sessions"));
+    cfg.runtime.workers = 1.into();
+    cfg.runtime.queue = 4.into();
+    cfg.http.max_body_mb = 1;
+    cfg.http.max_upload_mb = 1;
+    cfg.http.max_static_mb = 1;
+    cfg.http.buffer_budget_mb = 1;
+    cfg.http.max_in_flight = 1.into();
+    cfg.limits.request_timeout_secs = 2;
+    cfg.http.upload_tmp_dir = Some(dir.path().join("uploads"));
+    cfg.php.session.save_path = Some(dir.path().join("sessions"));
     (dir, App::new(cfg).unwrap())
 }
 async fn get(app: &Arc<App>, path: &str) -> Response {
@@ -169,10 +169,10 @@ async fn rate_limit_respects_proxy_trust_and_rejects_before_body_polling() {
     let (dir, old) = app();
     let mut cfg = (*old.cfg).clone();
     drop(old);
-    cfg.server.upload_tmp_dir = Some(dir.path().join("uploads"));
-    cfg.server.requests_per_second = 1;
-    cfg.server.request_burst = 1;
-    cfg.server.trusted_proxies.clear();
+    cfg.http.upload_tmp_dir = Some(dir.path().join("uploads"));
+    cfg.http.requests_per_second = 1;
+    cfg.http.request_burst = 1;
+    cfg.http.trusted_proxies.clear();
     let app = App::new(cfg.clone()).unwrap();
     assert_eq!(get(&app, "/asset.txt").await.status, 200);
     let mut request = head("/index.php");
@@ -192,7 +192,7 @@ async fn rate_limit_respects_proxy_trust_and_rejects_before_body_polling() {
             .any(|(k, v)| k == "Retry-After" && v == "1")
     );
     assert_eq!(get(&app, "/_phc/health").await.status, 200);
-    cfg.server.trusted_proxies = vec!["127.0.0.1".into()];
+    cfg.http.trusted_proxies = vec!["127.0.0.1".into()];
     let trusted = App::new(cfg).unwrap();
     assert_eq!(get(&trusted, "/asset.txt").await.status, 200);
     assert_eq!(
@@ -209,8 +209,8 @@ async fn rate_limit_respects_proxy_trust_and_rejects_before_body_polling() {
 
 #[test]
 fn removed_mode_and_unauthorized_preloads_fail_closed() {
-    let err = toml::from_str::<AppConfig>("[server]\nmode='worker'").unwrap_err();
-    assert!(err.to_string().contains("[code] preload"));
+    let err = toml::from_str::<AppConfig>("[http]\nmode='worker'").unwrap_err();
+    assert!(err.to_string().contains("unknown field"));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("app/public");
     std::fs::create_dir_all(&root).unwrap();
@@ -245,9 +245,9 @@ mod ndx {
         let socket = dir.path().join("broker");
         let listener = UnixListener::bind(&socket).unwrap();
         let mut cfg = AppConfig::for_document_root(&root).unwrap();
-        cfg.server.workers = 1;
-        cfg.server.request_timeout_secs = 2;
-        cfg.limits.memory_mb = memory;
+        cfg.runtime.workers = 1.into();
+        cfg.limits.request_timeout_secs = 2;
+        cfg.limits.request_memory_mb = memory;
         cfg.ndx = toml::from_str::<AppConfig>(&format!(
             r#"
 [ndx]
@@ -570,9 +570,9 @@ async fn ingress_never_inherits_ip_privileges_or_resets_on_rotation() {
     use phc_server::request::RequestOrigin;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = AppConfig::for_document_root(dir.path()).unwrap();
-    cfg.server.workers = 1;
-    cfg.server.requests_per_second = 1;
-    cfg.server.request_burst = 1;
+    cfg.runtime.workers = 1.into();
+    cfg.http.requests_per_second = 1;
+    cfg.http.request_burst = 1;
     let app = App::new(cfg).unwrap();
     let mut h = head("/_phc/metrics");
     h.headers = vec![
@@ -630,7 +630,7 @@ async fn ingress_never_inherits_ip_privileges_or_resets_on_rotation() {
 async fn body_leases_cover_declared_and_streamed_input() {
     let (_dir, old) = app();
     let mut cfg = (*old.cfg).clone();
-    cfg.server.max_in_flight = 4;
+    cfg.http.max_in_flight = 4.into();
     drop(old);
     let app = App::new(cfg).unwrap();
     let post = |len: &str| {

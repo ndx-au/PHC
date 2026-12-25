@@ -106,17 +106,17 @@ echo $_SESSION['n'], ':', $_SESSION['csrf'];"#,
     std::fs::create_dir_all(app_root.join("storage")).unwrap();
 
     let mut cfg = AppConfig::for_document_root(&public).unwrap();
-    cfg.server.listen = "127.0.0.1:0".into();
-    cfg.server.workers = 2;
+    cfg.http.listen = "127.0.0.1:0".into();
+    cfg.runtime.workers = 2.into();
 
-    cfg.server.request_timeout_secs = 2;
-    cfg.server.upload_tmp_dir = Some(dir.path().join("uploads"));
-    cfg.session.save_path = Some(dir.path().join("sessions"));
+    cfg.limits.request_timeout_secs = 2;
+    cfg.http.upload_tmp_dir = Some(dir.path().join("uploads"));
+    cfg.php.session.save_path = Some(dir.path().join("sessions"));
     cfg.sandbox.env.insert("APP_SECRET".into(), "s3cret".into());
     if preload {
         cfg.code.preload = vec![app_root.join("src/Greeter.php")];
     }
-    cfg.server
+    cfg.http
         .headers
         .insert("X-Content-Type-Options".into(), "nosniff".into());
     tweak(&mut cfg);
@@ -361,9 +361,9 @@ fn concurrent_first_uploads_persist_and_release_staging_in_both_modes() {
         let srv = start(mode, |cfg| {
             // Reserve small bodies so all four clients fit the bounded ingress
             // budget; overload rejection has separate hardening coverage.
-            cfg.server.max_body_mb = 1;
-            cfg.server.max_upload_mb = 1;
-            cfg.server.max_static_mb = 1;
+            cfg.http.max_body_mb = 1;
+            cfg.http.max_upload_mb = 1;
+            cfg.http.max_static_mb = 1;
         });
         let public = srv._dir.path().join("app/public");
         write(
@@ -591,7 +591,7 @@ fn process_permission_cannot_be_granted_by_php() {
 #[test]
 fn preload_does_not_execute_at_boot() {
     let srv = start(false, |cfg| {
-        let root = cfg.server.document_root.parent().unwrap();
+        let root = cfg.http.document_root.parent().unwrap();
         write(
             root,
             "boot.php",
@@ -607,7 +607,7 @@ fn preload_does_not_execute_at_boot() {
 
 #[test]
 fn sixteen_bodyless_clients_on_both_transports() {
-    let srv = start(false, |cfg| cfg.server.workers = 4);
+    let srv = start(false, |cfg| cfg.runtime.workers = 4.into());
     for fast in [false, true] {
         let barrier = std::sync::Barrier::new(16);
         std::thread::scope(|scope| {
@@ -643,11 +643,11 @@ fn sixteen_bodyless_clients_on_both_transports() {
 #[test]
 fn transports_share_a_bounded_body_budget() {
     let srv = start(false, |cfg| {
-        cfg.server.max_body_mb = 1;
-        cfg.server.max_static_mb = 1;
-        cfg.server.max_upload_mb = 1;
-        cfg.server.max_buffered_body_mb = 1;
-        cfg.server.request_timeout_secs = 10;
+        cfg.http.max_body_mb = 1;
+        cfg.http.max_static_mb = 1;
+        cfg.http.max_upload_mb = 1;
+        cfg.http.buffer_budget_mb = 1;
+        cfg.limits.request_timeout_secs = 10;
     });
     let post = |len: usize| {
         let mut socket = TcpStream::connect(srv.addr).unwrap();
@@ -697,9 +697,9 @@ fn transports_share_a_bounded_body_budget() {
 fn immutable_membership_and_atomic_reload() {
     let srv = start(true, |cfg| {
         cfg.code.validation = Validation::Immutable;
-        cfg.server.request_timeout_secs = 10;
-        cfg.server.front_controller = Some("index.php".into());
-        let root = &cfg.server.document_root;
+        cfg.limits.request_timeout_secs = 10;
+        cfg.http.front_controller = Some("index.php".into());
+        let root = &cfg.http.document_root;
         write(
             root,
             "load.php",
@@ -716,7 +716,7 @@ fn immutable_membership_and_atomic_reload() {
             require __DIR__.'/version.php';"#,
         );
     });
-    let root = &srv.app.cfg.server.document_root;
+    let root = &srv.app.cfg.http.document_root;
     let engine = &srv.app.engine;
     write(root, "new.php", "<?php echo 'unexpected';");
     assert_eq!(get(srv.addr, "/new.php").status, 404);

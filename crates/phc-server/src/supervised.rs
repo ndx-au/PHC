@@ -93,8 +93,8 @@ mod platform {
     impl Isolation {
         pub(super) fn new(cfg: &AppConfig) -> io::Result<Self> {
             let parent = cfg
-                .server
-                .supervised_cgroup
+                .supervision
+                .cgroup
                 .as_ref()
                 .ok_or_else(|| io::Error::other("missing supervised_cgroup"))?;
             let parent = parent.canonicalize()?;
@@ -112,7 +112,7 @@ mod platform {
         fn configure(&self, cfg: &AppConfig) -> io::Result<()> {
             fs::write(
                 self.group.join("memory.max"),
-                (cfg.server.supervised_memory_mb * MIB).to_string(),
+                (cfg.supervision.memory_mb * MIB).to_string(),
             )?;
             fs::write(self.group.join("memory.swap.max"), "0")?;
             fs::write(self.group.join("memory.oom.group"), "1")?;
@@ -193,7 +193,7 @@ mod platform {
     }
 
     fn limit_bytes(cfg: &AppConfig) -> u64 {
-        cfg.server.supervised_memory_mb as u64 * MIB as u64
+        cfg.supervision.memory_mb as u64 * MIB as u64
     }
 
     impl Isolation {
@@ -493,7 +493,7 @@ impl Supervisor {
             if let Some(policy) = self.cfg.outbound() {
                 policy.metrics().merge(meta.ndx, policy);
             }
-            let body = recv_frame(&mut ipc, self.cfg.limits.memory_mb * MIB)?;
+            let body = recv_frame(&mut ipc, self.cfg.limits.request_memory_mb * MIB)?;
             if stopped(deadline, &cancel) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "worker deadline"));
             }
@@ -731,9 +731,9 @@ impl JobMeta {
             head: self.head,
             body: self.body.read(
                 input,
-                cfg.server.max_body_mb as usize * MIB,
-                cfg.server.max_input_vars,
-                cfg.server.max_file_uploads,
+                cfg.http.max_body_mb as usize * MIB,
+                cfg.http.max_input_vars,
+                cfg.http.max_file_uploads,
             )?,
             uploads: self.uploads,
             request_id: self.request_id,
@@ -828,14 +828,14 @@ pub fn run_supervised_worker() -> io::Result<()> {
         recv_json(&mut io::stdin().lock(), CONFIG_LIMIT)?;
     cfg.base_dir = base_dir;
     cfg.validate_limits().map_err(io::Error::other)?;
-    if !cfg.server.is_supervised() {
+    if !cfg.is_supervised() {
         return Err(io::Error::other("missing supervised worker configuration"));
     }
     #[cfg(target_os = "openbsd")]
     platform::limit_child(&cfg)?;
     std::thread::Builder::new()
         .name("phc-supervised-php".into())
-        .stack_size(cfg.server.php_stack_mb * MIB)
+        .stack_size(cfg.runtime.php_stack_mb * MIB)
         .spawn(move || worker_loop(cfg, count))?
         .join()
         .map_err(|_| io::Error::other("supervised PHP thread panicked"))?

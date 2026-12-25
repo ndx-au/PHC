@@ -340,11 +340,11 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     peer: SocketAddr,
     local: SocketAddr,
 ) -> std::io::Result<()> {
-    let max_body = app.cfg.server.max_body_mb * 1024 * 1024;
+    let max_body = app.cfg.http.max_body_mb * 1024 * 1024;
     let mut draining = app.draining.subscribe();
     loop {
         let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(app.cfg.server.request_timeout_secs);
+            tokio::time::Instant::now() + Duration::from_secs(app.cfg.limits.request_timeout_secs);
         let mut admission = None;
         let mut req_id = None;
         let mut keep = false;
@@ -391,7 +391,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                     keep = rec.content.get(2).is_some_and(|f| f & KEEP_CONN != 0);
                 }
                 GET_VALUES => {
-                    let workers = app.cfg.server.workers.to_string();
+                    let workers = app.pool.size().to_string();
                     let body = encode_params(&[
                         ("FCGI_MAX_CONNS", &workers),
                         ("FCGI_MAX_REQS", &workers),
@@ -478,7 +478,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         let resp = if let Some(resp) = rate_response {
             app.metrics.observe(
                 resp.status,
-                deadline.into_std() - Duration::from_secs(app.cfg.server.request_timeout_secs),
+                deadline.into_std() - Duration::from_secs(app.cfg.limits.request_timeout_secs),
             );
             resp
         } else if admission.is_none() {
@@ -526,7 +526,7 @@ pub async fn serve(
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
-                if !crate::config::ip_in(&app.cfg.server.trusted_proxies, peer.ip()) {
+                if !crate::config::ip_in(&app.cfg.http.trusted_proxies, peer.ip()) {
                     // Only configured web servers may speak FastCGI to us.
                     drop(stream);
                     continue;
@@ -547,7 +547,7 @@ pub async fn serve(
     drop(listener);
     app.begin_drain();
     tokio::time::timeout(
-        Duration::from_secs(app.cfg.server.shutdown_grace_secs),
+        Duration::from_secs(app.cfg.http.shutdown_grace_secs),
         async { while tasks.join_next().await.is_some() {} },
     )
     .await
@@ -657,8 +657,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("index.php"), "<?php echo 'executed';").unwrap();
         let mut cfg = crate::AppConfig::for_document_root(dir.path()).unwrap();
-        cfg.session.save_path = Some(dir.path().join("sessions"));
-        cfg.server.workers = 1;
+        cfg.php.session.save_path = Some(dir.path().join("sessions"));
+        cfg.runtime.workers = 1.into();
         let app = App::new(cfg).unwrap();
         // (record kind, request id, content): nested BEGIN, zero id, short BEGIN,
         // STDIN before PARAMS, PARAMS after terminator, and truncated parameter data.

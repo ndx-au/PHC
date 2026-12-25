@@ -60,15 +60,14 @@ def main() -> int:
         cfg.write_text(
             '\n'.join(
                 [
-                    '[server]',
+                    '[http]',
                     f'listen = "127.0.0.1:{port}"',
                     'document_root = "public"',
-                    'workers = 2',
-                    'request_timeout_secs = 2',
                     'max_body_mb = 4',
                     'max_upload_mb = 2',
                     'upload_tmp_dir = "uploads"',
                     '',
+                    '[runtime]', 'workers = 2', '[limits]', 'request_timeout_secs = 2',
                     '[sandbox]',
                     'allowed_roots = ["public"]',
                     'allow_network = false',

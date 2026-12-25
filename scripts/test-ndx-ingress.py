@@ -81,11 +81,12 @@ def exercise(binary, root, group):
     tcp, fcgi = port(), port()
     path = root / 'in.sock'
     config = root / 'phc.toml'
-    text = f"""[server]
+    text = f"""[http]
 document_root="public"
-workers=1
 listen="127.0.0.1:{tcp}"
 fastcgi_listen="127.0.0.1:{fcgi}"
+[runtime]
+workers=1
 {group.config if group else ''}
 [code]
 preload=["boot.php"]

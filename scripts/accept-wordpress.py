@@ -138,12 +138,12 @@ class Server:
             if self.supervised_cgroup:
                 # Keep the original fixture config and relative paths intact.
                 text = config.read_text()
-                require(text.count('[server]') == 1, 'fixture missing unique server section')
-                settings = f'supervised_cgroup = {json.dumps(str(self.supervised_cgroup))}\nsupervised_memory_mb = {self.supervised_memory_mb}'
+                require(text.count('[runtime]') == 1, 'fixture missing unique runtime section')
+                settings = f'[supervision]\ncgroup = {json.dumps(str(self.supervised_cgroup))}\nmemory_mb = {self.supervised_memory_mb}'
                 supervised = config.with_name('supervised.toml')
                 if not supervised.exists():
                     text = re.sub(r'^workers\s*=.*$', f'workers = {self.supervised_workers}', text, flags=re.MULTILINE)
-                    fixture.write_private(supervised, text.replace('[server]', f'[server]\n{settings}', 1))
+                    fixture.write_private(supervised, text.replace('[runtime]', '[runtime]\nbackend = "supervised"', 1) + f'\n{settings}\n')
                 args = [str(self.binary), 'serve', str(supervised), '--listen', listen]
             server_cwd = self.root
         offset = self.log.tell()

@@ -24,9 +24,9 @@ async fn immutable_dispatch_does_no_source_io_or_compilation() {
     .unwrap();
     std::fs::write(root.join("echo.php"), "<?php echo hit();").unwrap();
     let mut cfg = AppConfig::for_document_root(&root).unwrap();
-    cfg.server.workers = 1;
-    cfg.server.upload_tmp_dir = Some(dir.path().join("uploads"));
-    cfg.session.save_path = Some(dir.path().join("sessions"));
+    cfg.runtime.workers = 1.into();
+    cfg.http.upload_tmp_dir = Some(dir.path().join("uploads"));
+    cfg.php.session.save_path = Some(dir.path().join("sessions"));
     cfg.code.validation = Validation::Immutable;
     cfg.code.preload = vec![pre];
     let app = App::new(cfg).unwrap();

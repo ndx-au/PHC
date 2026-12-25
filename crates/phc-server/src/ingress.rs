@@ -88,7 +88,7 @@ pub(crate) fn handler(
             && b.path == head.path
     })?;
     let script = if generation.code.closed {
-        let path = cfg.server.document_root.join(&binding.handler);
+        let path = cfg.http.document_root.join(&binding.handler);
         generation.code.units.contains_key(&path).then_some(path)?
     } else {
         crate::router::fixed_handler(cfg, &binding.handler)?
@@ -198,8 +198,8 @@ async fn exchange(
     admission: Arc<crate::app::Admission>,
     start: Instant,
 ) -> io::Result<()> {
-    let server = &app.cfg.server;
-    let host_deadline = start + Duration::from_secs(server.request_timeout_secs.min(30));
+    let server = &app.cfg.http;
+    let host_deadline = start + Duration::from_secs(app.cfg.limits.request_timeout_secs.min(30));
     let mut stop = app.draining.subscribe();
     let incoming = tokio::select! {
         biased;
@@ -321,9 +321,10 @@ mod tests {
         fs::write(
             &file,
             format!(
-                r#"[server]
-http_enabled=false
+                r#"[runtime]
 workers=1
+[http]
+enabled=false
 max_in_flight=8
 [sandbox]
 allowed_roots=["."]
@@ -348,10 +349,7 @@ handler="index.php"
         if immutable {
             cfg.code.validation = crate::config::Validation::Immutable;
         }
-        assert_eq!(
-            (cfg.server.max_body_mb, cfg.server.max_buffered_body_mb),
-            (32, 64)
-        );
+        assert_eq!((cfg.http.max_body_mb, cfg.http.buffer_budget_mb), (32, 64));
         let listener = bind(&cfg).unwrap().unwrap();
         let app = App::new(cfg).unwrap();
         if immutable {
@@ -424,9 +422,10 @@ handler="index.php"
             fs::write(
                 &file,
                 format!(
-                    r#"[server]
-http_enabled=false
+                    r#"[runtime]
 workers=1
+[http]
+enabled=false
 max_in_flight=1
 [ndx.ingress]
 enabled=true

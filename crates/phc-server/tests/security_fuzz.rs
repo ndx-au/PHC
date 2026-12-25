@@ -61,7 +61,7 @@ fn route_mutations_never_resolve_outside_document_root() {
                 let path = format!("/{a}/{b}/{c}");
                 match resolve(&cfg, &path) {
                     Route::Php { script, .. } | Route::Static(script) => {
-                        assert!(script.starts_with(&cfg.server.document_root), "{path}");
+                        assert!(script.starts_with(&cfg.http.document_root), "{path}");
                     }
                     _ => {}
                 }

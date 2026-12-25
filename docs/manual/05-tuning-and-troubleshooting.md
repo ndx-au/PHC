@@ -24,7 +24,7 @@ Configure the per-request ceiling in `phc.toml` under `[limits]`:
 
 ```toml
 [limits]
-memory_mb = 128
+request_memory_mb = 128
 max_ticks = 200000000
 max_call_depth = 8192
 ```
@@ -36,7 +36,7 @@ When a live object graph exceeds `memory_limit`, PHC aborts the request cleanly 
 
 PHC compiles scripts into verified bytecode. Every request starts in a fresh isolate.
 The default `[code]` policy uses `validation = "checked"` and validates sources on each load.
-Set `revalidate_ms` to allow bounded staleness. This overrides `server.script_revalidate_ms`.
+Set `revalidate_ms` to allow bounded staleness. Immutable validation requires zero.
 
 ## Preloading and reload
 

@@ -52,8 +52,8 @@ enum ExecutionError {
 // Supervised pool threads only forward IPC. The child owns the PHP stack.
 const SUPERVISED_PARENT_STACK_MB: usize = 2;
 
-fn pool_stack_mb(server: &crate::config::ServerSection) -> usize {
-    if server.is_supervised() {
+fn pool_stack_mb(server: &crate::config::RuntimeSection) -> usize {
+    if server.backend == crate::config::Backend::Supervised {
         SUPERVISED_PARENT_STACK_MB
     } else {
         server.php_stack_mb
@@ -61,12 +61,12 @@ fn pool_stack_mb(server: &crate::config::ServerSection) -> usize {
 }
 
 impl Execution {
-    fn new(engine: Arc<Engine>) -> Result<Self, String> {
+    fn new(engine: Arc<Engine>, count: usize) -> Result<Self, String> {
         #[cfg(any(target_os = "linux", target_os = "openbsd", target_os = "macos"))]
-        if engine.cfg.server.is_supervised() {
-            let mut workers = Vec::with_capacity(engine.cfg.server.workers);
-            let mut worker_metrics = Vec::with_capacity(engine.cfg.server.workers);
-            for index in 0..engine.cfg.server.workers {
+        if engine.cfg.is_supervised() {
+            let mut workers = Vec::with_capacity(count);
+            let mut worker_metrics = Vec::with_capacity(count);
+            for index in 0..count {
                 let worker = crate::supervised::Supervisor::new(
                     Arc::clone(&engine.cfg),
                     engine.generation(),
@@ -220,15 +220,16 @@ fn valid_request_id(id: &str) -> bool {
 
 impl App {
     pub fn new(mut cfg: AppConfig) -> Result<Arc<Self>, String> {
-        cfg.validate_limits().map_err(|e| e.to_string())?;
+        let capacity = cfg.capacity();
+        cfg.validate_capacity(capacity).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(cfg.upload_dir()).map_err(|e| format!("upload parent: {e}"))?;
         let uploads = tempfile::Builder::new()
             .prefix("phc-uploads-")
             .tempdir_in(cfg.upload_dir())
             .map_err(|e| format!("private upload staging: {e}"))?;
-        cfg.server.upload_tmp_dir = Some(uploads.path().to_path_buf());
+        cfg.http.upload_tmp_dir = Some(uploads.path().to_path_buf());
         let mut static_fs = phc_vm::sapi::SandboxPolicy::default();
-        static_fs.allowed_roots = vec![cfg.server.document_root.clone()];
+        static_fs.allowed_roots = vec![cfg.http.document_root.clone()];
         static_fs
             .pin_roots()
             .map_err(|e| format!("static root: {e}"))?;
@@ -237,26 +238,21 @@ impl App {
         let cfg = Arc::new(cfg);
         std::fs::create_dir_all(cfg.upload_dir())
             .map_err(|e| format!("upload_tmp_dir {}: {e}", cfg.upload_dir().display()))?;
-        let engine = Arc::new(Engine::build(
-            Arc::clone(&cfg),
-            !cfg.server.is_supervised(),
-        )?);
-        let execution = Arc::new(Execution::new(Arc::clone(&engine))?);
+        let engine = Arc::new(Engine::build(Arc::clone(&cfg), !cfg.is_supervised())?);
+        let execution = Arc::new(Execution::new(Arc::clone(&engine), capacity.workers)?);
         let pool = PhpPool::new(
-            cfg.server.workers,
-            cfg.server.queue,
-            pool_stack_mb(&cfg.server),
+            capacity.workers,
+            capacity.queue,
+            pool_stack_mb(&cfg.runtime),
         )
         .map_err(|e| format!("cannot start PHP threads: {e}"))?;
-        let ingress = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_in_flight));
-        let buffers = Arc::new(AtomicU64::new(
-            u64::from(cfg.server.max_buffered_body_mb) << 20,
-        ));
-        let connections = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_connections));
-        let rate_limit = crate::rate_limit::RateLimiter::new(&cfg.server);
+        let ingress = Arc::new(tokio::sync::Semaphore::new(capacity.max_in_flight));
+        let buffers = Arc::new(AtomicU64::new(u64::from(cfg.http.buffer_budget_mb) << 20));
+        let connections = Arc::new(tokio::sync::Semaphore::new(capacity.max_connections));
+        let rate_limit = crate::rate_limit::RateLimiter::new(&cfg.http);
         Ok(Arc::new(Self {
             static_buffers: Arc::new(tokio::sync::Semaphore::new(
-                cfg.server.max_buffered_body_mb as usize,
+                cfg.http.buffer_budget_mb as usize,
             )),
             rate_limit,
             cfg,
@@ -288,7 +284,7 @@ impl App {
     }
 
     fn limits(&self) -> BodyLimits {
-        let s = &self.cfg.server;
+        let s = &self.cfg.http;
         BodyLimits {
             max_body: s.max_body_mb * 1024 * 1024,
             max_upload: s.max_upload_mb * 1024 * 1024,
@@ -318,7 +314,7 @@ impl App {
             _request: request,
             buffer: std::sync::Mutex::new(0),
             buffers: self.buffers.clone(),
-            max_body: self.cfg.server.max_body_mb * (1 << 20),
+            max_body: self.cfg.http.max_body_mb * (1 << 20),
         }))
     }
 
@@ -379,14 +375,14 @@ impl App {
                 .filter(|id| {
                     valid_request_id(id)
                         && head.origin.endpoints().is_some_and(|(peer, _)| {
-                            ip_in(&self.cfg.server.trusted_proxies, peer.ip())
+                            ip_in(&self.cfg.http.trusted_proxies, peer.ip())
                         })
                 })
                 .map(str::to_string)
                 .unwrap_or_else(new_request_id);
         let is_head = head.method == "HEAD";
         let deadline = pre_deadline
-            .unwrap_or(started + Duration::from_secs(self.cfg.server.request_timeout_secs));
+            .unwrap_or(started + Duration::from_secs(self.cfg.limits.request_timeout_secs));
         if let Some(resp) = (!rate_checked).then(|| self.check_rate(&head)).flatten() {
             self.metrics.observe(resp.status, started);
             return resp;
@@ -418,14 +414,14 @@ impl App {
         if is_head {
             resp.body = Bytes::new();
         }
-        for (k, v) in &self.cfg.server.headers {
+        for (k, v) in &self.cfg.http.headers {
             if !resp.headers.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)) {
                 resp.headers.push((k.clone(), v.clone()));
             }
         }
         resp.headers.push(("X-Request-Id".into(), request_id));
         self.metrics.observe(resp.status, started);
-        if self.cfg.server.request_log {
+        if self.cfg.http.request_log {
             eprintln!(
                 "{}",
                 serde_json::json!({"event":"request_complete", "request_id":resp.headers.iter().find(|(k,_)| k == "X-Request-Id").map(|(_,v)|v), "status":resp.status, "duration_us":started.elapsed().as_micros()})
@@ -484,7 +480,7 @@ impl App {
                     "status": "ok",
                     "mode": "isolate", "validation": self.cfg.code.validation, "generation": generation.generation_id,
                     "uptime_secs": self.metrics.uptime_secs(),
-                    "backend": if self.cfg.server.is_supervised() { "supervised" } else { "threads" },
+                    "backend": if self.cfg.is_supervised() { "supervised" } else { "threads" },
                     "busy": self.pool.busy(),
                     "queued": self.pool.queued(),
                 });
@@ -501,7 +497,7 @@ impl App {
                 if !head
                     .origin
                     .endpoints()
-                    .is_some_and(|(peer, _)| ip_in(&self.cfg.server.ops_allow, peer.ip()))
+                    .is_some_and(|(peer, _)| ip_in(&self.cfg.http.ops_allow, peer.ip()))
                 {
                     return Response::text(404, "Not Found\n");
                 }
@@ -558,7 +554,7 @@ impl App {
                     &head,
                     &path,
                     &self.static_fs,
-                    self.cfg.server.max_static_mb * 1024 * 1024,
+                    self.cfg.http.max_static_mb * 1024 * 1024,
                 )
                 .await
             }
@@ -737,15 +733,12 @@ mod admission_tests {
     use super::*;
     #[test]
     fn only_php_threads_reserve_the_configured_stack() {
-        let mut server = crate::config::ServerSection {
+        let mut server = crate::config::RuntimeSection {
             php_stack_mb: 48,
             ..Default::default()
         };
         assert_eq!(pool_stack_mb(&server), 48);
-        server.supervised = true;
-        assert_eq!(pool_stack_mb(&server), 2);
-        server.supervised = false;
-        server.supervised_cgroup = Some("workers".into());
+        server.backend = crate::config::Backend::Supervised;
         assert_eq!(pool_stack_mb(&server), 2);
     }
 

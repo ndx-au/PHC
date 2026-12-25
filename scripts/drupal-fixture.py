@@ -137,7 +137,7 @@ def provision(root, backend, reference):
         stream.write("$config['system.performance']['css']['preprocess'] = FALSE;\n")
         stream.write("$config['system.performance']['js']['preprocess'] = FALSE;\n")
     config = (TEMPLATE / 'phc.toml').read_text().replace('127.0.0.1:8088', '127.0.0.1:0')
-    config = config.replace('memory_mb = 256', 'memory_mb = 512').replace('"256M"', '"512M"')
+    config = config.replace('request_memory_mb = 256', 'request_memory_mb = 512').replace('"256M"', '"512M"')
     config = config.replace('env_allowlist = ["HOME", "PATH", "LANG"]', 'env_allowlist = []')
     config = config.replace('display_errors = "1"', 'display_errors = "0"')
     # Fresh install batch progress issues concurrent asset/batch requests.
@@ -147,7 +147,7 @@ def provision(root, backend, reference):
     # Browser asset loading needs more than the two reservations admitted by
     # the generic 32-MiB body / 64-MiB buffer defaults. Keep bounded admission
     # and size the trusted fixture for its small forms and parallel CSS/JS.
-    config = config.replace('[sandbox]', 'max_body_mb = 4\nmax_upload_mb = 4\nmax_static_mb = 8\nmax_buffered_body_mb = 128\n\n[sandbox]')
+    config = config.replace('[runtime]', 'max_body_mb = 4\nmax_upload_mb = 4\nmax_static_mb = 8\nbuffer_budget_mb = 128\n\n[runtime]')
     if backend == 'pgsql':
         config = config.replace('allow_network = false', 'allow_network = true')
     (root / 'phc.toml').write_text(config)

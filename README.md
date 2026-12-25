@@ -146,19 +146,24 @@ phc compat-test tests/phpt --phpt    # run upstream .phpt conformance tests
 `phc serve` looks for `phc.toml` in the given directory (or loads that file if you pass it). Relative paths in the file are resolved against the directory that contains it.
 
 ```toml
-[server]
+[http]
 listen = "127.0.0.1:8080"
 document_root = "public"
 front_controller = "index.php"
-workers = 8
-request_timeout_secs = 30
 
+max_in_flight = "auto"
+max_connections = "auto"
+[runtime]
+backend = "threads"
+workers = 8
+queue = "auto"
 [code]
 validation = "checked"
 preload = []
 
 [limits]
-memory_mb = 128
+request_timeout_secs = 30
+request_memory_mb = 128
 max_ticks = 200000000
 max_call_depth = 8192
 
@@ -168,12 +173,12 @@ allow_network = false
 # Host env vars visible to getenv(); default is deny-all.
 # env_allowlist = ["APP_*", "PATH"]
 
-[session]
+[php.session]
 name = "PHPSESSID"
 cookie_httponly = true
 cookie_samesite = "Lax"
 
-[ini]
+[php.ini]
 display_errors = "0"
 ```
 

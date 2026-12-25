@@ -10,31 +10,33 @@ This chapter covers `phc.toml` configuration, sandbox boundaries, reverse-proxy 
 Relative paths inside `phc.toml` resolve against the directory that contains `phc.toml`.
 
 ```toml
-[server]
-http_enabled = true
+[http]
+enabled = true
 listen = "127.0.0.1:8080"
 document_root = "public"
 front_controller = "index.php"
-workers = 8
-php_stack_mb = 4 # default
-request_timeout_secs = 30
 # Optional process-local per-client token bucket (0 disables):
 requests_per_second = 0
 request_burst = 20
 rate_limit_clients = 10000
 # Optional FastCGI listener for nginx or Caddy:
 # fastcgi_listen = "127.0.0.1:9000"
-# Optional Linux cgroup v2 supervised workers:
-# supervised_cgroup = "/sys/fs/cgroup/phc.slice"
-# supervised_memory_mb = 256
 
+max_in_flight = "auto"
+max_connections = "auto"
+[runtime]
+backend = "threads"
+workers = 8
+php_stack_mb = 4 # default
+queue = "auto"
 [code]
 validation = "checked"
 revalidate_ms = 0
 preload = ["src/autoload.php"]
 
 [limits]
-memory_mb = 128
+request_timeout_secs = 30
+request_memory_mb = 128
 max_ticks = 200000000
 max_call_depth = 8192
 
@@ -50,13 +52,13 @@ allow_file_databases = false
 # APP_ENV = "production"
 # env_file = ".env"
 
-[session]
+[php.session]
 # save_path = "/var/lib/phc/sessions"
 name = "PHPSESSID"
 cookie_httponly = true
 cookie_samesite = "Lax"
 
-[ini]
+[php.ini]
 display_errors = "0"
 # date.timezone = "UTC"
 ```
@@ -117,9 +119,10 @@ accepted requests finish within `shutdown_grace_secs`.
 ### OpenBSD 8.0 amd64
 
 ```toml
-[server]
-supervised = true
-supervised_memory_mb = 256
+[runtime]
+backend = "supervised"
+[supervision]
+memory_mb = 256
 ```
 
 Each worker starts in a separate process group and sets both soft and hard
@@ -133,15 +136,15 @@ and a subprocess that leaves the group can escape group termination.
 
 Start PHC from a stable, trusted executable path. Replacements reopen that
 path. Keep the executable in place until the service has drained and restart
-the service when upgrading. OpenBSD rejects `supervised_cgroup`.
+the service when upgrading. OpenBSD rejects `supervision.cgroup`.
 
 ### macOS arm64
 
 Build with the pinned Rust 1.89.0 toolchain and the Apple command line
 developer tools. Run `cargo build --locked --release -p phc-cli` and use
 `target/release/phc`. The default backend runs dedicated PHP threads.
-For process isolation, set `supervised = true` under `[server]` and leave
-`supervised_cgroup` unset. Keep the executable at a stable, trusted path.
+For process isolation, set `backend = "supervised"` under `[runtime]` and leave
+`supervision.cgroup` unset. Keep the executable at a stable, trusted path.
 
 Each slot has a private Unix stream and its own process group. On a deadline
 or crash the parent kills the group and reaps the leader. Keep subprocesses
@@ -151,17 +154,17 @@ disabled for untrusted workloads. A descendant can leave the group.
 and hard limits to 64, 128 or 256 MiB returned `EINVAL` for both `RLIMIT_DATA`
 and `RLIMIT_AS`. The parent instead waits 20 ms between invocations of
 `/bin/ps` per slot, including idle slots. It kills the group if the leader's
-RSS exceeds `supervised_memory_mb` or a sample fails. The memory limit metric
+RSS exceeds `supervision.memory_mb` or a sample fails. The memory limit metric
 reports that configured threshold. Sampling adds process overhead, excludes
 descendant memory and can miss brief spikes. A worker can overshoot or exhaust
 host memory before detection. Keep the cooperative PHP budget
-`limits.memory_mb` enabled and allow headroom for native allocations.
+`limits.request_memory_mb` enabled and allow headroom for native allocations.
 Use a host with enforced memory isolation when a hard cap is required.
 
 ### Linux
 
-Set `server.supervised_cgroup` to the absolute path of a delegated cgroup v2
-subtree to enable supervision. The path is required even if `supervised = true`.
+Set `runtime.backend = "supervised"` and `supervision.cgroup` to the absolute path of a delegated cgroup v2
+subtree to enable supervision.
 PHC creates a leaf per slot, sets `memory.max`, disables swap for the leaf,
 enables group OOM handling and uses `cgroup.kill` on retirement. Worker
 replacement uses `/proc/self/exe`.
@@ -180,12 +183,12 @@ write to the directory.
 
 ### Memory settings and metrics
 
-On all three systems `server.supervised_memory_mb` accepts 32 to 4096 MiB per slot
+On all three systems `supervision.memory_mb` accepts 32 to 4096 MiB per slot
 and defaults to 256. On OpenBSD, leave at least 48 MiB above
-`server.php_stack_mb` for allocations charged against `RLIMIT_DATA`.
+`runtime.php_stack_mb` for allocations charged against `RLIMIT_DATA`.
 The default 4 MiB PHP stack needs a worker limit of at least 52 MiB. Test stack depth
 and peak memory with the application workload. This is separate from the PHP request budget in
-`limits.memory_mb`. Health reports `backend` as `supervised`. Metrics include
+`limits.request_memory_mb`. Health reports `backend` as `supervised`. Metrics include
 `phc_supervised_worker_memory_limit_bytes` and
 `phc_supervised_worker_replacements_total` per slot. Only Linux exposes
 cgroup memory usage, peak usage, population and kernel OOM kills. OpenBSD
@@ -238,9 +241,9 @@ outbound operations and broker settings. For example, configure a single
 service as follows.
 
 ```toml
-[server]
+[http]
 document_root = "public"
-http_enabled = false
+enabled = false
 
 [sandbox]
 allow_network = false

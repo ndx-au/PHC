@@ -222,7 +222,7 @@ fn ndx_cli_has_no_authority() {
 fn http_disabled_listener_errors() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("phc.toml");
-    std::fs::write(&file, "[server]\nhttp_enabled=false").unwrap();
+    std::fs::write(&file, "[http]\nenabled=false").unwrap();
     for (args, message) in [
         (vec![], "all listeners disabled"),
         (vec!["--listen", "127.0.0.1:0"], "--listen conflicts"),

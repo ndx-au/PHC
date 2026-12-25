@@ -79,8 +79,8 @@ def exercise(root, runtime, phc):
         port = listener.getsockname()[1]
     address = f"127.0.0.1:{port}"
     (root / "phc.toml").write_text(
-        f'[server]\nlisten = "{address}"\ndocument_root = "public"\n'
-        'front_controller = "index.php"\nworkers = 1\n'
+        f'[http]\nlisten = "{address}"\ndocument_root = "public"\n'
+        'front_controller = "index.php"\n[runtime]\nworkers = 1\n'
         '[sandbox]\nallow_file_databases = true\n'
     )
     command = ([phc, "serve", "."] if runtime == "phc" else

@@ -46,7 +46,7 @@ phc -n script.php
 phc -d display_errors=1 -d date.timezone=UTC script.php
 ```
 
-In server mode, set INI directives under the `[ini]` table in `phc.toml`.
+In server mode, set INI directives under the `[php.ini]` table in `phc.toml`.
 
 <!-- ndx-ste-mode: description -->
 ## Supported Applications and Frameworks

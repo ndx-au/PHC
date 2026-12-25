@@ -148,7 +148,7 @@ pub fn effective_client(cfg: &AppConfig, head: &RequestHead) -> (Option<std::net
     };
     let mut ip = peer.ip();
     let mut https = head.https;
-    if !ip_in(&cfg.server.trusted_proxies, ip) {
+    if !ip_in(&cfg.http.trusted_proxies, ip) {
         return (Some(ip), https);
     }
     if let Some(xff) = head.header("x-forwarded-for") {
@@ -157,7 +157,7 @@ pub fn effective_client(cfg: &AppConfig, head: &RequestHead) -> (Option<std::net
                 break;
             };
             ip = addr;
-            if !ip_in(&cfg.server.trusted_proxies, addr) {
+            if !ip_in(&cfg.http.trusted_proxies, addr) {
                 break;
             }
         }
@@ -209,15 +209,13 @@ impl Engine {
     ) -> Result<Self, String> {
         let registry = Arc::new(phc_ext::default_registry());
         let cache = ScriptCache::with_limits(
-            (cfg.server.script_cache_mb as u64).saturating_mul(1024 * 1024),
-            cfg.code
-                .revalidate_ms
-                .unwrap_or(cfg.server.script_revalidate_ms),
+            (cfg.code.cache_mb as u64).saturating_mul(1024 * 1024),
+            cfg.code.revalidate_ms,
         );
         let generation = ApplicationGeneration::build(&cfg, 1, sources)?;
         #[cfg(feature = "ndx")]
         let broker = if let Some(policy) = cfg.outbound().filter(|p| _run_php && p.enabled()) {
-            let executor = if cfg.server.is_supervised() {
+            let executor = if cfg.is_supervised() {
                 BrokerExecutor::worker().map_err(|e| e.to_string())?
             } else {
                 BrokerExecutor::Server(
@@ -293,12 +291,12 @@ impl Engine {
         iso.display_errors = false;
         iso.limits.max_ticks = cfg.limits.max_ticks;
         iso.limits.max_call_depth = cfg.limits.max_call_depth;
-        iso.limits.max_memory_bytes = cfg.limits.memory_mb * 1024 * 1024;
+        iso.limits.max_memory_bytes = cfg.limits.request_memory_mb * 1024 * 1024;
         iso.limits = iso
             .limits
             .clone()
-            .with_timeout(Duration::from_secs(cfg.server.request_timeout_secs.max(1)))
-            .with_stack(cfg.server.php_stack_mb.max(2) * 1024 * 1024);
+            .with_timeout(Duration::from_secs(cfg.limits.request_timeout_secs.max(1)))
+            .with_stack(cfg.runtime.php_stack_mb.max(2) * 1024 * 1024);
         iso.sandbox = generation.filesystem.clone();
         iso.bind_code(generation.code.clone());
         iso.sandbox.allow_proc_open = cfg.sandbox.allow_proc_open;
@@ -307,29 +305,31 @@ impl Engine {
         iso.sandbox.env_allowlist = cfg.sandbox.env_allowlist.clone();
         iso.sandbox.env_overrides = cfg.sandbox.env.clone();
         iso.session.save_path = cfg.session_dir();
-        iso.session.name = cfg.session.name.clone();
-        iso.session.cookie_params.lifetime = cfg.session.cookie_lifetime;
-        iso.session.cookie_params.httponly = cfg.session.cookie_httponly;
-        iso.session.cookie_params.samesite = cfg.session.cookie_samesite.clone();
-        iso.session.cookie_params.secure = cfg.session.cookie_secure.unwrap_or(https);
+        iso.session.name = cfg.php.session.name.clone();
+        iso.session.cookie_params.lifetime = cfg.php.session.cookie_lifetime;
+        iso.session.cookie_params.httponly = cfg.php.session.cookie_httponly;
+        iso.session.cookie_params.samesite = cfg.php.session.cookie_samesite.clone();
+        iso.session.cookie_params.secure = cfg.php.session.cookie_secure.unwrap_or(https);
         iso.ini.insert(
             "session.gc_maxlifetime".into(),
-            cfg.session.gc_maxlifetime.to_string(),
+            cfg.php.session.gc_maxlifetime.to_string(),
         );
         iso.ini.insert(
             "upload_tmp_dir".into(),
             cfg.upload_dir().display().to_string(),
         );
-        iso.ini
-            .insert("memory_limit".into(), format!("{}M", cfg.limits.memory_mb));
+        iso.ini.insert(
+            "memory_limit".into(),
+            format!("{}M", cfg.limits.request_memory_mb),
+        );
         iso.ini.insert(
             "max_execution_time".into(),
-            cfg.server.request_timeout_secs.to_string(),
+            cfg.limits.request_timeout_secs.to_string(),
         );
-        for (k, v) in &cfg.ini {
+        for (k, v) in &cfg.php.ini {
             iso.ini.insert(k.clone(), v.clone());
         }
-        if let Some(v) = cfg.ini.get("display_errors") {
+        if let Some(v) = cfg.php.ini.get("display_errors") {
             iso.display_errors = matches!(
                 v.to_ascii_lowercase().as_str(),
                 "1" | "on" | "true" | "yes" | "stdout"
@@ -361,7 +361,7 @@ impl Engine {
             set(&key, s(value.clone()));
         }
         let host = head.header("host").unwrap_or("");
-        let server_name = cfg.server.server_name.clone().unwrap_or_else(|| {
+        let server_name = cfg.http.server_name.clone().unwrap_or_else(|| {
             if host.starts_with('[') {
                 host.split(']')
                     .next()
@@ -371,7 +371,7 @@ impl Engine {
                 host.split(':').next().unwrap_or("").to_string()
             }
         });
-        let docroot = cfg.server.document_root.display().to_string();
+        let docroot = cfg.http.document_root.display().to_string();
         let now = job
             .received_at
             .duration_since(UNIX_EPOCH)
@@ -402,7 +402,7 @@ impl Engine {
             set("PATH_INFO", s(pi.clone()));
             set(
                 "PATH_TRANSLATED",
-                s(format!("{}{pi}", cfg.server.document_root.display())),
+                s(format!("{}{pi}", cfg.http.document_root.display())),
             );
             php_self.push_str(pi);
         }
@@ -487,8 +487,8 @@ impl Engine {
         let started = Instant::now();
         let input = materialize(
             &job.body,
-            self.cfg.server.max_input_vars,
-            self.cfg.server.max_file_uploads,
+            self.cfg.http.max_input_vars,
+            self.cfg.http.max_file_uploads,
         );
         iso.diagnostics.extend(input.notes);
         let server = self.server_vars(&job, https, client);
@@ -496,7 +496,7 @@ impl Engine {
         parse_urlencoded(
             &mut get,
             job.head.query.as_bytes(),
-            self.cfg.server.max_input_vars,
+            self.cfg.http.max_input_vars,
             &mut Vec::new(),
         );
         let cookie = job

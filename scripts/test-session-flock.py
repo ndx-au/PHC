@@ -181,16 +181,17 @@ def main():
             address = "127.0.0.1:" + str(sock.getsockname()[1])
         config = root / "phc.toml"
         config.write_text(f"""
-[server]
+[http]
 listen = "{address}"
 document_root = "public"
+[runtime]
 workers = 2
-request_timeout_secs = 15
 {group.config}
-[session]
+[php.session]
 save_path = "sessions"
 [limits]
-memory_mb = 256
+request_timeout_secs = 15
+request_memory_mb = 256
 """)
         server = subprocess.Popen([args.binary.resolve(), "serve", config])
         try:

@@ -136,19 +136,20 @@ while (true) { usleep(10000); }
     base = f"http://127.0.0.1:{port}"
     config = root / "phc.toml"
     config.write_text(f"""
-[server]
+[http]
 listen = "127.0.0.1:{port}"
 fastcgi_listen = "127.0.0.1:{fastcgi_port}"
 document_root = "public"
-workers = {workers}
-request_timeout_secs = 3
-{group.config}
-supervised_memory_mb = 64
 upload_tmp_dir = "uploads"
-[session]
+[runtime]
+workers = {workers}
+{group.config}
+memory_mb = 64
+[php.session]
 save_path = "sessions"
 [limits]
-memory_mb = 256
+request_timeout_secs = 3
+request_memory_mb = 256
 [sandbox]
 allow_proc_open = {str(PROCESS_GROUPS).lower()}
 {code}

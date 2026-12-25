@@ -59,8 +59,9 @@ enum Cmd {
         listen: Option<String>,
         #[arg(long)]
         fastcgi: Option<String>,
+        /// Override runtime.workers (auto or 1..128).
         #[arg(long)]
-        workers: Option<usize>,
+        workers: Option<String>,
         /// Front controller script for paths that are not files (e.g. index.php).
         #[arg(long)]
         front: Option<String>,
@@ -71,7 +72,11 @@ enum Cmd {
     /// Parse every PHP file under a directory and report syntax errors and unsupported
     /// functions/classes.
     Check {
-        dir: PathBuf,
+        #[arg(required_unless_present = "config")]
+        dir: Option<PathBuf>,
+        /// Validate a 1.0 phc.toml and print resolved capacity without binding listeners.
+        #[arg(long,conflicts_with_all=["dir","exclude"])]
+        config: Option<PathBuf>,
         #[arg(long)]
         json: bool,
         /// Directory names to skip (repeatable).
@@ -179,7 +184,30 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Cmd::Check { dir, json, exclude } => check::run(&dir, json, &exclude),
+        Cmd::Check {
+            dir,
+            config,
+            json,
+            exclude,
+        } => {
+            if let Some(path) = config {
+                match phc_server::AppConfig::load(&path) {
+                    Ok(cfg) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"capacity":cfg.capacity(),"backend":cfg.runtime.backend})
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("phc: {e}");
+                        ExitCode::from(78)
+                    }
+                }
+            } else {
+                check::run(&dir.expect("required by clap"), json, &exclude)
+            }
+        }
         Cmd::CompatTest {
             dir,
             phpt,
@@ -337,7 +365,7 @@ fn serve(
     path: Option<PathBuf>,
     listen: Option<String>,
     fastcgi: Option<String>,
-    workers: Option<usize>,
+    workers: Option<String>,
     front: Option<String>,
 ) -> ExitCode {
     let path = path.unwrap_or_else(|| {
@@ -347,43 +375,55 @@ fn serve(
             PathBuf::from(".")
         }
     });
-    let loaded = if path.is_dir() {
-        let toml = path.join("phc.toml");
-        if toml.is_file() {
-            phc_server::AppConfig::load(&toml)
-        } else {
-            phc_server::AppConfig::for_document_root(&path)
+    use phc_server::config::{AutoOrUsize, ConfigError};
+    let apply = |cfg: &mut phc_server::AppConfig| {
+        if let Some(l) = listen {
+            if !cfg.http.enabled {
+                return Err(ConfigError::Invalid(
+                    "--listen conflicts with http.enabled = false".into(),
+                ));
+            }
+            cfg.http.listen = l;
         }
-    } else {
-        phc_server::AppConfig::load(&path)
+        if let Some(f) = fastcgi {
+            cfg.http.fastcgi_listen = Some(f);
+        }
+        if let Some(w) = workers {
+            cfg.runtime.workers =
+                if w == "auto" {
+                    AutoOrUsize::Auto
+                } else {
+                    AutoOrUsize::Fixed(w.parse().map_err(|_| {
+                        ConfigError::Invalid("--workers expects auto or 1..128".into())
+                    })?)
+                };
+        }
+        if let Some(f) = front {
+            cfg.http.front_controller = Some(f);
+        }
+        Ok(())
     };
-    let mut cfg = match loaded {
+    let loaded = if path.is_dir() && !path.join("phc.toml").is_file() {
+        phc_server::AppConfig::for_document_root(&path).and_then(|mut cfg| {
+            apply(&mut cfg)?;
+            cfg.validate_limits()?;
+            Ok(cfg)
+        })
+    } else {
+        let file = if path.is_dir() {
+            path.join("phc.toml")
+        } else {
+            path
+        };
+        phc_server::AppConfig::load_with(&file, apply)
+    };
+    let cfg = match loaded {
         Ok(c) => c,
         Err(e) => {
             eprintln!("phc: {e}");
             return ExitCode::from(78);
         }
     };
-    if listen.is_some() && !cfg.server.http_enabled {
-        eprintln!("phc: --listen conflicts with http_enabled = false");
-        return ExitCode::from(78);
-    }
-    if let Some(l) = listen {
-        cfg.server.listen = l;
-    }
-    if let Some(f) = fastcgi {
-        cfg.server.fastcgi_listen = Some(f);
-    }
-    if let Err(error) = cfg.validate_listeners() {
-        eprintln!("phc: {error}");
-        return ExitCode::from(78);
-    }
-    if let Some(w) = workers.filter(|w| *w > 0) {
-        cfg.server.workers = w;
-    }
-    if let Some(f) = front {
-        cfg.server.front_controller = Some(f);
-    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -599,7 +639,7 @@ fn run_php_compat_cli(args: &[String]) -> ExitCode {
     if let Some(addr) = parsed.server_addr {
         let docroot = parsed.docroot.or_else(|| Some(PathBuf::from(".")));
         let router = parsed.file;
-        return serve(docroot, Some(addr), None, Some(1), router);
+        return serve(docroot, Some(addr), None, Some("1".into()), router);
     }
 
     if parsed.lint {

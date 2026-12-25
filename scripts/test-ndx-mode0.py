@@ -135,13 +135,15 @@ try {
 """.replace("PORT", str(tcp)))
     config = app / "phc.toml"
     text = f"""
-[server]
-workers=2
+[http]
 listen="127.0.0.1:{tcp}"
 fastcgi_listen="127.0.0.1:{fast}"
 document_root="public"
-request_timeout_secs=3
 request_log=false
+[limits]
+request_timeout_secs=3
+[runtime]
+workers=2
 {group.config if group else ''}
 [code]
 validation="{mode}"

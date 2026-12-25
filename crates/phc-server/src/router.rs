@@ -50,7 +50,7 @@ fn inside(root: &Path, p: &Path) -> Option<PathBuf> {
 /// decoding, PATH_INFO or front-controller fallback. Reject symlink aliases.
 #[cfg(feature = "ndx-ingress")]
 pub(crate) fn fixed_handler(cfg: &AppConfig, handler: &str) -> Option<PathBuf> {
-    let root = &cfg.server.document_root;
+    let root = &cfg.http.document_root;
     if handler
         .split('/')
         .any(|s| s.is_empty() || s.starts_with('.') || s.contains(['\\', '\0']))
@@ -88,7 +88,7 @@ pub(crate) fn resolve_generation(
             .ok()
             .and_then(|m| (m.is_file() || m.is_dir()).then(|| m.is_file())),
     };
-    let root = &cfg.server.document_root;
+    let root = &cfg.http.document_root;
     let Ok(decoded) = urlencoding::decode(raw_path) else {
         return Route::BadRequest;
     };
@@ -157,7 +157,7 @@ pub(crate) fn resolve_generation(
         }
     }
 
-    for index in &cfg.server.index {
+    for index in &cfg.http.index {
         let candidate = cur.join(index);
         if kind(&candidate) == Some(true) {
             let base = if segs.is_empty() {
@@ -202,10 +202,10 @@ fn static_or_forbidden(root: &Path, p: &Path) -> Route {
 }
 
 fn fallback(cfg: &AppConfig, routes: Option<&Routes>) -> Route {
-    let Some(fc) = &cfg.server.front_controller else {
+    let Some(fc) = &cfg.http.front_controller else {
         return Route::NotFound;
     };
-    let root = &cfg.server.document_root;
+    let root = &cfg.http.document_root;
     let rel = fc.trim_start_matches('/');
     match script_path(root, &root.join(rel), routes) {
         Some(script) => Route::Php {
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn routes() {
         let (_d, cfg) = setup();
-        let root = cfg.server.document_root.clone();
+        let root = cfg.http.document_root.clone();
         assert_eq!(
             resolve(&cfg, "/"),
             Route::Php {
@@ -300,13 +300,13 @@ mod tests {
     fn internal_aliases_cannot_disclose_source_or_hidden_targets() {
         let (_dir, cfg) = setup();
         std::os::unix::fs::symlink(
-            cfg.server.document_root.join("index.php"),
-            cfg.server.document_root.join("source.txt"),
+            cfg.http.document_root.join("index.php"),
+            cfg.http.document_root.join("source.txt"),
         )
         .unwrap();
         std::os::unix::fs::symlink(
-            cfg.server.document_root.join(".env"),
-            cfg.server.document_root.join("config.txt"),
+            cfg.http.document_root.join(".env"),
+            cfg.http.document_root.join("config.txt"),
         )
         .unwrap();
         assert_eq!(resolve(&cfg, "/source.txt"), Route::NotFound);
@@ -316,8 +316,8 @@ mod tests {
     #[test]
     fn front_controller_takes_unknown_paths() {
         let (_d, mut cfg) = setup();
-        cfg.server.front_controller = Some("index.php".into());
-        let root = cfg.server.document_root.clone();
+        cfg.http.front_controller = Some("index.php".into());
+        let root = cfg.http.document_root.clone();
         assert_eq!(
             resolve(&cfg, "/users/7/edit"),
             Route::Php {

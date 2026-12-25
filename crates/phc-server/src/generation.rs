@@ -35,7 +35,7 @@ impl ApplicationGeneration {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("phc-generation".into())
-                .stack_size(cfg.server.php_stack_mb * 1024 * 1024)
+                .stack_size(cfg.runtime.php_stack_mb * 1024 * 1024)
                 .spawn_scoped(scope, || Self::compile(cfg, id, None))
                 .map_err(|e| e.to_string())?
                 .join()
@@ -109,7 +109,7 @@ impl ApplicationGeneration {
                     .generation_source(&path)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 code.compile(path.clone(), &source)?;
-                if cfg.server.is_supervised() {
+                if cfg.is_supervised() {
                     sources.push((path, source));
                 }
             }
@@ -119,7 +119,7 @@ impl ApplicationGeneration {
             for binding in ingress.services.values() {
                 if !code
                     .units
-                    .contains_key(&cfg.server.document_root.join(&binding.handler))
+                    .contains_key(&cfg.http.document_root.join(&binding.handler))
                 {
                     return Err(format!("unverified ingress handler: {}", binding.handler));
                 }
