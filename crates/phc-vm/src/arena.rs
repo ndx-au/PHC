@@ -284,6 +284,10 @@ pub struct PhpClosure {
 }
 
 pub trait PhpResource: Send + Any {
+    /// Strong edges followed only while the PHP object owning this handle is live.
+    fn owned_objects(&self) -> Vec<ObjectId> {
+        Vec::new()
+    }
     /// PHP values retained by native state, included in the isolate's shared heap walk.
     fn php_values(&self) -> Vec<&PhpValue> {
         Vec::new()

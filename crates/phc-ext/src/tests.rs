@@ -1184,6 +1184,20 @@ fn bound_closure_private_props_survive_into_methods() {
 }
 
 #[test]
+fn recursive_iterator_retains_ancestors_and_children_during_collection() {
+    let out = run(r#"<?php
+        $it = new RecursiveIteratorIterator(new RecursiveArrayIterator([['a', 'b'], 'c']));
+        foreach ($it as $v) {
+            echo $v;
+            gc_collect_cycles();
+        }
+        $it->rewind();
+        echo $it->current();
+    "#);
+    assert_eq!(out, "abca");
+}
+
+#[test]
 fn recursive_iterator_set_max_depth_limits_children() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.php"), "<?php\n").unwrap();
