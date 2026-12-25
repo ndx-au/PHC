@@ -1015,7 +1015,7 @@ fn getdate(iso: &mut RequestIsolate, ctx: &mut CallContext) -> NativeResult {
     Ok(crate::arr_val(a))
 }
 
-// Pinned public-domain IANA country identifiers, matching the bundled 2025b
+// Pinned public-domain IANA country identifiers, matching the bundled 2026f
 // rules. Do not consult ambient host files from a sandboxed PHP request.
 const COUNTRY_ZONES: &str = include_str!("../data/date-zones.tab");
 fn timezone_region(name: &str) -> i64 {
@@ -2225,7 +2225,7 @@ mod identifier_tests {
     fn country_identifiers_match_the_embedded_rules_version() {
         assert_eq!(
             tzdb_data::VERSION,
-            "2025b",
+            "2026f",
             "Refresh country identifiers when updating timezone rules"
         );
         let mut names = std::collections::HashSet::new();

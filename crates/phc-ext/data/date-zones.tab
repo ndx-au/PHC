@@ -1,6 +1,6 @@
-# IANA tzdb 2025b zone.tab country/name data; public domain.
-# Source: https://data.iana.org/time-zones/tzdb-2025b/zone.tab
-# Upstream SHA-256: 586b4207e6c76722de82adcda6bf49d761f668517f45a673f64da83b333eecc4
+# IANA tzdb 2026f zone.tab country/name data; public domain.
+# Source: https://data.iana.org/time-zones/tzdb-2026f/zone.tab
+# Upstream SHA-256: e2e8e31c4e10f44576c79345e76060591dbb3eef6ce14e006afc8a373caa9593
 AD	Europe/Andorra
 AE	Asia/Dubai
 AF	Asia/Kabul
@@ -100,12 +100,12 @@ CA	America/Swift_Current
 CA	America/Edmonton
 CA	America/Cambridge_Bay
 CA	America/Inuvik
+CA	America/Vancouver
 CA	America/Creston
 CA	America/Dawson_Creek
 CA	America/Fort_Nelson
 CA	America/Whitehorse
 CA	America/Dawson
-CA	America/Vancouver
 CC	Indian/Cocos
 CD	Africa/Kinshasa
 CD	Africa/Lubumbashi
