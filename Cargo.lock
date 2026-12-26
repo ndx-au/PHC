@@ -2730,7 +2730,7 @@ dependencies = [
  "rustix",
  "rustls",
  "saphyr",
- "saphyr-parser",
+ "saphyr-parser 0.3.1",
  "serde",
  "serde_json",
  "sha1",
@@ -3411,13 +3411,13 @@ dependencies = [
 
 [[package]]
 name = "saphyr"
-version = "0.3.1"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b95857382fe6ee8f9521a4893736f22a967f38ac1ff237772c4be0ed39fc9b"
+checksum = "0f11167c67bce89a26f450f8621bcc6faff72d463a717db7c4f30d9c94a23b55"
 dependencies = [
  "hashlink",
  "ordered-float",
- "saphyr-parser",
+ "saphyr-parser 0.4.1",
  "thiserror 2.0.24",
 ]
 
@@ -3426,6 +3426,16 @@ name = "saphyr-parser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e39f50490c8d521be778875a670f4f3e0b8e08e208cdd10f33560f87e09996b4"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
 dependencies = [
  "arraydeque",
  "thiserror 2.0.24",

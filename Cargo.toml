@@ -68,7 +68,7 @@ walkdir = "2.5"
 flate2 = "1.1"
 quick-xml = "0.41"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-saphyr = { version = "=0.3.1", default-features = false }
+saphyr = { version = "=0.4.1", default-features = false }
 saphyr-parser = "=0.3.1"
 xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
 aes = "0.8"
